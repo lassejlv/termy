@@ -1,0 +1,209 @@
+/// SGR: select graphic rendition, and its DECRQSS report.
+namespace engine.terminal
+
+/// Results of recent SGR sequences: (style id before, parameters) -> (style, id)
+/// after. Colored output repeats a handful of sequences, and a hit skips both
+/// applying the parameters and interning the style. Only ids below 2^16 are
+/// cached, so an id fits the key beside the parameters. Cleared when ids are
+/// collected.
+@derive(Copy)
+pub struct SgrCache { slots: [SgrSlot; 64] = [SgrSlot {}; 64] }
+
+@derive(Copy)
+pub struct SgrSlot { key: u64 = 0, style: engine.style.Style = engine.style.Style {}, id: u16 = 0 }
+
+/// Cache key, when the parameters and the id fit; never 0, which empty slots hold.
+@inline
+priv fn sgr_key(before: engine.style.StyleId, params: engine.parser.Params) -> Option<u64> {
+    if before.id > 0xffff { return .None }
+    let .Some(packed) = params.packed() else { return .None }
+    .Some(packed | before.id.to_u64() << 48)
+}
+
+/// Folds the bytes of the key (each parameter and the style id) without a
+/// multiply: each SGR waits on the previous one's id.
+@inline
+priv fn sgr_slot(key: u64) -> u64 {
+    let fold = key ^ key >> 32
+    let fold = fold ^ fold >> 16
+    (fold ^ fold >> 8) & 63
+}
+
+priv fn SgrCache.put(mut c: SgrCache, key: u64, style: engine.style.Style, id: engine.style.StyleId) {
+    if id.id <= 0xffff { c.slots[sgr_slot(key)] = SgrSlot { key, style, id: id.id.to_u16() } }
+}
+
+pub fn Terminal.sgr(mut t: Terminal, params: engine.parser.Params) {
+    // A plain reset needs neither the cache nor the previous style.
+    if t.cursor.pen.link == 0 && params.plain_reset() {
+        t.cursor.pen.style = engine.style.Style {}
+        t.cursor.pen.id = PenCell.new(engine.style.StyleId.DEFAULT, t.cursor.pen.flags())
+        return
+    }
+    let before = t.pen_style()
+    let key = sgr_key(before, params)
+    if key is .Some(key) {
+        let slot = sgr_slot(key)
+        if t.sgr_cache.slots[slot].key == key {
+            t.cursor.pen.style = t.sgr_cache.slots[slot].style
+            let id = engine.style.StyleId { id: t.sgr_cache.slots[slot].id.to_u32() }
+            t.cursor.pen.id = PenCell.new(id, t.cursor.pen.flags())
+            return
+        }
+    }
+    let style = t.cursor.pen.style
+    apply_sgr(mut t.cursor.pen.style, params)
+    if t.cursor.pen.style != style { t.cursor.pen.id = PenCell.NONE }
+    if key is .Some(key) {
+        let id = t.pen_style()
+        let style = t.cursor.pen.style
+        t.sgr_cache.put(key, style, id)
+    }
+}
+
+/// Applies SGR parameters to `style`.
+pub fn apply_sgr(mut style: engine.style.Style, params: engine.parser.Params) {
+    if params.is_empty() {
+        style = engine.style.Style {}
+        return
+    }
+    let groups = params.iter()
+    while groups.next() is .Some(group) {
+        let n = group[0]
+        if group.len() > 1 && !(n == 4 || n == 38 || n == 48 || n == 58) { continue }
+        if n >= 30 && n <= 37 { style.fg = .Indexed((n - 30).to_u8()); continue }
+        if n >= 40 && n <= 47 { style.bg = .Indexed((n - 40).to_u8()); continue }
+        if n >= 90 && n <= 97 { style.fg = .Indexed((n - 90 + 8).to_u8()); continue }
+        if n >= 100 && n <= 107 { style.bg = .Indexed((n - 100 + 8).to_u8()); continue }
+        match n {
+            0 => style = engine.style.Style {},
+            1 => style.attrs.set(engine.style.Attrs.BOLD, true),
+            2 => style.attrs.set(engine.style.Attrs.FAINT, true),
+            3 => style.attrs.set(engine.style.Attrs.ITALIC, true),
+            4 => {
+                if group.len() > 2 { continue }
+                let kind = if group.len() == 1 || groups.omitted(1) { 1 } else { group[1] }
+                let .Some(underline) = underline_kind(kind) else { continue }
+                style.attrs.set_underline(underline)
+            }
+            5 | 6 => style.attrs.set(engine.style.Attrs.BLINK, true),
+            7 => style.attrs.set(engine.style.Attrs.INVERSE, true),
+            8 => style.attrs.set(engine.style.Attrs.INVISIBLE, true),
+            9 => style.attrs.set(engine.style.Attrs.STRIKE, true),
+            21 => style.attrs.set_underline(.Double),
+            22 => {
+                style.attrs.set(engine.style.Attrs.BOLD, false)
+                style.attrs.set(engine.style.Attrs.FAINT, false)
+            }
+            23 => style.attrs.set(engine.style.Attrs.ITALIC, false),
+            24 => style.attrs.set_underline(.None),
+            25 => style.attrs.set(engine.style.Attrs.BLINK, false),
+            27 => style.attrs.set(engine.style.Attrs.INVERSE, false),
+            28 => style.attrs.set(engine.style.Attrs.INVISIBLE, false),
+            29 => style.attrs.set(engine.style.Attrs.STRIKE, false),
+            53 => style.attrs.set(engine.style.Attrs.OVERLINE, true),
+            55 => style.attrs.set(engine.style.Attrs.OVERLINE, false),
+            38 => style.fg = extended_color(group, mut groups) ?? style.fg,
+            48 => style.bg = extended_color(group, mut groups) ?? style.bg,
+            58 => style.underline_color = extended_color(group, mut groups) ?? style.underline_color,
+            39 => style.fg = .Default,
+            49 => style.bg = .Default,
+            59 => style.underline_color = .Default,
+            _ => {}
+        }
+    }
+}
+
+priv fn underline_kind(n: u32) -> Option<engine.style.Underline> {
+    match n {
+        0 => .Some(.None),
+        1 => .Some(.Single),
+        2 => .Some(.Double),
+        3 => .Some(.Curly),
+        4 => .Some(.Dotted),
+        5 => .Some(.Dashed),
+        _ => .None,
+    }
+}
+
+/// Extended color after 38/48/58: colon form inside `group` (`38:5:n`, `38:2:cs:r:g:b`,
+/// `38:2:r:g:b`), or semicolon form taking the following groups (`38;5;n`, `38;2;r;g;b`).
+priv fn extended_color(group: [u32], mut groups: engine.parser.ParamsIter) -> Option<engine.style.Color> {
+    if group.len() > 1 { return colon_color(group[1..], groups) }
+    let .Some(spec) = groups.next() else { return .None }
+    // A semicolon may introduce a whole colon group (38;2:r:g:b).
+    if spec.len() > 1 { return colon_color(spec, groups) }
+    match spec[0] {
+        5 => {
+            let .Some(n) = plain_value(mut groups) else { return .None }
+            if n > 255 { .None } else { .Some(.Indexed(n.to_u8())) }
+        }
+        2 => {
+            // All three are taken, whatever the first ones hold.
+            let r = plain_value(mut groups)
+            let g = plain_value(mut groups)
+            let b = plain_value(mut groups)
+            rgb_color(r ?? 256, g ?? 256, b ?? 256)
+        }
+        _ => .None,
+    }
+}
+
+priv fn colon_color(spec: [u32], groups: engine.parser.ParamsIter) -> Option<engine.style.Color> {
+    let n = spec.len()
+    if n == 2 && spec[0] == 5 {
+        return if groups.omitted(1) || spec[1] > 255 { .None } else { .Some(.Indexed(spec[1].to_u8())) }
+    }
+    if (n == 4 || n == 5) && spec[0] == 2 && !groups.omitted(3) {
+        return rgb_color(spec[n - 3], spec[n - 2], spec[n - 1])
+    }
+    .None
+}
+
+priv fn rgb_color(r: u32, g: u32, b: u32) -> Option<engine.style.Color> {
+    if r > 255 || g > 255 || b > 255 { .None } else { .Some(.Rgb(r.to_u8(), g.to_u8(), b.to_u8())) }
+}
+
+/// The next group when it is one number that was given.
+priv fn plain_value(mut groups: engine.parser.ParamsIter) -> Option<u32> {
+    let .Some(v) = groups.next() else { return .None }
+    if v.len() == 1 && !groups.omitted(1) { .Some(v[0]) } else { .None }
+}
+
+const SGR_CODES: [(engine.style.Attrs, u16); 8] = [
+    (engine.style.Attrs.BOLD, 1),
+    (engine.style.Attrs.FAINT, 2),
+    (engine.style.Attrs.ITALIC, 3),
+    (engine.style.Attrs.BLINK, 5),
+    (engine.style.Attrs.INVERSE, 7),
+    (engine.style.Attrs.INVISIBLE, 8),
+    (engine.style.Attrs.STRIKE, 9),
+    (engine.style.Attrs.OVERLINE, 53),
+]
+
+/// SGR parameters that reproduce `style` from the default, starting with `0`.
+pub fn describe(style: engine.style.Style) -> str {
+    let out = "0"
+    for flag in SGR_CODES { if style.attrs.contains(flag.0) { out.push(";${flag.1}") } }
+    match style.attrs.underline() {
+        .None => {}
+        .Single => out.push(";4"),
+        u => out.push(";4:${std.arena.Ordinal.index(u)}"),
+    }
+    push_color(mut out, style.fg, 30, 90, 38)
+    push_color(mut out, style.bg, 40, 100, 48)
+    push_color(mut out, style.underline_color, 0, 0, 58)
+    out
+}
+
+priv fn push_color(mut out: str, color: engine.style.Color, base: u16, bright: u16, extended: u16) {
+    match color {
+        .Default => {}
+        .Indexed(i) => {
+            if i < 8 && base != 0 { out.push(";${base + i.to_u16()}") }
+            else if i < 16 && bright != 0 { out.push(";${bright + i.to_u16() - 8}") }
+            else { out.push(";$extended:5:$i") }
+        }
+        .Rgb(r, g, b) => out.push(";$extended:2::$r:$g:$b"),
+    }
+}

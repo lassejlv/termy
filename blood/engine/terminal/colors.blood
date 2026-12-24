@@ -28,3 +28,377 @@ impl engine.snapshot.Wire for ColorStack {
         stack
     }
 }
+
+/// A color an OSC 10-19 or OSC 21 key names.
+@derive(Copy, Eq, Show)
+priv enum Slot {
+    Index(u8),
+    Foreground,
+    Background,
+    Cursor,
+    CursorText,
+    SelectionBackground,
+    SelectionForeground,
+    VisualBell,
+    PointerForeground,
+    PointerBackground,
+    TekForeground,
+    TekBackground,
+    TekCursor,
+    Special(u64),
+}
+
+/// xterm's dynamic color `n` (OSC 10-19).
+priv fn Slot.dynamic(n: u16) -> Option<Slot> {
+    match n {
+        10 => .Some(.Foreground),
+        11 => .Some(.Background),
+        12 => .Some(.Cursor),
+        13 => .Some(.PointerForeground),
+        14 => .Some(.PointerBackground),
+        15 => .Some(.TekForeground),
+        16 => .Some(.TekBackground),
+        17 => .Some(.SelectionBackground),
+        18 => .Some(.TekCursor),
+        19 => .Some(.SelectionForeground),
+        _ => .None,
+    }
+}
+
+/// An OSC 4 index: 0-255, and 256-260 for the special colors.
+priv fn Slot.indexed(n: u16) -> Option<Slot> {
+    if n < 256 { .Some(.Index(n.to_u8())) } else if n <= 260 { .Some(.Special(n.to_u64() - 256)) } else { .None }
+}
+
+/// An OSC 5 index: the special colors 0-4.
+priv fn Slot.special(n: u16) -> Option<Slot> { if n < 5 { .Some(.Special(n.to_u64())) } else { .None } }
+
+/// The color as set; `.None` for a dynamic one.
+priv fn Slot.get(slot: Slot, p: Palette) -> Option<Rgb> {
+    match slot {
+        .Index(i) => .Some(p.colors[i.to_u64()]),
+        .Foreground => .Some(p.foreground),
+        .Background => .Some(p.background),
+        .Cursor => p.cursor,
+        .CursorText => p.cursor_text,
+        .SelectionBackground => p.selection_background,
+        .SelectionForeground => p.selection_foreground,
+        .VisualBell => p.visual_bell,
+        .PointerForeground => p.pointer_foreground,
+        .PointerBackground => p.pointer_background,
+        .TekForeground => p.tek_foreground,
+        .TekBackground => p.tek_background,
+        .TekCursor => p.tek_cursor,
+        .Special(i) => p.special[i],
+    }
+}
+
+/// The color xterm-style queries report: a dynamic one as what it looks like.
+priv fn Slot.shown(slot: Slot, p: Palette) -> Rgb {
+    if slot.get(p) is .Some(c) { return c }
+    match slot {
+        .Cursor | .TekCursor => p.cursor ?? p.foreground,
+        .PointerBackground | .TekBackground | .SelectionForeground | .CursorText => p.background,
+        _ => p.foreground,
+    }
+}
+
+/// Sets the color; `.None` makes it dynamic where that means something.
+priv fn Slot.set(slot: Slot, mut p: Palette, color: Option<Rgb>) {
+    match slot {
+        .Index(i) => if color is .Some(c) { p.colors[i.to_u64()] = c },
+        .Foreground => p.foreground = color ?? p.foreground,
+        .Background => p.background = color ?? p.background,
+        .Cursor => p.cursor = color,
+        .CursorText => p.cursor_text = color,
+        .SelectionBackground => p.selection_background = color,
+        .SelectionForeground => p.selection_foreground = color,
+        .VisualBell => p.visual_bell = color,
+        .PointerForeground => p.pointer_foreground = color,
+        .PointerBackground => p.pointer_background = color,
+        .TekForeground => p.tek_foreground = color,
+        .TekBackground => p.tek_background = color,
+        .TekCursor => p.tek_cursor = color,
+        .Special(i) => p.special[i] = color,
+    }
+}
+
+/// The kitty OSC 21 key; `.Some(.None)` for a known one that is not kept: per-color
+/// background opacity is a renderer feature.
+priv fn Slot.kitty(key: [u8]) -> Option<Option<Slot>> {
+    match utf8(key) ?? "" {
+        "foreground" => .Some(.Some(.Foreground)),
+        "background" => .Some(.Some(.Background)),
+        "selection_background" => .Some(.Some(.SelectionBackground)),
+        "selection_foreground" => .Some(.Some(.SelectionForeground)),
+        "cursor" => .Some(.Some(.Cursor)),
+        "cursor_text" => .Some(.Some(.CursorText)),
+        "visual_bell" => .Some(.Some(.VisualBell)),
+        _ => {
+            if key.len() == 29 && key.starts_with(b"transparent_background_color") && key[28] >= '1' && key[28] <= '7' {
+                return .Some(.None)
+            }
+            let n = number(key) ?? 256
+            if n < 256 { .Some(.Some(.Index(n.to_u8()))) } else { .None }
+        }
+    }
+}
+
+priv fn Terminal.colors_changed(mut t: Terminal) { t.damage.mark_all() }
+
+/// `ESC ] prefix ; rgb:rrrr/gggg/bbbb ST`, as xterm answers.
+priv fn Terminal.color_reply(mut t: Terminal, prefix: str, c: Rgb, st: str) {
+    let out = "\x1b]$prefix;rgb:"
+    out.push_hex_u64(c.r.to_u64() * 257, 4)
+    out.push("/")
+    out.push_hex_u64(c.g.to_u64() * 257, 4)
+    out.push("/")
+    out.push_hex_u64(c.b.to_u64() * 257, 4)
+    out.push(st)
+    t.reply(out)
+}
+
+/// OSC 4 ; index ; spec [; index ; spec ...]: indices 256-260 are the special colors.
+pub fn Terminal.osc_palette(mut t: Terminal, rest: [u8], st: str) { t.indexed_colors(rest, st, "4", Slot.indexed) }
+
+const ANSI_NAMES: [str; 16] = [
+    "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+    "br_black", "br_red", "br_green", "br_yellow", "br_blue", "br_magenta", "br_cyan", "br_white",
+]
+
+/// The color an OSC 1337 SetColors key names.
+priv fn Slot.iterm(key: str) -> Option<Slot> {
+    match key {
+        "fg" => .Some(.Foreground),
+        "bg" => .Some(.Background),
+        "bold" => .Some(.Special(0)),
+        "underline" => .Some(.Special(1)),
+        "selbg" => .Some(.SelectionBackground),
+        "selfg" => .Some(.SelectionForeground),
+        "curbg" => .Some(.Cursor),
+        "curfg" => .Some(.CursorText),
+        _ => {
+            for i in 0..16u64 { if ANSI_NAMES[i] == key { return .Some(.Index(i.to_u8())) } }
+            .None
+        }
+    }
+}
+
+/// OSC 1337 SetColors=key=value (iTerm2): `fg`, `bg`, `bold`, `selbg`, `selfg`,
+/// `curbg`, `curfg`, `underline` and the 16 ANSI colors by name; values `rgb`,
+/// `rrggbb`, either after a color space (`srgb:`, `rgb:`, `p3:`, taken as sRGB) or
+/// `i:N` (palette entry N's color now; iTerm2 keeps following it). Its link, match,
+/// badge and tab colors and presets have no counterpart here.
+pub fn Terminal.iterm_set_colors(mut t: Terminal, assignment: [u8]) {
+    let (key, value) = split_once(assignment, '=')
+    let .Some(slot) = Slot.iterm(utf8(key) ?? "") else { return }
+    let color: Option<Rgb> = .None
+    if value.starts_with(b"i:") {
+        let n = number(value[2..]) ?? 256
+        if n < 256 { color = .Some(t.palette.colors[n.to_u64()]) }
+    } else {
+        let (space, tail) = split_once(value, ':')
+        let known = space.len() < value.len() && (space == b"srgb" || space == b"rgb" || space == b"p3")
+        color = iterm_hex(if known { tail } else { value })
+    }
+    if color.is_some() {
+        slot.set(mut t.palette, color)
+        t.colors_changed()
+    }
+}
+
+/// OSC 6 / OSC 106 ; c ; f [; c ; f ...]: special color `c` (0-4, 5 colorAttrMode) in use
+/// when `f` isn't 0. iTerm2's `OSC 6 ; 1 ; bg ; ...` is its tab color.
+pub fn Terminal.osc_special_modes(mut t: Terminal, command: u16, rest: [u8]) {
+    if command == 6 && rest.starts_with(b"1;bg;") {
+        t.osc_tab_color(rest[5..])
+        return
+    }
+    let parts = Fields.new(rest, ';')
+    let modes = t.palette.special_modes
+    while parts.next_pair() is .Some(pair) {
+        if number(pair.0) is .Some(c) && number(pair.1) is .Some(f) && c <= 5 {
+            let bit: u8 = 1 << c.to_u8()
+            modes = if f != 0 { modes | bit } else { modes & ~bit }
+        }
+    }
+    if modes != t.palette.special_modes {
+        t.palette.special_modes = modes
+        t.colors_changed()
+    }
+}
+
+/// OSC 5 ; index ; spec [...]: special colors 0-4.
+pub fn Terminal.osc_special_colors(mut t: Terminal, rest: [u8], st: str) { t.indexed_colors(rest, st, "5", Slot.special) }
+
+priv fn Terminal.indexed_colors(mut t: Terminal, rest: [u8], st: str, command: str, slot_of: fn(u16) -> Option<Slot>) {
+    let parts = Fields.new(rest, ';')
+    while parts.next_pair() is .Some(pair) {
+        let .Some(index) = number(pair.0) else { continue }
+        let .Some(slot) = slot_of(index) else { continue }
+        t.query_or_set(slot, pair.1, "$command;$index", st)
+    }
+}
+
+/// `?` answers under `prefix`; anything else sets the color, if it is one.
+priv fn Terminal.query_or_set(mut t: Terminal, slot: Slot, spec: [u8], prefix: str, st: str) {
+    if spec == b"?" {
+        t.color_reply(prefix, slot.shown(t.palette), st)
+    } else {
+        let color = parse_color(spec)
+        if color.is_some() {
+            slot.set(mut t.palette, color)
+            t.colors_changed()
+        }
+    }
+}
+
+/// OSC 10-19 ; spec [; spec ...]: each further spec is the next color.
+pub fn Terminal.osc_dynamic_colors(mut t: Terminal, command: u16, rest: [u8], st: str) {
+    let parts = Fields.new(rest, ';')
+    for n in command..20 {
+        let .Some(spec) = parts.next() else { break }
+        let .Some(slot) = Slot.dynamic(n) else { break }
+        t.query_or_set(slot, spec, "$n", st)
+    }
+}
+
+/// OSC 104 [; index ...]: palette entries (and 256-260, the special colors) back to
+/// their defaults; all of them without an index.
+pub fn Terminal.osc_reset_palette(mut t: Terminal, rest: [u8]) {
+    if rest.is_empty() { t.palette.colors = t.default_palette.colors.clone() } else { t.reset_indexed(rest, Slot.indexed) }
+    t.colors_changed()
+}
+
+/// OSC 105 [; index ...]: special colors back to their defaults.
+pub fn Terminal.osc_reset_special(mut t: Terminal, rest: [u8]) {
+    if rest.is_empty() { t.palette.special = t.default_palette.special } else { t.reset_indexed(rest, Slot.special) }
+    t.colors_changed()
+}
+
+priv fn Terminal.reset_indexed(mut t: Terminal, rest: [u8], slot_of: fn(u16) -> Option<Slot>) {
+    let parts = Fields.new(rest, ';')
+    while parts.next() is .Some(index) {
+        let .Some(index) = number(index) else { continue }
+        if slot_of(index) is .Some(slot) { t.reset_slot(slot) }
+    }
+}
+
+/// OSC 110-119: dynamic color `command - 100` back to its default.
+pub fn Terminal.osc_reset_dynamic(mut t: Terminal, command: u16) {
+    if Slot.dynamic(command - 100) is .Some(slot) {
+        t.reset_slot(slot)
+        t.colors_changed()
+    }
+}
+
+priv fn Terminal.reset_slot(mut t: Terminal, slot: Slot) {
+    let default = slot.get(t.default_palette)
+    slot.set(mut t.palette, default)
+}
+
+/// kitty's OSC 21 ; key=value ; ...: `key=?` queries, `key=spec` sets, `key=` makes a
+/// color dynamic and a bare `key` resets it. Queries and unknown keys are answered in one
+/// reply, unknown keys by their base64 name so nothing is echoed raw.
+pub fn Terminal.osc_kitty_colors(mut t: Terminal, rest: [u8], st: str) {
+    let answer: Vec<u8> = b"\x1b]21"
+    let limit = MAX_OUTPUT.saturating_sub(t.output.len() + st.len())
+    let overflow = false
+    let changed = false
+    let parts = Fields.new(rest, ';')
+    while parts.next() is .Some(field) {
+        if field.is_empty() { continue }
+        let (key, value) = split_once(field, '=')
+        let bare = key.len() == field.len()
+        let .Some(known) = Slot.kitty(key) else {
+            if overflow || answer.len() + 9 + (key.len() * 4 + 2) / 3 > limit {
+                overflow = true
+                continue
+            }
+            answer.push_bytes(b";unknown=")
+            engine.base64.encode(key, mut answer)
+            while answer[answer.len() - 1] == '=' { let _ = answer.try_pop() }
+            continue
+        }
+        if value == b"?" {
+            let color: Option<Rgb> = if known is .Some(slot) { slot.get(t.palette) } else { .None }
+            if overflow || answer.len() + key.len() + 2 + (if color.is_some() { 12 } else { 0 }) > limit {
+                overflow = true
+                continue
+            }
+            answer.push(';')
+            answer.push_bytes(key)
+            answer.push('=')
+            if color is .Some(c) {
+                answer.push_bytes(b"rgb:")
+                answer.push_hex(c.r.to_u64(), 2, .Lower)
+                answer.push('/')
+                answer.push_hex(c.g.to_u64(), 2, .Lower)
+                answer.push('/')
+                answer.push_hex(c.b.to_u64(), 2, .Lower)
+            }
+            continue
+        }
+        let .Some(slot) = known else { continue }
+        if bare {
+            t.reset_slot(slot)
+            changed = true
+        } else {
+            let color = parse_color(value)
+            if color.is_some() || value.is_empty() {
+                slot.set(mut t.palette, color)
+                changed = true
+            }
+        }
+    }
+    if changed { t.colors_changed() }
+    if !overflow && answer.len() > 4 {
+        answer.push_bytes(st)
+        t.reply_bytes(answer)
+    }
+}
+
+/// XTPUSHCOLORS `CSI # P` (kitty: OSC 30001): pushes the palette; with a slot number
+/// 1-10, stores it there without pushing.
+pub fn Terminal.push_colors(mut t: Terminal, params: engine.parser.Params) {
+    let n = (params.get(0) ?? 0).to_u64()
+    if n > COLOR_STACK || n == 0 && t.color_stack.depth >= COLOR_STACK { return }
+    let at = if n == 0 { t.color_stack.depth } else { n - 1 }
+    t.color_stack.slots[at] = .Some(Box.new(t.palette.clone()))
+    if n == 0 { t.color_stack.depth += 1 }
+}
+
+/// XTPOPCOLORS `CSI # Q` (kitty: OSC 30101): pops the palette; with a slot number 1-10,
+/// restores it from there without popping.
+pub fn Terminal.pop_colors(mut t: Terminal, params: engine.parser.Params) {
+    let n = (params.get(0) ?? 0).to_u64()
+    if n > COLOR_STACK || n == 0 && t.color_stack.depth == 0 { return }
+    let saved: Option<Box<Palette>> = .None
+    if n == 0 {
+        t.color_stack.depth -= 1
+        saved = t.color_stack.slots[t.color_stack.depth].take()
+    } else {
+        saved = t.color_stack.slots[n - 1].clone()
+    }
+    let .Some(palette) = move saved else { return }
+    t.palette = palette.take()
+    t.colors_changed()
+}
+
+/// XTREPORTCOLORS `CSI # R`: `CSI depth ; stored # Q`.
+pub fn Terminal.report_colors(mut t: Terminal) {
+    let stored: u64 = 0
+    for i in 0..COLOR_STACK { if t.color_stack.slots[i].is_some() { stored += 1 } }
+    t.reply("\x1b[${t.color_stack.depth};$stored#Q")
+}
+
+/// iTerm2's `rgb` (each digit doubled) or `rrggbb`.
+priv fn iterm_hex(hex: [u8]) -> Option<Rgb> {
+    if hex.len() != 3 && hex.len() != 6 { return .None }
+    let c: [u8; 3] = [0; 3]
+    for i in 0..hex.len() {
+        let .Some(d) = hex_digit(hex[i]) else { return .None }
+        if hex.len() == 3 { c[i] = d * 17 } else { c[i / 2] = c[i / 2] << 4 | d }
+    }
+    .Some(Rgb.new(c[0], c[1], c[2]))
+}

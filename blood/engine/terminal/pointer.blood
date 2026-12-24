@@ -117,3 +117,63 @@ pub fn PointerShape.from_name(name: str) -> Option<PointerShape> {
         _ => .None,
     }
 }
+
+/// OSC 22 ; [= > < ?] names
+pub fn Terminal.osc_pointer_shape(mut t: Terminal, rest: [u8], st: str) {
+    let .Some(rest) = utf8(rest) else { return }
+    let op: u8 = if rest.is_empty() { '=' } else { rest.byte(0) }
+    let explicit = op == '=' || op == '>' || op == '<' || op == '?'
+    let names: str = if explicit && !rest.is_empty() { rest[1..].clone() } else { rest.clone() }
+    let before = t.pointer_shape()
+    let screen: u64 = if t.alt_active { 1 } else { 0 }
+    if op == '>' {
+        for name in names.split(",") {
+            if PointerShape.from_name(name) is .Some(shape) {
+                if t.pointer_shapes[screen].len() == MAX_SHAPE_STACK { let _ = t.pointer_shapes[screen].try_remove(0) }
+                t.pointer_shapes[screen].push(shape)
+            }
+        }
+    } else if op == '<' {
+        let _ = t.pointer_shapes[screen].try_pop()
+    } else if op == '?' {
+        let answer = "\x1b]22;"
+        let first = true
+        for name in names.split(",") {
+            if !first { answer.push(",") }
+            first = false
+            answer.push(shape_answer(name, before))
+        }
+        answer.push(st)
+        t.reply(answer)
+        return
+    } else if names.is_empty() {
+        t.pointer_shapes[screen].clear()
+    } else {
+        let .Some(shape) = PointerShape.from_name(names) else { return }
+        let _ = t.pointer_shapes[screen].try_pop()
+        t.pointer_shapes[screen].push(shape)
+    }
+    t.pointer_shape_changed(before)
+}
+
+priv fn shape_answer(name: str, current: Option<PointerShape>) -> str {
+    match name {
+        "__current__" => if current is .Some(shape) { shape.name() } else { "0" },
+        "__default__" | "__grabbed__" => "default",
+        _ => if PointerShape.from_name(name).is_some() { "1" } else { "0" },
+    }
+}
+
+/// Sends the event if the current shape is no longer `before`.
+pub fn Terminal.pointer_shape_changed(mut t: Terminal, before: Option<PointerShape>) {
+    let now = t.pointer_shape()
+    if now != before { t.events.push(.PointerShape(now)) }
+}
+
+/// The pointer shape the program asked for on the active screen; `.None` leaves the
+/// choice to the embedder.
+pub fn Terminal.pointer_shape(t: Terminal) -> Option<PointerShape> {
+    let screen: u64 = if t.alt_active { 1 } else { 0 }
+    let n = t.pointer_shapes[screen].len()
+    if n == 0 { .None } else { .Some(t.pointer_shapes[screen][n - 1]) }
+}

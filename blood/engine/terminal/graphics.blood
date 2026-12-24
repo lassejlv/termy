@@ -1,0 +1,378 @@
+/// Inline images on the screen: kitty graphics commands and sixel images applied to the terminal
+/// (replies, cursor movement and scrolling after an image, damage), the hooks that keep
+/// placements with their text, and the render API.
+namespace engine.terminal
+
+/// Cell size assumed until the host calls set_cell_pixel_size.
+const DEFAULT_CELL: (u16, u16) = (10, 20)
+
+/// The id a placeholder color encodes: an indexed color's index or an RGB color's 24 bits.
+priv fn color_id(c: engine.style.Color) -> u32 {
+    match c {
+        .Default => 0,
+        .Indexed(i) => i.to_u32(),
+        .Rgb(r, g, b) => r.to_u32() << 16 | g.to_u32() << 8 | b.to_u32(),
+    }
+}
+
+pub fn Terminal.cell_size(t: Terminal) -> engine.image.CellSize {
+    let size = if t.cell_pixels.0 == 0 || t.cell_pixels.1 == 0 { DEFAULT_CELL } else { t.cell_pixels }
+    engine.image.CellSize { width: size.0.to_u32(), height: size.1.to_u32() }
+}
+
+
+/// Absolute line of screen row 0.
+pub fn Terminal.screen_top(t: Terminal) -> i64 { (t.grid.first_line() + t.grid.history_len()).to_i64() }
+
+priv fn Terminal.screen_info(t: Terminal) -> engine.image.ScreenInfo {
+    let top = t.screen_top()
+    engine.image.ScreenInfo {
+        index: t.screen_index(),
+        top,
+        // Kitty's cursor sits one past the last column while a wrap is pending.
+        cursor_x: if t.cursor.pending_wrap { t.cursor.x + 1 } else { t.cursor.x },
+        cursor_line: top + t.cursor.y.to_i64(),
+        cell: t.cell_size(),
+    }
+}
+
+/// An APC string: kitty graphics commands start with G.
+pub fn Terminal.apc(mut t: Terminal, data: [u8]) {
+    if data.is_empty() || data[0] != 'G' { return }
+    if reads_file(data[1..]) {
+        if t.events.mirrored { return }
+        t.events.image_file = true
+    }
+    let info = t.screen_info()
+    let effect = t.graphics.kitty(data, info)
+    t.apply_image_effect(move effect)
+}
+
+/// Whether a kitty command transmits a file or shared memory (t=f, t=t, t=s).
+priv fn reads_file(command: [u8]) -> bool {
+    let at: u64 = 0
+    while at < command.len() && command[at] != ';' {
+        let end = at
+        while end < command.len() && command[end] != ',' && command[end] != ';' { end += 1 }
+        if end - at == 3 && command[at] == 't' && command[at + 1] == '=' {
+            let medium = command[at + 2]
+            if medium == 'f' || medium == 't' || medium == 's' { return true }
+        }
+        if end < command.len() && command[end] == ';' { return false }
+        at = end + 1
+    }
+    false
+}
+
+/// OSC 1337 File=, MultipartFile=, FilePart= and FileEnd: iTerm2's inline images and file
+/// downloads.
+pub fn Terminal.iterm_file(mut t: Terminal, command: [u8], value: [u8]) {
+    if command == b"File" {
+        let colon = value.find_index({ b => b == ':' }) ?? value.len()
+        let args = engine.image.FileArgs.parse(value[..colon])
+        let encoded = if colon < value.len() { value[colon + 1..] } else { value[colon..] }
+        if engine.base64.decode(encoded) is .Some(data) { t.iterm_show(move args, move data) }
+    } else if command == b"MultipartFile" {
+        t.graphics.iterm_begin(engine.image.FileArgs.parse(value))
+    } else if command == b"FilePart" {
+        t.graphics.iterm_part(value)
+    } else if t.graphics.iterm_end() is .Some(upload) {
+        let engine.image.iterm.Upload { args, data } = move upload
+        t.iterm_show(move args, move data)
+    }
+}
+
+/// An inline image at the cursor, which then ends right of its last row (iTerm2), or a download
+/// for the embedder.
+priv fn Terminal.iterm_show(mut t: Terminal, move args: engine.image.FileArgs, move data: Vec<u8>) {
+    if !args.inline {
+        t.events.push(.FileDownload { name: args.name.clone(), data })
+        return
+    }
+    let info = t.screen_info()
+    let effect = t.graphics.decode_inline(move args, move data, info, (t.cols(), t.rows()))
+    t.apply_image_effect(move effect)
+}
+
+pub fn Terminal.commit_upload(mut t: Terminal, move decoded: engine.image.Decoded) {
+    let info = t.screen_info()
+    let batch = decoded.is_batch()
+    if batch && !t.holding_sync() { return }
+    let effect = t.graphics.commit(move decoded, info, (t.cols(), t.rows()))
+    if batch {
+        t.complete_batch()
+    } else {
+        t.apply_image_effect(move effect)
+        t.continue_replay()
+    }
+}
+
+priv fn Terminal.apply_image_effect(mut t: Terminal, move effect: engine.image.Effect) {
+    if effect.reply is .Some(reply) { t.reply_bytes(reply) }
+    // Like kitty, a placement that moves the cursor nowhere (an empty one) leaves it alone, even
+    // below the scroll region.
+    if effect.cursor_move is .Some(by) && (by.0 > 0 || by.1 > 1) {
+        let down: u64 = if by.1 > 0 { by.1.to_u64() - 1 } else { 0 }
+        t.cursor_after_image(t.cursor.x.to_u64() + by.0.to_u64(), t.cursor.y.to_u64() + down)
+    }
+    if effect.changed { t.damage.mark_all() }
+}
+
+/// Kitty's cursor placement after an image: past the right edge wraps to the next row, past the
+/// bottom margin scrolls, then the cursor is kept inside the screen (inside the margins under
+/// origin mode, if it landed in them).
+priv fn Terminal.cursor_after_image(mut t: Terminal, to_x: u64, to_y: u64) {
+    let x = to_x
+    let y = to_y
+    let top = t.margins.top.to_u64()
+    let bottom = t.margins.bottom.to_u64()
+    let in_margins = t.modes.origin && y >= top && y <= bottom
+    if x >= t.cols().to_u64() {
+        x = 0
+        y += 1
+    }
+    // Kitty scrolls line by line, so every line goes to scrollback and placements move as far as
+    // the cursor did, even past the height of the region.
+    let over = y.saturating_sub(bottom)
+    while over > 0 {
+        let n = std.num.min(over, bottom - top + 1)
+        t.scroll_up(n.to_u16(), true)
+        over -= n
+    }
+    y = if in_margins { std.num.clamp(y, top, bottom) } else { std.num.min(y, t.rows().to_u64() - 1) }
+    t.cursor.x = std.num.min(x, t.cols().to_u64() - 1).to_u16()
+    t.cursor.y = y.to_u16()
+    t.cursor.pending_wrap = false
+    t.fit_cursor()
+}
+
+/// DCS P1 ; P2 ; P3 q: a sixel image starts at the cursor, or at the top-left corner when DECSDM
+/// (80) is set.
+pub fn Terminal.sixel_start(mut t: Terminal, p2: u16) {
+    let top = t.screen_top()
+    if t.modes.sixel_display {
+        t.graphics.sixel_start(p2, top, 0)
+    } else {
+        t.graphics.sixel_start(p2, top + t.cursor.y.to_i64(), t.cursor.x)
+    }
+}
+
+/// The sixel image is complete. As in xterm the cursor goes to the image's last row at its first
+/// column (8452: just right of the image), scrolling the image up as needed; DECSDM leaves it
+/// alone.
+pub fn Terminal.sixel_finish(mut t: Terminal) {
+    let .Some(size) = t.graphics.sixel_finish(t.screen_index(), t.cell_size()) else { return }
+    t.damage.mark_all()
+    if t.modes.sixel_display { return }
+    let y = t.cursor.y.to_u64() + std.num.max(size.1, 1).to_u64() - 1
+    let x = t.cursor.x.to_u64()
+    if t.modes.sixel_right {
+        x += size.0.to_u64()
+        if x > t.margins.right.to_u64() {
+            x = t.margins.left.to_u64()
+            y += 1
+        }
+    }
+    t.cursor_after_image(x, y)
+}
+
+/// Placements follow text that scrolled within the screen; lines that went to scrollback keep
+/// their numbers. As in kitty, a placement goes once it is wholly past the scrollback's capacity
+/// (the alternate screen has none), whether or not those lines still exist.
+@inline
+pub fn Terminal.images_scrolled(mut t: Terminal, top: u16, bottom: u16, delta: i64, to_history: bool) {
+    if !t.graphics.is_empty(t.screen_index()) { t.scroll_images(top, bottom, delta, to_history) }
+}
+
+@cold
+priv fn Terminal.scroll_images(mut t: Terminal, top: u16, bottom: u16, delta: i64, to_history: bool) {
+    let screen = t.screen_index()
+    let base = t.screen_top()
+    let limit = base - t.grid.max_history().to_i64()
+    if top == 0 && bottom == t.rows() - 1 {
+        if to_history {
+            t.graphics.drop_lines_before(screen, limit)
+        } else {
+            t.graphics.scroll_all(screen, delta, base, limit)
+        }
+    } else {
+        // Kitty scrolls placements with the region only when they lie wholly inside it, in screen
+        // rows, even when the lines leaving it went to scrollback.
+        let old_base = if to_history { base + delta } else { base }
+        t.graphics.scroll_region(screen, (old_base, base), (top, bottom), delta, t.cell_size())
+        t.graphics.drop_lines_before(screen, limit)
+    }
+    t.damage.mark_all()
+}
+
+/// Text or an erasure covered columns x0 to x1 of row y: sixel images under them lose those
+/// pixels, as in xterm.
+@inline
+pub fn Terminal.images_covered(mut t: Terminal, y: u16, x0: u64, x1: u64) {
+    if t.graphics.has_sixels(t.screen_index()) { t.paint_over_sixels(y, x0, x1) }
+}
+
+@cold
+priv fn Terminal.paint_over_sixels(mut t: Terminal, y: u16, x0: u64, x1: u64) {
+    let line = t.screen_top() + y.to_i64()
+    t.graphics.erase_cells(t.screen_index(), line, x0.to_u16(), x1.to_u16(), t.cell_size())
+    t.damage.mark_all()
+}
+
+/// ED 2 and 3 clear the images on the screen (and in scrollback for 3), as kitty does.
+pub fn Terminal.images_erased(mut t: Terminal, all: bool) {
+    let info = t.screen_info()
+    let before = t.graphics.generation()
+    t.graphics.erase_display(info, all)
+    if t.graphics.generation() != before { t.damage.mark_all() }
+}
+
+/// XTSMGRAPHICS (CSI ? Pi ; Pa ; Pv S): color registers and the largest sixel image.
+pub fn Terminal.graphics_attributes(mut t: Terminal, params: engine.parser.Params) {
+    let item = params.get(0) ?? 0
+    let action = params.get(1) ?? 0
+    let max = engine.image.MAX_SIDE
+    if item == 1 && action >= 1 && action <= 4 {
+        t.reply("\x1b[?1;0;1024S")
+    } else if item == 2 && action >= 1 && action <= 3 {
+        let cell = t.cell_size()
+        let w = std.num.min(t.cols().to_u32() * cell.width, max)
+        let h = std.num.min(t.rows().to_u32() * cell.height, max)
+        t.reply("\x1b[?2;0;$w;${h}S")
+    } else if item == 2 && action == 4 {
+        t.reply("\x1b[?2;0;$max;${max}S")
+    } else if item == 1 || item == 2 {
+        t.reply("\x1b[?$item;2;0S")
+    } else {
+        t.reply("\x1b[?$item;1;0S")
+    }
+}
+
+/// Placeholder runs on the viewport's rows, when the screen has virtual placements.
+priv fn Terminal.placeholder_runs(t: Terminal) -> Vec<(u16, engine.image.placeholder.Run)> {
+    let out: Vec<(u16, engine.image.placeholder.Run)> = []
+    if !t.graphics.wants_placeholders(t.screen_index()) { return out }
+    let runs: Vec<engine.image.placeholder.Run> = []
+    let cells: Vec<engine.image.placeholder.Cell> = []
+    for y in 0..t.rows() {
+        cells.clear()
+        let row = t.viewport_row(y)
+        for x in 0..row.cols() { cells.push(t.placeholder_cell(row.cell(x))) }
+        runs.clear()
+        engine.image.placeholder.runs(cells, mut runs)
+        for r in runs { out.push((y, r)) }
+    }
+    out
+}
+
+priv fn Terminal.placeholder_cell(t: Terminal, cell: engine.cell.Cell) -> engine.image.placeholder.Cell {
+    // The placeholder, then up to three diacritics.
+    let chars: [u32; 4] = [cell.char() ?? 0, 0, 0, 0]
+    if t.grapheme(cell) is .Some(text) {
+        let n: u64 = 0
+        for c in text.chars() {
+            if n == 4 { break }
+            let cp: u32 = c
+            chars[n] = cp
+            n += 1
+        }
+    }
+    if chars[0] != engine.image.placeholder.PLACEHOLDER { return engine.image.placeholder.Cell {} }
+    let style = t.style(cell.style())
+    engine.image.placeholder.Cell {
+        placeholder: true,
+        id_low: color_id(style.fg),
+        placement: color_id(style.underline_color),
+        row: engine.image.placeholder.rowcolumn(chars[1]),
+        col: engine.image.placeholder.rowcolumn(chars[2]),
+        high: engine.image.placeholder.rowcolumn(chars[3]),
+    }
+}
+
+priv fn Terminal.viewport(t: Terminal) -> engine.image.Viewport {
+    engine.image.Viewport {
+        screen: t.screen_index(),
+        top: t.screen_top() - t.display_offset.to_i64(),
+        rows: t.rows(),
+        cell: t.cell_size(),
+    }
+}
+
+/// The image placements visible in the viewport, in draw order (lowest z first), into out.
+pub fn Terminal.image_placements(t: Terminal, mut out: Vec<engine.image.ImagePlacement>) {
+    t.graphics.visible(t.viewport(), t.placeholder_runs(), mut out)
+}
+
+/// The pixels of an image a placement shows.
+pub fn Terminal.image(t: Terminal, id: engine.image.ImageId) -> Option<engine.image.ImageView> { t.graphics.image(id) }
+
+/// Images held, every screen counted.
+pub fn Terminal.image_count(t: Terminal) -> u64 { t.graphics.image_count() }
+
+/// Changes whenever images or placements change (including animation frames); renderers can skip
+/// image work while it stays the same.
+pub fn Terminal.images_generation(t: Terminal) -> u64 { t.graphics.generation() }
+
+/// Advances the animations of images visible in the viewport to now_ms (any monotonic
+/// millisecond clock). Returns the milliseconds until the next frame is due, or none when
+/// nothing visible animates: the host only needs to wake (and call this again) then.
+pub fn Terminal.animate_images(mut t: Terminal, now_ms: u64) -> Option<u64> {
+    let runs = t.placeholder_runs()
+    let shown = t.graphics.shown(t.viewport(), runs)
+    let before = t.graphics.generation()
+    let next = t.graphics.animate(now_ms, shown)
+    if t.graphics.generation() != before { t.damage.mark_all() }
+    next
+}
+
+test "upload handoff commits before later text and keeps sync atomic" {
+    provide { std.os.Libc, engine.image.file.Sys } {
+        let chunks = "\x1b_Ga=T,f=24,s=2,v=1,i=1,m=1;/wAA\x1b\\\x1b_Gm=0;AP8A\x1b\\"
+        let inline = "\x1b]1337;File=inline=1:R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==\x07"
+        for (start, end, expected) in [("", "", 2u64), ("\x1b[?2026h", "\x1b[?2026l", 1)] {
+            let input = "old$start\rnew$chunks${inline}END$end\x1b[6n"
+            let bytes: Vec<u8> = []
+            bytes.push_str(input)
+            let reference = Terminal.new(TerminalOptions { sip: engine.intern.fixed_key() })
+            reference.feed(bytes)
+            assert reference.image_count() == 2
+            for size in [1u64, 9, input.len()] {
+                let t = Terminal.new(TerminalOptions { sip: engine.intern.fixed_key() })
+                let jobs: u64 = 0
+                let at: u64 = 0
+                while at < input.len() {
+                    let stop = std.num.min(at + size, input.len())
+                    while at < stop {
+                        let (n, job) = t.feed_part(bytes.view_of()[at..stop], true)
+                        assert n > 0
+                        at += n
+                        if move job is .Some(job) {
+                            jobs += 1
+                            let prepared = engine.image.Decode.prepare(move job)
+                            if !start.is_empty() {
+                                assert t.text() == "old"
+                                assert t.image_count() == 0
+                                assert t.synchronized_output()
+                            }
+                            t.commit_upload(move prepared)
+                        }
+                    }
+                }
+                assert jobs == expected
+                assert t.text() == reference.text()
+                assert t.cursor() == reference.cursor()
+                assert t.image_count() == 2
+                let control = Terminal.new(TerminalOptions { sip: engine.intern.fixed_key() })
+                control.feed(bytes)
+                assert t.take_output() == control.take_output()
+                let shown: Vec<engine.image.ImagePlacement> = []
+                t.image_placements(mut shown)
+                for p in shown {
+                    let .Some(got) = t.image(p.image) else { fail std.NotFound {} }
+                    let .Some(want) = control.image(p.image) else { fail std.NotFound {} }
+                    assert std.bytes.eq(got.rgba, want.rgba)
+                }
+            }
+        }
+    }
+}

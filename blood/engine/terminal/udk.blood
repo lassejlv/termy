@@ -29,8 +29,8 @@ const UDK_SELECTORS: [(u16, u8); 15] = [
 ]
 
 pub struct Udk {
-    /// The strings of F6 to F20, always 15.
-    keys: Vec<Option<Vec<u8>>>,
+    /// The strings of F6 to F20, always 15; an empty one is not defined.
+    keys: Vec<Vec<u8>>,
     locked: bool,
     loading: Option<Loading>,
 }
@@ -39,21 +39,27 @@ impl std.Default for Udk {
     fn default() -> Self { Udk { keys: no_keys(), locked: false, loading: .None } }
 }
 
-priv fn no_keys() -> Vec<Option<Vec<u8>>> {
-    let keys: Vec<Option<Vec<u8>>> = []
-    for _ in 0..UDK_SELECTORS.len() { keys.push(.None) }
+priv fn no_keys() -> Vec<Vec<u8>> {
+    let keys: Vec<Vec<u8>> = []
+    for _ in 0..UDK_SELECTORS.len() { keys.push([]) }
     keys
 }
 
 impl engine.snapshot.Wire for Udk {
     fn write(x: Self, mut w: engine.snapshot.Writer) {
-        for key in x.keys { engine.snapshot.Wire.write(key, mut w) }
+        for key in x.keys {
+            engine.snapshot.Wire.write(!key.is_empty(), mut w)
+            if !key.is_empty() { engine.snapshot.Wire.write(key, mut w) }
+        }
         engine.snapshot.Wire.write(x.locked, mut w)
         engine.snapshot.Wire.write(x.loading, mut w)
     }
     fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
-        let keys: Vec<Option<Vec<u8>>> = []
-        for _ in 0..UDK_SELECTORS.len() { keys.push(engine.snapshot.Wire.read(mut r)?) }
+        let keys = no_keys()
+        for i in 0..keys.len() {
+            let some: bool = engine.snapshot.Wire.read(mut r)?
+            if some { keys[i] = engine.snapshot.Wire.read(mut r)? }
+        }
         Udk { keys, locked: engine.snapshot.Wire.read(mut r)?, loading: engine.snapshot.Wire.read(mut r)? }
     }
 }
@@ -129,6 +135,70 @@ pub fn Loading.end_key(mut l: Loading) {
 priv fn udk_slot(selector: u16) -> Option<u64> {
     for i in 0..UDK_SELECTORS.len() { if UDK_SELECTORS[i].0 == selector { return .Some(i) } }
     .None
+}
+
+pub fn Terminal.udk_start(mut t: Terminal, params: engine.parser.Params) {
+    t.udk.loading = if t.security.allow_udk && !t.udk.locked {
+        .Some(Loading { clear_all: (params.get(0) ?? 0) == 0, lock: (params.get(1) ?? 0) == 0 })
+    } else {
+        .None
+    }
+}
+
+pub fn Terminal.cancel_udk_load(mut t: Terminal) { t.udk.loading = .None }
+
+pub fn Terminal.udk_put(mut t: Terminal, bytes: [u8]) {
+    let .Some(loading) = std.mem.take(mut t.udk.loading) else { return }
+    for b in bytes { loading.byte(b) }
+    t.udk.loading = .Some(move loading)
+}
+
+pub fn Terminal.udk_finish(mut t: Terminal) {
+    let .Some(loading) = std.mem.take(mut t.udk.loading) else { return }
+    if !t.security.allow_udk || t.udk.locked { return }
+    loading.end_key()
+    if loading.clear_all { t.udk.keys = no_keys() }
+    t.udk.locked = loading.lock
+    let Loading { defined, .. } = move loading
+    for item in move defined {
+        let (slot, string) = move item
+        t.udk.keys[slot] = []
+        let total = string.len()
+        for key in t.udk.keys { total += key.len() }
+        if total <= UDK_MAX_TOTAL { t.udk.keys[slot] = move string }
+    }
+}
+
+/// DSR CSI ? 25 n: CSI ? 20 n while keys may be defined, CSI ? 21 n when locked.
+pub fn Terminal.report_udk_status(mut t: Terminal) {
+    t.reply(if t.udk.locked { "\x1b[?21n" } else { "\x1b[?20n" })
+}
+
+/// What Shift+F6 to Shift+F20 send when a program defined it (and the policy allows).
+pub fn Terminal.user_defined_key(t: Terminal, key: engine.input.Key, mods: engine.input.Mods) -> Option<[u8]> {
+    let .F(n) = key else { return .None }
+    if !t.security.allow_udk || mods != engine.input.Mods.SHIFT { return .None }
+    for i in 0..UDK_SELECTORS.len() {
+        if UDK_SELECTORS[i].1 == n && !t.udk.keys[i].is_empty() { return .Some(t.udk.keys[i].view_of()) }
+    }
+    .None
+}
+
+/// Encodes a key with this terminal's modes: a user-defined key's string when there is one (on
+/// press and repeat), else engine.input.encode_key.
+pub fn Terminal.encode_key(t: Terminal, ev: engine.input.KeyEvent, mut out: Vec<u8>) {
+    if !(ev.action is .Release) && t.user_defined_key(ev.key, ev.mods) is .Some(string) {
+        out.push_bytes(string)
+        return
+    }
+    engine.input.encode_key(ev, t.input_modes(), mut out)
+}
+
+/// Unlocks the user-defined keys (the user's call, as in VT220 Set-Up), or with clear also
+/// forgets them.
+pub fn Terminal.unlock_user_defined_keys(mut t: Terminal, clear: bool) {
+    t.udk.locked = false
+    if clear { t.udk.keys = no_keys() }
 }
 
 test "udk loading never keeps more than one definition per selector" {

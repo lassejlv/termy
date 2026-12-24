@@ -1,0 +1,174 @@
+/// The OSC 8 hyperlink table, held to a memory budget.
+///
+/// Live links may hold at most `TerminalOptions.link_budget` bytes: URI, id
+/// and `ENTRY_OVERHEAD` each. A link that would pass the budget first starts
+/// a collection. If the live links still leave no room, the links only the
+/// oldest scrollback uses are taken off their cells, oldest first, until at
+/// most three quarters of the budget is in use; the cells keep their text and
+/// style. A link that still does not fit (the screen alone holds the budget)
+/// is dropped, and the next `RETRY_AFTER` such links are dropped without
+/// trying again.
+namespace engine.terminal
+
+/// `TerminalOptions.link_budget` by default.
+pub const DEFAULT_LINK_BUDGET: u64 = 16 << 20
+/// Bytes a link costs besides its URI and id: its table entries and the style entry that
+/// carries it. The Rust figure, so that both engines keep the same links.
+const ENTRY_OVERHEAD: u64 = 384
+/// Links dropped without trying to make room after an attempt failed.
+const RETRY_AFTER: u64 = 1024
+
+impl engine.intern.Key for Hyperlink {
+    fn key_hash(x: Self, sip: std.crypto.SipKey) -> u64 {
+        std.SipHash.sip_hash(x.uri, sip).rotate_left(17) ^ std.SipHash.sip_hash(x.id, sip)
+    }
+}
+
+pub struct Links {
+    table: engine.intern.Interner<Hyperlink>,
+    /// What the live links cost.
+    bytes: u64,
+    budget: u64,
+    retry_in: u64,
+}
+
+impl engine.snapshot.Wire for Links {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.table, mut w)
+        engine.snapshot.Wire.write(x.bytes, mut w)
+        engine.snapshot.Wire.write(x.budget, mut w)
+        engine.snapshot.Wire.write(x.retry_in, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Links {
+            table: engine.snapshot.Wire.read(mut r)?,
+            bytes: engine.snapshot.Wire.read(mut r)?,
+            budget: engine.snapshot.Wire.read(mut r)?,
+            retry_in: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+priv fn link_cost(link: Hyperlink) -> u64 { link.uri.len() + link.id.len() + ENTRY_OVERHEAD }
+
+pub fn Links.new(budget: u64, sip: std.crypto.SipKey) -> Links {
+    Links { table: engine.intern.Interner.new([Hyperlink {}], MAX_SIDE_ENTRIES, sip), bytes: 0, budget, retry_in: 0 }
+}
+
+/// The link of `id`; `.None` for ids this table never handed out.
+pub fn Links.get(l: Links, id: u32) -> Option<view Hyperlink> { l.table.try_get(id) }
+
+pub fn Links.id_bound(l: Links) -> u64 { l.table.id_bound() }
+
+/// Frees the ids not set in `marks` (see `Interner.sweep`).
+pub fn Links.sweep(mut l: Links, marks: engine.intern.Marks, min_collect: u64) {
+    l.table.sweep(marks, min_collect)
+    l.bytes = 0
+    for id in 1..l.table.id_bound() {
+        let link = l.table.get(id.to_u32())
+        if !link.uri.is_empty() { l.bytes += link_cost(link) }
+    }
+}
+
+priv fn Links.fits(l: Links, link: Hyperlink) -> bool { l.bytes + link_cost(link) <= l.budget }
+
+/// The id of OSC 8 link `key`; 0 (no link) when the budget has no room for it.
+pub fn Terminal.intern_link(mut t: Terminal, move key: Hyperlink) -> u32 {
+    if t.links.table.lookup(key) is .Some(id) { return id }
+    if t.links.table.wants_collect() { t.collect_garbage() }
+    if !t.links.fits(key) && !t.make_room_for(key) { return 0 }
+    let bytes = link_cost(key)
+    let id = t.links.table.insert(move key)
+    if id is .Some(_) { t.links.bytes += bytes }
+    id ?? 0
+}
+
+@cold
+priv fn Terminal.make_room_for(mut t: Terminal, key: Hyperlink) -> bool {
+    if t.links.retry_in > 0 {
+        t.links.retry_in -= 1
+        return false
+    }
+    t.collect_garbage()
+    if !t.links.fits(key) {
+        t.strip_old_links(t.links.budget / 4 * 3)
+        t.collect_garbage()
+    }
+    let fits = t.links.fits(key)
+    if !fits { t.links.retry_in = RETRY_AFTER }
+    fits
+}
+
+/// The line of a link that must stay: it is on a screen or the pen.
+const KEEP_LINK: u32 = 0xffff_ffff
+
+/// The link of a cell, 0 for none.
+priv fn cell_link(styles: engine.intern.Interner<StyleKey>, cell: engine.cell.Cell) -> u64 {
+    if !cell.flags().contains(engine.cell.CellFlags.HYPERLINK) { return 0 }
+    if styles.try_get(cell.style().id) is .Some(key) { key.link.to_u64() } else { 0 }
+}
+
+/// Takes the links only the oldest scrollback uses off their cells, oldest
+/// first, until the others cost at most `target` bytes. The next collection
+/// frees them.
+priv fn Terminal.strip_old_links(mut t: Terminal, target: u64) {
+    // The primary screen, taken out so that its cells and the style table change together.
+    let primary = engine.grid.Grid.unallocated()
+    if t.alt_active { std.mem.swap(mut primary, mut t.inactive) } else { std.mem.swap(mut primary, mut t.grid) }
+    t.strip_links_of(mut primary, target)
+    if t.alt_active { std.mem.swap(mut primary, mut t.inactive) } else { std.mem.swap(mut primary, mut t.grid) }
+    if t.display_offset > 0 { t.damage.mark_all() }
+}
+
+priv fn Terminal.strip_links_of(mut t: Terminal, mut primary: engine.grid.Grid, target: u64) {
+    // The newest scrollback line (plus one) each link is on; KEEP_LINK for links
+    // on the screens or the pens, 0 for links on no cell. Link 0 stands for none and is unused.
+    let history = primary.history_len()
+    let newest: Vec<u32> = Vec.filled(t.links.id_bound(), 0)
+    let pen = t.cursor.pen.link.to_u64()
+    if pen < newest.len() { newest[pen] = KEEP_LINK }
+    primary.for_each_cell_in(history, primary.total_lines()) { c => keep_link(mut newest, cell_link(t.styles, c)) }
+    // One of the two is the empty grid that stands in for the primary.
+    t.grid.for_each_cell { c => keep_link(mut newest, cell_link(t.styles, c)) }
+    t.inactive.for_each_cell { c => keep_link(mut newest, cell_link(t.styles, c)) }
+    for line in 0..history {
+        primary.for_each_cell_in(line, line + 1) { c =>
+            let link = cell_link(t.styles, c)
+            if link != 0 && link < newest.len() && newest[link] != KEEP_LINK { newest[link] = line.to_u32() + 1 }
+        }
+    }
+    let old: Vec<(u32, u32)> = []
+    for id in 1..newest.len() {
+        if newest[id] != 0 && newest[id] != KEEP_LINK { old.push((newest[id], id.to_u32())) }
+    }
+    old.sort_unstable_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) }
+    let strip = engine.intern.Marks.new(newest.len())
+    let bytes = t.links.bytes
+    let through: u64 = 0
+    for entry in old {
+        if bytes <= target { break }
+        if t.links.get(entry.1) is .Some(link) { bytes -= link_cost(link) }
+        strip.set(entry.1.to_u64())
+        through = entry.0.to_u64()
+    }
+    // The same style without its link, per style id.
+    let unlinked: Vec<u32> = Vec.filled(t.styles.id_bound(), NO_ID)
+    primary.map_cells_in(0, through) { mut cell =>
+        let link = cell_link(t.styles, cell)
+        if link != 0 && strip.get(link) {
+            let id = cell.style().id
+            if unlinked[id.to_u64()] == NO_ID { unlinked[id.to_u64()] = unlinked_style(mut t.styles, id) }
+            cell.set_style(engine.style.StyleId { id: unlinked[id.to_u64()] })
+            cell.set_flags(cell.flags().without(engine.cell.CellFlags.HYPERLINK))
+        }
+    }
+}
+
+priv fn keep_link(mut newest: Vec<u32>, link: u64) { if link != 0 && link < newest.len() { newest[link] = KEEP_LINK } }
+
+priv fn unlinked_style(mut styles: engine.intern.Interner<StyleKey>, id: u32) -> u32 {
+    let plain = StyleKey { style: styles.get(id).style, link: 0 }
+    if plain == (StyleKey {}) { return 0 }
+    if styles.lookup(plain) is .Some(found) { return found }
+    styles.insert_spare(plain) ?? 0
+}

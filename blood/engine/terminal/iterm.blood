@@ -39,3 +39,146 @@ impl engine.snapshot.Wire for UserVars {
         }
     }
 }
+
+/// OSC 1337 ; command [= value]. `st` terminates replies.
+pub fn Terminal.osc_iterm(mut t: Terminal, rest: [u8], st: str) {
+    let (command, value) = split_once(rest, '=')
+    match utf8(command) ?? "" {
+        "SetMark" => {
+            let y = t.cursor.y
+            let row = t.grid.row_mut(y)
+            row.add_marks(engine.grid.ShellMarks.BOOKMARK, .None)
+            t.mark_row(y)
+        }
+        "ClearScrollback" => t.erase_display(3, false),
+        "CurrentDir" => {
+            if plain_text(value, ITERM_MAX_PATH) is .Some(dir) && !dir.is_empty() { t.events.push(.Cwd(dir)) }
+        }
+        "RemoteHost" => {
+            if plain_text(value, MAX_HOST) is .Some(host) { t.events.push(.RemoteHost(host)) }
+        }
+        "SetUserVar" => t.set_user_var(value),
+        "ReportVariable" => t.report_variable(value, st),
+        "ReportCellSize" => {
+            let (w, h) = t.cell_pixels
+            if w > 0 && h > 0 { t.reply("\x1b]1337;ReportCellSize=$h.0;$w.0;1.0$st") }
+        }
+        "CursorShape" => {
+            if value == b"0" { t.cursor_shape = .Block }
+            else if value == b"1" { t.cursor_shape = .Bar }
+            else if value == b"2" { t.cursor_shape = .Underline }
+        }
+        "RequestAttention" => match utf8(value) ?? "" {
+            "yes" => t.events.push(.Attention(.Continuous)),
+            "once" | "fireworks" => t.events.push(.Attention(.Once)),
+            "no" => t.events.push(.Attention(.Stop)),
+            _ => {}
+        },
+        "StealFocus" => t.events.push(.WindowOp(.Raise)),
+        "SetBadgeFormat" => t.set_badge(value),
+        "Copy" => {
+            let (_, encoded) = split_once(value, ':')
+            if t.clipboard.write && engine.base64.decode(encoded) is .Some(data) {
+                t.events.push(.ClipboardStore { selection: 'c', data })
+            }
+        }
+        "Notification" => t.iterm_notification(value),
+        "SetColors" => t.iterm_set_colors(value),
+        "File" | "MultipartFile" | "FilePart" | "FileEnd" => t.iterm_file(command, value),
+        _ => {}
+    }
+}
+
+/// `SetBadgeFormat=base64`: control characters but newlines refuse it.
+priv fn Terminal.set_badge(mut t: Terminal, encoded: [u8]) {
+    let .Some(badge) = utf8_from_base64(encoded) else { return }
+    if badge.len() > MAX_BADGE || has_control(badge, '\n') || badge == t.badge { return }
+    t.badge = badge.clone()
+    t.events.push(.Badge(badge))
+}
+
+/// iTerm2's tab color, one channel at a time: `OSC 6 ; 1 ; bg ; red|green|blue ;
+/// brightness ; N ST` (0-255, the others from the current color or black), and
+/// `OSC 6 ; 1 ; bg ; * ; default ST` for none.
+pub fn Terminal.osc_tab_color(mut t: Terminal, rest: [u8]) {
+    let (channel, tail) = split_once(rest, ';')
+    let (what, tail) = split_once(tail, ';')
+    let (value, _) = split_once(tail, ';')
+    let color: Option<Rgb> = .None
+    if what == b"brightness" {
+        let .Some(v) = number(value) else { return }
+        let v = std.num.min(v, 255).to_u8()
+        let c = t.tab_color ?? Rgb.new(0, 0, 0)
+        if channel == b"red" { c.r = v }
+        else if channel == b"green" { c.g = v }
+        else if channel == b"blue" { c.b = v }
+        else { return }
+        color = .Some(c)
+    } else if !(channel == b"*" && what == b"default") {
+        return
+    }
+    if color != t.tab_color {
+        t.tab_color = color
+        t.events.push(.TabColor(color))
+    }
+}
+
+/// The tab color the program set (iTerm2's OSC 6), for the tab or the title bar.
+pub fn Terminal.tab_color(t: Terminal) -> Option<Rgb> { t.tab_color }
+
+/// The badge OSC 1337 SetBadgeFormat set: text to draw large and faint over the terminal
+/// (iTerm2 expands `\(user.name)` references to user variables in it; the embedder may).
+pub fn Terminal.badge(t: Terminal) -> view str { t.badge }
+
+/// The value of user variable `name` (OSC 1337 SetUserVar; without the `user.` prefix).
+pub fn Terminal.user_var(t: Terminal, name: str) -> Option<view str> {
+    for i in 0..t.user_vars.vars.len() { if t.user_vars.vars[i].0 == name { return .Some(t.user_vars.vars[i].1) } }
+    .None
+}
+
+/// Every user variable and its value, oldest first.
+pub fn Terminal.user_vars(t: Terminal) -> [(str, str)] { t.user_vars.vars.view_of() }
+
+/// `SetUserVar=name=base64`.
+priv fn Terminal.set_user_var(mut t: Terminal, value: [u8]) {
+    let (name, encoded) = split_once(value, '=')
+    if name.is_empty() || name.len() > MAX_VAR_NAME { return }
+    for b in name { if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' && b != '-' { return } }
+    let .Some(data) = engine.base64.decode(encoded) else { return }
+    let .Some(value) = plain_text(data, MAX_VAR_VALUE) else { return }
+    let name = std.text.from_utf8_lossy(name)
+    t.user_vars.vars.retain { v => v.0 != name }
+    if t.user_vars.vars.len() == MAX_USER_VARS { let _ = t.user_vars.vars.try_remove(0) }
+    t.user_vars.vars.push((name.clone(), value))
+    t.events.push(.UserVar { name })
+}
+
+/// `ReportVariable=base64 name`: answers `user.*` variables (the program's own), base64
+/// encoded; anything else, iTerm2's session variables included, gets an empty answer.
+priv fn Terminal.report_variable(mut t: Terminal, value: [u8], st: str) {
+    let reply: Vec<u8> = b"\x1b]1337;ReportVariable="
+    let name = utf8_from_base64(value) ?? ""
+    if name.starts_with("user.") && t.user_var(name[5..]) is .Some(found) { engine.base64.encode(found, mut reply) }
+    reply.push_bytes(st)
+    t.reply_bytes(reply)
+}
+
+/// `Notification=title=b64;subtitle=b64;message=b64` (all optional). The subtitle leads
+/// the body; `image`, a path on the host, is not used.
+priv fn Terminal.iterm_notification(mut t: Terminal, value: [u8]) {
+    let title = ""
+    let subtitle = ""
+    let message = ""
+    let pairs = Fields.new(value, ';')
+    while pairs.next() is .Some(pair) {
+        let (key, encoded) = split_once(pair, '=')
+        if key != b"title" && key != b"subtitle" && key != b"message" { continue }
+        let .Some(data) = engine.base64.decode(encoded) else { return }
+        let .Some(text) = plain_text(data, ITERM_MAX_NOTIFICATION) else { return }
+        if key == b"title" { title = text }
+        else if key == b"subtitle" { subtitle = text }
+        else { message = text }
+    }
+    let body = if subtitle.is_empty() { message } else if message.is_empty() { subtitle } else { "$subtitle\n$message" }
+    if !title.is_empty() || !body.is_empty() { t.events.push(.Notification { title, body }) }
+}

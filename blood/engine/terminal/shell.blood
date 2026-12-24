@@ -21,3 +21,135 @@ pub struct Command {
     /// The exit status it finished with, if the shell sent one.
     exit: Option<u8>,
 }
+
+/// OSC 133 ; L | A | N | P | B | I | C | D [; status] [; options]: marks the cursor row
+/// and follows the prompt (see `prompt.blood`).
+pub fn Terminal.osc_shell_mark(mut t: Terminal, rest: [u8]) {
+    let (command, options) = split_once(rest, ';')
+    if command.len() != 1 { return }
+    let marks = engine.grid.ShellMarks.NONE
+    let exit: Option<u8> = .None
+    match command[0] {
+        'L' => {
+            t.fresh_line()
+            return
+        }
+        'A' | 'N' => {
+            t.fresh_line()
+            marks = t.prompt_start(options, true)
+        }
+        'P' => marks = t.prompt_start(options, false),
+        'B' | 'I' => {
+            t.input_start(command[0] == 'I')
+            marks = engine.grid.ShellMarks.INPUT
+        }
+        'C' => {
+            t.output_start(options)
+            marks = engine.grid.ShellMarks.OUTPUT
+        }
+        'D' => {
+            t.command_end()
+            marks = engine.grid.ShellMarks.DONE
+            if t.cursor.x == 0 && !t.cursor.pending_wrap { marks = marks.union(engine.grid.ShellMarks.DONE_AT_START) }
+            let (status, _) = split_once(options, ';')
+            exit = exit_status(status)
+        }
+        _ => return,
+    }
+    if marks.is_empty() { return }
+    let y = t.cursor.y
+    let row = t.grid.row_mut(y)
+    row.add_marks(marks, exit)
+    t.mark_row(y)
+}
+
+/// OSC 9 ; body (iTerm2), unless it is one of ConEmu's numbered commands.
+pub fn Terminal.osc_notify(mut t: Terminal, rest: [u8]) {
+    if !t.osc_conemu(rest) { t.notify(b"", rest) }
+}
+
+/// OSC 777 ; notify ; title ; body (urxvt).
+pub fn Terminal.osc_rxvt(mut t: Terminal, rest: [u8]) {
+    let (verb, tail) = split_once(rest, ';')
+    if verb == b"notify" {
+        let (title, body) = split_once(tail, ';')
+        t.notify(title, body)
+    }
+}
+
+priv fn Terminal.notify(mut t: Terminal, title: [u8], body: [u8]) {
+    if title.is_empty() && body.is_empty() { return }
+    t.events.push(.Notification {
+        title: text_prefix(title, SHELL_MAX_NOTIFICATION),
+        body: text_prefix(body, SHELL_MAX_NOTIFICATION),
+    })
+}
+
+/// The absolute line of the next prompt (OSC 133;A) or mark (OSC 1337
+/// SetMark) after line `from` toward newer lines, or of the previous one
+/// before it toward older lines, on the active screen; without `from`, from
+/// the oldest or the newest line.
+pub fn Terminal.prompt_line(t: Terminal, from: Option<u64>, direction: engine.search.Direction) -> Option<u64> {
+    let first = t.grid.first_line()
+    let total = t.grid.total_lines()
+    match direction {
+        .Forward => {
+            let start: u64 = if from is .Some(line) { std.num.min(line.saturating_add(1).saturating_sub(first), total) } else { 0 }
+            for i in start..total { if t.is_prompt_line(i) { return .Some(first + i) } }
+        }
+        .Backward => {
+            let end = if from is .Some(line) { std.num.min(line.saturating_sub(first), total) } else { total }
+            while end > 0 {
+                end -= 1
+                if t.is_prompt_line(end) { return .Some(first + end) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn Terminal.is_prompt_line(t: Terminal, i: u64) -> bool {
+    let marks = t.grid.meta(i).marks()
+    marks.contains(engine.grid.ShellMarks.PROMPT) || marks.contains(engine.grid.ShellMarks.BOOKMARK)
+}
+
+/// The nearest line at or before `from` (toward older lines) that holds `mark`.
+priv fn Terminal.marked_before(t: Terminal, from: u64, mark: engine.grid.ShellMarks) -> Option<u64> {
+    let i = from + 1
+    while i > 0 {
+        i -= 1
+        if t.grid.meta(i).marks().contains(mark) { return .Some(i) }
+    }
+    .None
+}
+
+/// The most recent command that started output (OSC 133;C) on the active screen.
+pub fn Terminal.last_command(t: Terminal) -> Option<Command> {
+    let first = t.grid.first_line()
+    let total = t.grid.total_lines()
+    let .Some(output) = t.marked_before(total - 1, engine.grid.ShellMarks.OUTPUT) else { return .None }
+    let prompt: Option<u64> = if t.marked_before(output, engine.grid.ShellMarks.PROMPT) is .Some(i) { .Some(first + i) } else { .None }
+    let end = t.grid.history_len() + t.cursor.y.to_u64() + 1
+    let exit: Option<u8> = .None
+    let finished = false
+    for i in output..total {
+        let meta = t.grid.meta(i)
+        if meta.marks().contains(engine.grid.ShellMarks.DONE) {
+            finished = true
+            exit = meta.exit_status()
+            end = if meta.marks().contains(engine.grid.ShellMarks.DONE_AT_START) { i } else { i + 1 }
+            break
+        }
+    }
+    .Some(Command { prompt, output_start: first + output, output_end: first + std.num.max(end, output), finished, exit })
+}
+
+/// An OSC 133;D status: a decimal number, 255 for anything above or negative.
+priv fn exit_status(digits: [u8]) -> Option<u8> {
+    let negative = digits.starts_with(b"-")
+    let digits = if negative { digits[1..] } else { digits }
+    if digits.is_empty() || !all_digits(digits) { return .None }
+    let value: u32 = 0
+    for d in digits { value = std.num.min(value * 10 + (d - '0').to_u32(), 255) }
+    .Some(if negative { 255 } else { value.to_u8() })
+}

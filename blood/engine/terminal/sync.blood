@@ -1,0 +1,336 @@
+/// Synchronized output, DEC mode 2026, buffered in the engine as Termy's previous engine
+/// did: once a program sets the mode, its output is held as bytes (never a copy of the screen)
+/// until it resets the mode, sends RIS, fills `MAX_SYNC_BYTES`, or `SYNC_TIMEOUT` passes
+/// without a new begin; then the held bytes are parsed at once. Whoever reads the screen sees
+/// the frame before the update or after it, never half of one. A second parser scans the held
+/// bytes for the end, so a split escape sequence or string ends it exactly where the screen
+/// parser would.
+namespace engine.terminal
+
+/// Most bytes held; an update this large is shown at once.
+pub const MAX_SYNC_BYTES: u64 = 2 << 20
+/// How long an update may wait for its end after its last begin, in nanoseconds.
+pub const SYNC_TIMEOUT: u64 = 150_000_000
+/// Repeated begins extend the wait, but never past this from the first: a program can't keep
+/// the screen frozen.
+const SYNC_MAX_HOLD: u64 = 1_000_000_000
+/// The held bytes' buffer is kept between updates up to this size.
+const RETAINED_SYNC_BYTES: u64 = 64 << 10
+
+pub struct SyncUpdate {
+    scanner: engine.parser.Parser = engine.parser.Parser {},
+    marker: Marker = Marker {},
+    bytes: Vec<u8> = [],
+    deadline: Option<engine.time.Instant> = .None,
+    started: Option<engine.time.Instant> = .None,
+    /// The screen parser should stop: an update began in what it is parsing.
+    pause: bool = false,
+    /// The held bytes are being parsed: a begin among them doesn't start another update.
+    replaying: bool = false,
+    /// How many of `bytes` were parsed when an image file stopped the replay.
+    replay_at: u64 = 0,
+    /// The update goes on after this replay, held since this first begin.
+    resume: Option<engine.time.Instant> = .None,
+}
+
+impl engine.snapshot.Wire for SyncUpdate {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.scanner, mut w)
+        engine.snapshot.Wire.write(x.marker, mut w)
+        w.bytes(x.bytes.view_of()[x.replay_at..])
+        engine.snapshot.Wire.write(x.deadline, mut w)
+        engine.snapshot.Wire.write(x.started, mut w)
+        engine.snapshot.Wire.write(x.pause, mut w)
+        engine.snapshot.Wire.write(x.replaying, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        SyncUpdate {
+            scanner: engine.snapshot.Wire.read(mut r)?,
+            marker: engine.snapshot.Wire.read(mut r)?,
+            bytes: engine.snapshot.Wire.read(mut r)?,
+            deadline: engine.snapshot.Wire.read(mut r)?,
+            started: engine.snapshot.Wire.read(mut r)?,
+            pause: engine.snapshot.Wire.read(mut r)?,
+            replaying: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+/// Finds where a held update ends: its end, RIS, or a query. A program that asks something
+/// mid-update and waits for the answer would otherwise stall until the timeout, so a query
+/// shows what came before it, is answered, and the rest of the update is held again.
+pub struct Marker {
+    saved_sync: Option<bool> = .None,
+    ended: bool = false,
+    begun: bool = false,
+    query: bool = false,
+    /// A DECRQSS, XTGETTCAP or XTGETXRES string is open; its end is a query.
+    dcs_query: bool = false,
+    preload: engine.image.Preload = engine.image.Preload {},
+    defer_images: bool = false,
+}
+
+impl engine.snapshot.Wire for Marker {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.saved_sync, mut w)
+        engine.snapshot.Wire.write(x.ended, mut w)
+        engine.snapshot.Wire.write(x.begun, mut w)
+        engine.snapshot.Wire.write(x.query, mut w)
+        engine.snapshot.Wire.write(x.dcs_query, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Marker {
+            saved_sync: engine.snapshot.Wire.read(mut r)?,
+            ended: engine.snapshot.Wire.read(mut r)?,
+            begun: engine.snapshot.Wire.read(mut r)?,
+            query: engine.snapshot.Wire.read(mut r)?,
+            dcs_query: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+/// A query or an end among one or two intermediates and a final byte.
+priv fn csi_queries(a: u8, b: u8, action: u8, first: u16) -> bool {
+    match a {
+        0 => match action {
+            'n' | 'c' => true,
+            'x' => first <= 1,
+            't' => first == 11 || first >= 13 && first <= 16 || first >= 18 && first <= 21,
+            _ => false,
+        },
+        '?' => match b {
+            0 => match action {
+                'n' | 'u' | 'm' | 'S' | 'e' => true,
+                _ => false,
+            },
+            '$' => action == 'p',
+            _ => false,
+        },
+        '>' => b == 0 && (action == 'c' || action == 'q' || action == 'g'),
+        '=' => b == 0 && action == 'c',
+        '$' => b == 0 && (action == 'p' || action == 'w' && (first == 1 || first == 2)),
+        '*' => b == 0 && action == 'y',
+        '#' => b == 0 && (action == '|' || action == 'R' || action == 'S'),
+        '"' => b == 0 && action == 'v',
+        '&' => b == 0 && action == 'u',
+        '\'' => b == 0 && action == '|',
+        _ => false,
+    }
+}
+
+/// Some field of `list` between `sep`s is `want`.
+priv fn has_field(list: [u8], sep: u8, want: [u8]) -> bool {
+    let fields = Fields.new(list, sep)
+    while fields.next() is .Some(field) { if std.bytes.eq(field, want) { return true } }
+    false
+}
+
+/// Whether OSC `data` asks something.
+priv fn osc_queries(data: [u8]) -> bool {
+    let parts = split_once(data, ';')
+    let rest = parts.1
+    let .Some(command) = number(parts.0) else { return false }
+    match command {
+        4 | 5 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 => has_field(rest, ';', b"?"),
+        21 => {
+            let fields = Fields.new(rest, ';')
+            while fields.next() is .Some(field) { if field.ends_with(b"=?") { return true } }
+            false
+        }
+        22 | 50 => rest.starts_with(b"?"),
+        52 => std.bytes.eq(split_once(rest, ';').1, b"?"),
+        60 | 61 | 62 => true,
+        99 => {
+            let metadata = split_once(rest, ';').0
+            has_field(metadata, ':', b"p=?") || has_field(metadata, ':', b"p=alive")
+        }
+        1337 => {
+            let key = split_once(rest, '=').0
+            std.bytes.eq(key, b"ReportCellSize") || std.bytes.eq(key, b"ReportVariable")
+        }
+        5522 => has_field(split_once(rest, ';').0, ':', b"type=read"),
+        7501 => std.bytes.eq(rest, b"?"),
+        _ => false,
+    }
+}
+
+impl engine.parser.Perform for Marker {
+    fn print(mut p: Self, c: u32) {}
+    fn print_ascii(mut p: Self, bytes: [u8]) {}
+    fn execute(mut p: Self, byte: u8) {}
+
+    fn csi_dispatch(mut p: Self, params: engine.parser.Params, intermediates: [u8], ignore: bool, action: u8) {
+        if ignore { return }
+        let a: u8 = if intermediates.len() > 0 { intermediates[0] } else { 0 }
+        let b: u8 = if intermediates.len() > 1 { intermediates[1] } else { 0 }
+        if csi_queries(a, b, action, params.get(0) ?? 0) { p.query = true }
+        if a != '?' || b != 0 || !has_sync_mode(params) { return }
+        match action {
+            'h' => p.begun = true,
+            'l' => p.ended = true,
+            's' => p.saved_sync = .Some(true),
+            'r' => {
+                if p.saved_sync is .Some(on) {
+                    if on { p.begun = true } else { p.ended = true }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn esc_dispatch(mut p: Self, intermediates: [u8], ignore: bool, byte: u8) {
+        if ignore || !intermediates.is_empty() { return }
+        if byte == 'c' { p.ended = true }
+        if byte == 'Z' { p.query = true }
+    }
+
+    fn apc_dispatch(mut p: Self, data: [u8]) { if p.defer_images { p.preload.apc(data) } }
+
+    fn osc_dispatch(mut p: Self, data: [u8], bell_terminated: bool) {
+        if p.defer_images { p.preload.osc(data) }
+        if osc_queries(data) { p.query = true }
+    }
+
+    fn hook(mut p: Self, params: engine.parser.Params, intermediates: [u8], ignore: bool, action: u8) {
+        p.dcs_query = !ignore && intermediates.len() == 1
+            && (intermediates[0] == '$' && action == 'q'
+                || intermediates[0] == '+' && (action == 'q' || action == 'Q'))
+    }
+
+    fn unhook(mut p: Self) {
+        if p.dcs_query { p.query = true }
+        p.dcs_query = false
+    }
+
+    fn paused(mut p: Self) -> bool { p.ended || p.query }
+}
+
+/// Mode 2026, alone in its group, is among the parameters.
+priv fn has_sync_mode(params: engine.parser.Params) -> bool {
+    let groups = params.iter()
+    while groups.next() is .Some(group) { if group.len() == 1 && group[0] == 2026 { return true } }
+    false
+}
+
+/// Mode 2026 was set: hold what follows, unless it is the held bytes being parsed.
+pub fn Terminal.begin_sync(mut t: Terminal) {
+    if t.sync.replaying || t.sync.deadline is .Some(_) { return }
+    let now = engine.time.Instant.now()
+    t.hold_from(now, now)
+    t.sync.pause = true
+}
+
+/// When an update last begun `now` and first begun at `started` must be shown.
+priv fn hold_until(now: engine.time.Instant, started: engine.time.Instant) -> engine.time.Instant {
+    let limit = std.num.max(started.plus(SYNC_MAX_HOLD).ns, now.ns)
+    engine.time.Instant { ns: std.num.min(now.plus(SYNC_TIMEOUT).ns, limit) }
+}
+
+priv fn Terminal.hold_from(mut t: Terminal, now: engine.time.Instant, started: engine.time.Instant) {
+    t.sync.bytes.clear()
+    t.sync.scanner = engine.parser.Parser.new()
+    t.sync.scanner.set_utf8(t.utf8)
+    let saved: Option<bool> = .None
+    for mode in t.saved_modes { if mode.0 == 2026 && saved is .None { saved = .Some(mode.1) } }
+    t.sync.marker = Marker { saved_sync: saved }
+    t.sync.deadline = .Some(hold_until(now, started))
+    t.sync.started = .Some(started)
+}
+
+/// For the screen parser: stop after the sequence that began an update.
+@inline
+pub fn Terminal.take_sync_pause(mut t: Terminal) -> bool {
+    let pause = t.sync.pause
+    t.sync.pause = false
+    pause
+}
+
+@inline
+pub fn Terminal.holding_sync(t: Terminal) -> bool { t.sync.deadline is .Some(_) }
+
+/// Holds bytes of an update and shows it when it ends (or asks something); returns how
+/// many bytes it took, up to and including that sequence.
+pub fn Terminal.hold_sync(mut t: Terminal, bytes: [u8], defer_images: bool) -> u64 {
+    let room = std.num.min(bytes.len(), MAX_SYNC_BYTES - t.sync.bytes.len())
+    t.sync.marker.begun = false
+    t.sync.marker.ended = false
+    t.sync.marker.query = false
+    t.sync.marker.defer_images = defer_images
+    let taken = t.sync.scanner.advance(mut t.sync.marker, bytes[..room])
+    t.sync.bytes.push_bytes(bytes[..taken])
+    let ended = t.sync.marker.ended
+    if t.sync.marker.begun && !ended {
+        let now = engine.time.Instant.now()
+        t.sync.deadline = .Some(hold_until(now, t.sync.started ?? now))
+    }
+    if ended || t.sync.marker.query || t.sync.bytes.len() == MAX_SYNC_BYTES {
+        if defer_images && !t.sync.marker.preload.is_empty() {
+            let queue = std.mem.take(mut t.sync.marker.preload)
+            t.graphics.pending = .Some(Box.new(engine.image.Decode.batch(move queue, t.graphics.limit())))
+        } else {
+            t.complete_batch()
+        }
+    }
+    taken
+}
+
+/// Shows the held update; one that only asked something goes on being held.
+pub fn Terminal.complete_batch(mut t: Terminal) {
+    t.sync.resume = if t.sync.marker.query && !t.sync.marker.ended { t.sync.started } else { .None }
+    t.commit_sync()
+}
+
+/// Parses the held update.
+pub fn Terminal.commit_sync(mut t: Terminal) {
+    if t.sync.deadline is .None { return }
+    t.sync.deadline = .None
+    t.sync.started = .None
+    t.sync.marker.preload = engine.image.Preload {}
+    t.sync.replaying = true
+    t.sync.replay_at = 0
+    t.continue_replay()
+}
+
+/// Parses the rest of a held update: all of it, unless an image file must be read first. The
+/// commit of that image calls this again.
+pub fn Terminal.continue_replay(mut t: Terminal) {
+    if !t.sync.replaying || t.wants_image_files() { return }
+    let bytes = std.mem.take(mut t.sync.bytes)
+    let at = t.sync.replay_at
+    t.invalidate_content()
+    let taken = t.parse(bytes[at..])
+    if t.wants_image_files() {
+        t.sync.bytes = move bytes
+        t.sync.replay_at = at + taken
+        return
+    }
+    t.sync.replaying = false
+    t.sync.replay_at = 0
+    t.graphics.ready = engine.image.Ready {}
+    bytes.clear()
+    if bytes.cap() > RETAINED_SYNC_BYTES { bytes = Vec.with_capacity(RETAINED_SYNC_BYTES) }
+    t.sync.bytes = move bytes
+    let resume = t.sync.resume
+    t.sync.resume = .None
+    if t.modes.sync_output && resume is .Some(started) { t.hold_from(engine.time.Instant.now(), started) }
+}
+
+/// When a held synchronized update (mode 2026) must be shown even without its end: wake
+/// up then and call [`Terminal.commit_sync_if_due`]. `.None` while nothing is held.
+pub fn Terminal.sync_deadline(t: Terminal) -> Option<engine.time.Instant> { t.sync.deadline }
+
+/// Shows a held update whose deadline passed; returns whether it did. Like a feed, it can leave
+/// an image file to read ([`Terminal.read_image_files`]).
+pub fn Terminal.commit_sync_if_due(mut t: Terminal, now: engine.time.Instant) -> bool {
+    let .Some(deadline) = t.sync.deadline else { return false }
+    now >= deadline && t.flush_sync()
+}
+
+/// Shows a held update now (an embedder's own hold limit, a screenshot); returns whether
+/// one was held.
+pub fn Terminal.flush_sync(mut t: Terminal) -> bool {
+    if !t.holding_sync() { return false }
+    t.commit_sync()
+    t.flush_cluster()
+    true
+}

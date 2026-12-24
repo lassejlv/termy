@@ -1,0 +1,290 @@
+/// Rectangular areas and columns (VT420 and up): DECCRA copy, DECFRA fill, DECERA and DECSERA
+/// erase, DECCARA and DECRARA attribute changes under DECSACE, the DECRQCRA checksum (with
+/// xterm's XTCHECKSUM), and DECIC / DECDC / DECBI / DECFI column editing. Coordinates are
+/// 1-based, relative to the margins in origin mode, and clipped to the page; there is one page.
+namespace engine.terminal
+
+/// A rectangle of screen cells, inclusive.
+@derive(Copy, Eq, Show)
+pub struct Rect { top: u16, left: u16, bottom: u16, right: u16 }
+
+/// DECCARA and DECRARA attributes, by SGR number.
+const CHANGEABLE: [(u16, engine.style.Attrs); 7] = [
+    (1, engine.style.Attrs.BOLD),
+    (2, engine.style.Attrs.FAINT),
+    (3, engine.style.Attrs.ITALIC),
+    (5, engine.style.Attrs.BLINK),
+    (7, engine.style.Attrs.INVERSE),
+    (8, engine.style.Attrs.INVISIBLE),
+    (9, engine.style.Attrs.STRIKE),
+]
+
+/// The rectangle in parameters first to first + 3 (top, left, bottom, right); none when it is
+/// empty.
+pub fn Terminal.rect(t: Terminal, params: engine.parser.Params, first: u64) -> Option<Rect> {
+    let r = t.corners(params, first)
+    if r.top <= r.bottom && r.left <= r.right { .Some(r) } else { .None }
+}
+
+/// The corners in parameters first to first + 3, unchecked.
+priv fn Terminal.corners(t: Terminal, params: engine.parser.Params, first: u64) -> Rect {
+    let m = t.margins
+    if t.modes.origin {
+        Rect {
+            top: corner(params, first, m.top, m.top, m.bottom),
+            left: corner(params, first + 1, m.left, m.left, m.right),
+            bottom: corner(params, first + 2, m.top, m.bottom, m.bottom),
+            right: corner(params, first + 3, m.left, m.right, m.right),
+        }
+    } else {
+        let y = t.rows() - 1
+        let x = t.cols() - 1
+        Rect {
+            top: corner(params, first, 0, 0, y),
+            left: corner(params, first + 1, 0, 0, x),
+            bottom: corner(params, first + 2, 0, y, y),
+            right: corner(params, first + 3, 0, x, x),
+        }
+    }
+}
+
+/// Parameter i as a 0-based coordinate from offset on, default when it is 0 or missing.
+priv fn corner(params: engine.parser.Params, i: u64, offset: u16, default: u16, max: u16) -> u16 {
+    let v = params.get(i) ?? 0
+    std.num.min(if v > 0 { (v - 1).saturating_add(offset) } else { default }, max)
+}
+
+/// DECCRA CSI Pts;Pls;Pbs;Prs;Pps;Ptd;Pld;Ppd $ v.
+pub fn Terminal.copy_rect(mut t: Terminal, params: engine.parser.Params) {
+    let .Some(src) = t.rect(params, 0) else { return }
+    // Only the destination's top-left corner is given.
+    let dst = t.corners(params, 5)
+    let rows = std.num.min(src.bottom - src.top, t.rows() - 1 - dst.top)
+    let cols = std.num.min(src.right - src.left, t.cols() - 1 - dst.left) + 1
+    let copied: Vec<engine.cell.Cell> = []
+    for dy in 0..rows + 1 {
+        let row = t.grid.row(src.top + dy)
+        for dx in 0..cols { copied.push(row.cell(src.left + dx)) }
+    }
+    let x = dst.left.to_u64()
+    let n = cols.to_u64()
+    for dy in 0..rows + 1 {
+        let y = dst.top + dy
+        let row = t.grid.row_mut(y)
+        row.split_wide(x)
+        row.split_wide(x + n)
+        let cells = row.cells_for_write(x, x + n)
+        for dx in 0..n { cells[dx] = copied[dy.to_u64() * n + dx] }
+        t.mark_row(y)
+    }
+}
+
+/// DECFRA CSI Pch;Pt;Pl;Pb;Pr $ x: the character in the pen's rendition.
+pub fn Terminal.fill_rect(mut t: Terminal, params: engine.parser.Params) {
+    let ch = (params.get(0) ?? 0).to_u32()
+    if !(ch >= 0x20 && ch <= 0x7e || ch >= 0xa0 && ch <= 0xff) { return }
+    let .Some(r) = t.rect(params, 1) else { return }
+    let cell = t.pen_cell().with(ch, engine.cell.CellFlags.EMPTY)
+    t.write_rect(r, cell, false)
+}
+
+/// DECERA CSI Pt;Pl;Pb;Pr $ z and DECSERA CSI Pt;Pl;Pb;Pr $ { (unprotected cells).
+pub fn Terminal.erase_rect(mut t: Terminal, params: engine.parser.Params, selective: bool) {
+    let .Some(r) = t.rect(params, 0) else { return }
+    let blank = t.blank()
+    t.write_rect(r, blank, selective)
+}
+
+/// Writes cell over a rectangle; with selective, not over protected cells.
+priv fn Terminal.write_rect(mut t: Terminal, r: Rect, cell: engine.cell.Cell, selective: bool) {
+    let x0 = r.left.to_u64()
+    let x1 = r.right.to_u64() + 1
+    for y in r.top..r.bottom + 1 {
+        let row = t.grid.row_mut(y)
+        row.split_wide(x0)
+        row.split_wide(x1)
+        let cells = row.cells_mut(x1)
+        for x in x0..x1 {
+            if !(selective && cells[x].flags().contains(engine.cell.CellFlags.PROTECTED)) { cells[x] = cell }
+        }
+        t.mark_row(y)
+    }
+}
+
+/// DECSACE CSI Ps * x: 2 makes DECCARA and DECRARA work on the rectangle, 0 and 1 on the stream
+/// of cells from its first to its last corner.
+pub fn Terminal.select_attribute_extent(mut t: Terminal, ps: u16) { t.modes.rect_extent = ps == 2 }
+
+/// DECCARA CSI Pt;Pl;Pb;Pr;Ps.. $ r (reverse: DECRARA $ t).
+pub fn Terminal.change_rect_attributes(mut t: Terminal, params: engine.parser.Params, reverse: bool) {
+    let rect = t.modes.rect_extent
+    let r = t.corners(params, 0)
+    // A stream may end left of where it starts, on a later row.
+    if r.top > r.bottom || r.left > r.right && (rect || r.top == r.bottom) { return }
+    let codes: Vec<u16> = []
+    for i in 4..params.len() { codes.push(params.get(i) ?? 0) }
+    if codes.is_empty() { codes.push(0) }
+    let end = t.cols() - 1
+    for y in r.top..r.bottom + 1 {
+        let x0 = if rect || y == r.top { r.left } else { 0 }
+        let x1 = if rect || y == r.bottom { r.right } else { end }
+        for x in x0..x1 + 1 {
+            let old = t.grid.row(y).cell(x)
+            if old.flags().contains(engine.cell.CellFlags.WIDE_SPACER) { continue }
+            if old.is_empty() && !rect { continue }
+            let key = StyleKey {}
+            if t.styles.try_get(old.style().id) is .Some(k) { key = k.to_owned() }
+            for code in codes { change_attrs(mut key.style.attrs, code, reverse) }
+            let id = t.intern_style(key)
+            let content = if old.is_empty() { ' ' } else { old.content() }
+            let at = x.to_u64()
+            let row = t.grid.row_mut(y)
+            let cells = row.cells_for_write(at, at + 1)
+            cells[0] = engine.cell.Cell.new(content, id, old.flags())
+        }
+        t.mark_row(y)
+    }
+}
+
+/// XTCHECKSUM CSI Ps # y: how DECRQCRA computes (xterm's bits).
+pub fn Terminal.set_checksum_extension(mut t: Terminal, ps: u16) { t.modes.checksum = ps.to_u8() }
+
+/// DECRQCRA CSI Pi;Pg;Pt;Pl;Pb;Pr * y: DCS Pi ! ~ xxxx ST, the negated 16-bit sum of the
+/// characters (spaces for cells nothing was written to) and their VT100 attributes (bold 0x80,
+/// blink 0x40, inverse 0x20, underline 0x10), as VT420 and xterm. XTCHECKSUM bits: 0 don't
+/// negate, 1 no attributes, 3 skip cells nothing was written to, 4 don't mask characters to 8
+/// bits.
+pub fn Terminal.report_checksum(mut t: Terminal, params: engine.parser.Params) {
+    let ext = t.modes.checksum
+    let sum: u32 = 0
+    if t.rect(params, 2) is .Some(r) {
+        for y in r.top..r.bottom + 1 {
+            for x in r.left..r.right + 1 { sum = sum.wrapping_add(t.cell_checksum(t.grid.row(y).cell(x), ext)) }
+        }
+    }
+    if ext & 1 == 0 { sum = 0u32.wrapping_sub(sum) }
+    let out = "\x1bP${params.get(0) ?? 0}!~"
+    out.push_hex_u64_upper((sum & 0xffff).to_u64(), 4)
+    out.push("\x1b\\")
+    t.reply(out)
+}
+
+priv fn Terminal.cell_checksum(t: Terminal, cell: engine.cell.Cell, ext: u8) -> u32 {
+    if cell.flags().contains(engine.cell.CellFlags.WIDE_SPACER) { return 0 }
+    if cell.is_empty() && ext & 8 != 0 { return 0 }
+    let ch: u32 = if cell.is_empty() {
+        ' '
+    } else if t.grapheme(cell) is .Some(text) {
+        first_char(text) ?? ' '
+    } else if cell.flags().contains(engine.cell.CellFlags.GRAPHEME) {
+        ' '
+    } else {
+        cell.content()
+    }
+    let sum = if ext & 16 == 0 { ch & 0xff } else { ch }
+    if ext & 2 == 0 {
+        let attrs = t.style(cell.style()).attrs
+        if attrs.contains(engine.style.Attrs.BOLD) { sum += 0x80 }
+        if attrs.contains(engine.style.Attrs.BLINK) { sum += 0x40 }
+        if attrs.contains(engine.style.Attrs.INVERSE) { sum += 0x20 }
+        if !(attrs.underline() is .None) { sum += 0x10 }
+    }
+    sum
+}
+
+/// DECIC CSI Pn ' } (insert) and DECDC CSI Pn ' ~: columns at the cursor, inside the margins.
+pub fn Terminal.edit_columns(mut t: Terminal, n: u16, insert: bool) {
+    let x = t.cursor.x
+    let y = t.cursor.y
+    let m = t.margins
+    if x < m.left || x > m.right || y < m.top || y > m.bottom { return }
+    t.shift_columns(x, n, insert)
+}
+
+priv fn Terminal.shift_columns(mut t: Terminal, x: u16, n: u16, insert: bool) {
+    let m = t.margins
+    let blank = t.blank()
+    let end = m.right.to_u64() + 1
+    for y in m.top..m.bottom + 1 {
+        let row = t.grid.row_mut(y)
+        if insert {
+            row.insert_blanks(x.to_u64(), n.to_u64(), end, blank)
+        } else {
+            row.delete_cells(x.to_u64(), n.to_u64(), end, blank)
+        }
+        t.mark_row(y)
+    }
+}
+
+/// DECBI ESC 6: left one column, or at the left margin, the margins' columns move right.
+pub fn Terminal.back_index(mut t: Terminal) {
+    t.cursor.pending_wrap = false
+    if t.cursor.x == t.margins.left {
+        t.shift_columns(t.margins.left, 1, true)
+    } else if t.cursor.x > 0 {
+        t.cursor.x -= 1
+    }
+}
+
+/// DECFI ESC 9: right one column, or at the right margin, the margins' columns move left.
+pub fn Terminal.forward_index(mut t: Terminal) {
+    t.cursor.pending_wrap = false
+    if t.cursor.x == t.margins.right {
+        t.shift_columns(t.margins.left, 1, false)
+    } else if t.cursor.x < t.line_end(t.cursor.y) {
+        t.cursor.x += 1
+    }
+}
+
+priv fn toggle_underline(mut attrs: engine.style.Attrs) {
+    attrs.set_underline(if attrs.underline() is .None { .Single } else { .None })
+}
+
+priv fn changeable(code: u16) -> Option<engine.style.Attrs> {
+    for (c, flag) in CHANGEABLE { if c == code { return .Some(flag) } }
+    .None
+}
+
+priv fn change_attrs(mut attrs: engine.style.Attrs, code: u16, reverse: bool) {
+    if reverse {
+        // DECRARA reverses 1, 4, 5, 7 and 8 (0 all of them).
+        match code {
+            0 => {
+                attrs.bits ^= engine.style.Attrs.BOLD.bits | engine.style.Attrs.BLINK.bits
+                attrs.bits ^= engine.style.Attrs.INVERSE.bits | engine.style.Attrs.INVISIBLE.bits
+                toggle_underline(mut attrs)
+            }
+            4 => toggle_underline(mut attrs),
+            _ => if changeable(code) is .Some(flag) { attrs.bits ^= flag.bits },
+        }
+        return
+    }
+    match code {
+        0 => attrs = engine.style.Attrs { bits: 0 },
+        4 => attrs.set_underline(.Single),
+        21 => attrs.set_underline(.Double),
+        24 => attrs.set_underline(.None),
+        22 => {
+            attrs.set(engine.style.Attrs.BOLD, false)
+            attrs.set(engine.style.Attrs.FAINT, false)
+        }
+        23 => attrs.set(engine.style.Attrs.ITALIC, false),
+        25 => attrs.set(engine.style.Attrs.BLINK, false),
+        27 => attrs.set(engine.style.Attrs.INVERSE, false),
+        28 => attrs.set(engine.style.Attrs.INVISIBLE, false),
+        29 => attrs.set(engine.style.Attrs.STRIKE, false),
+        _ => if changeable(code) is .Some(flag) { attrs.set(flag, true) },
+    }
+}
+
+test "attribute changes" {
+    let a = engine.style.Attrs { bits: 0 }
+    change_attrs(mut a, 1, false)
+    change_attrs(mut a, 21, false)
+    assert a.contains(engine.style.Attrs.BOLD) && a.underline() is .Double
+    change_attrs(mut a, 0, true)
+    assert !a.contains(engine.style.Attrs.BOLD) && a.contains(engine.style.Attrs.INVERSE) && a.underline() is .None
+    change_attrs(mut a, 27, false)
+    change_attrs(mut a, 6, false)
+    assert !a.contains(engine.style.Attrs.INVERSE) && a.contains(engine.style.Attrs.BLINK)
+}

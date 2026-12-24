@@ -50,3 +50,89 @@ impl engine.snapshot.Wire for SessionStatus {
         }
     }
 }
+
+/// OSC 21337 ; key=value ; ...: omitted fields stay, empty ones clear, unknown keys are
+/// ignored; a bad color or text drops the whole report.
+pub fn Terminal.osc_session_status(mut t: Terminal, rest: [u8]) {
+    if t.status.is_native() || rest.len() > MAX_REPORT { return }
+    let fields = t.session_status.fields.clone()
+    let then = SessionFields {}
+    let expires = false
+    for pair in session_pairs(rest) {
+        let .Some(eq) = std.bytes.find_byte_opt(pair, '=') else { continue }
+        let key = utf8(pair.view_of()[..eq]) ?? ""
+        let value = pair.view_of()[eq + 1..]
+        let ok = if key == "expires-on" {
+            expires = value == b"progress-end"
+            true
+        } else if key.starts_with("then-") {
+            then.set(key[5..], value)
+        } else {
+            fields.set(key, value)
+        }
+        if !ok { return }
+    }
+    t.session_status = SessionStatus { fields, then: if expires { .Some(then) } else { .None } }
+    t.publish_session_status()
+}
+
+/// Sets the field `key` names, an empty value clears it; false for a bad color or text.
+priv fn SessionFields.set(mut f: SessionFields, key: str, value: [u8]) -> bool {
+    match key {
+        "indicator" | "status-color" => {
+            let color = parse_color(value)
+            if color.is_none() && !value.is_empty() { return false }
+            if key == "indicator" { f.indicator = color } else { f.status_color = color }
+        }
+        "status" | "detail" => {
+            let text = plain_text(value, if key == "status" { STATUS_MAX_TITLE } else { MAX_MSG })
+            if text.is_none() { return false }
+            if value.is_empty() { text = .None }
+            if key == "status" { f.status = move text } else { f.detail = move text }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// The OSC 9;4 progress bar stopped: an `expires-on=progress-end` status gives way to its
+/// `then-` fields (none: it is cleared). iTerm2 waits about three seconds first; that
+/// delay is the embedder's to add.
+pub fn Terminal.session_status_progress_ended(mut t: Terminal) {
+    let .Some(then) = t.session_status.then.take() else { return }
+    if t.status.is_native() { return }
+    t.session_status.fields = move then
+    t.publish_session_status()
+}
+
+priv fn Terminal.publish_session_status(mut t: Terminal) {
+    let f = t.session_status.fields.clone()
+    let record: Option<StatusRecord> = if f == (SessionFields {}) {
+        .None
+    } else {
+        let SessionFields { indicator, status, status_color, detail } = move f
+        .Some(StatusRecord.session(move status, move detail, indicator, status_color))
+    }
+    t.status.set_session(move record)
+    t.events.push(.ProgramStatus)
+}
+
+/// The `;`-separated pairs, with `\;` and `\\` unescaped.
+priv fn session_pairs(rest: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let pair: Vec<u8> = []
+    let i: u64 = 0
+    while i < rest.len() {
+        if rest[i] == '\\' {
+            i += 1
+            if i < rest.len() { pair.push(rest[i]) }
+        } else if rest[i] == ';' {
+            out.push(std.mem.take(mut pair))
+        } else {
+            pair.push(rest[i])
+        }
+        i += 1
+    }
+    out.push(move pair)
+    out
+}

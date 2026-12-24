@@ -1,0 +1,342 @@
+/// Scrolling, erasing, and inserting or deleting characters and lines.
+namespace engine.terminal
+
+priv fn Terminal.full_width(t: Terminal) -> bool { t.margins.left == 0 && t.margins.right == t.cols() - 1 }
+
+/// Scrolls the scroll region up by `n`. With `linefeed`, lines leaving a
+/// full-width region at the top of the screen go to scrollback.
+/// Images in the region scroll with it (IL and DL leave them, as in kitty).
+pub fn Terminal.scroll_up(mut t: Terminal, n: u16, linefeed: bool) {
+    let top = t.margins.top
+    let bottom = t.margins.bottom
+    let to_history = t.scroll_region_up(top, n, linefeed)
+    t.images_scrolled(top, bottom, -std.num.min(n, bottom - top + 1).to_i64(), to_history)
+}
+
+pub fn Terminal.scroll_down(mut t: Terminal, n: u16) {
+    let top = t.margins.top
+    let bottom = t.margins.bottom
+    t.scroll_region_down(top, n)
+    t.images_scrolled(top, bottom, std.num.min(n, bottom - top + 1).to_i64(), false)
+}
+
+/// Scrolls rows `top..=bottom margin` within the left/right margins up by `n`; true when
+/// the lines leaving went to scrollback.
+priv fn Terminal.scroll_region_up(mut t: Terminal, top: u16, n: u16, linefeed: bool) -> bool {
+    let blank = t.blank()
+    let bottom = t.margins.bottom
+    let to_history = false
+    if t.full_width() {
+        let pushed = t.grid.scroll_up(top, bottom, n, blank, linefeed)
+        if pushed > 0 && t.display_offset > 0 {
+            t.display_offset = std.num.min(t.display_offset + pushed, t.grid.history_len())
+        }
+        to_history = pushed > 0
+    } else {
+        let n = std.num.min(n, bottom - top + 1)
+        let l = t.margins.left.to_u64()
+        let r = t.margins.right.to_u64() + 1
+        t.split_region(top, bottom, l, r)
+        for y in top..bottom + 1 - n { t.grid.copy_cells(y + n, y, l, r) }
+        for y in bottom + 1 - n..bottom + 1 {
+            let row = t.grid.row_mut(y)
+            row.erase(l, r, blank)
+        }
+    }
+    t.mark_scrolled(top, bottom, n.to_i32())
+    to_history
+}
+
+/// Scrolls rows `top..=bottom margin` within the left/right margins down by `n`.
+priv fn Terminal.scroll_region_down(mut t: Terminal, top: u16, n: u16) {
+    let blank = t.blank()
+    let bottom = t.margins.bottom
+    if t.full_width() {
+        t.grid.scroll_down(top, bottom, n, blank)
+    } else {
+        let n = std.num.min(n, bottom - top + 1)
+        let l = t.margins.left.to_u64()
+        let r = t.margins.right.to_u64() + 1
+        t.split_region(top, bottom, l, r)
+        let y = bottom + 1
+        while y > top + n {
+            y -= 1
+            t.grid.copy_cells(y - n, y, l, r)
+        }
+        for y in top..top + n {
+            let row = t.grid.row_mut(y)
+            row.erase(l, r, blank)
+        }
+    }
+    t.mark_scrolled(top, bottom, -n.to_i32())
+}
+
+/// Clears the wide characters the edges `l` and `r` of a region would cut.
+priv fn Terminal.split_region(mut t: Terminal, top: u16, bottom: u16, l: u64, r: u64) {
+    for y in top..bottom + 1 {
+        let row = t.grid.row_mut(y)
+        row.split_wide(l)
+        row.split_wide(r)
+    }
+}
+
+/// Damage for rows `top..=bottom` moved up by `delta` (down when negative):
+/// nothing more once everything is to be redrawn.
+@inline
+priv fn Terminal.mark_scrolled(mut t: Terminal, top: u16, bottom: u16, delta: i32) {
+    if !t.damage.is_all() { t.mark_moved(top, bottom, delta) }
+}
+
+/// A scroll hint when the moved rows are whole viewport rows.
+priv fn Terminal.mark_moved(mut t: Terminal, top: u16, bottom: u16, delta: i32) {
+    if t.display_offset == 0 && t.full_width() {
+        t.damage.scroll_rows(top, bottom, delta)
+    } else if top == 0 && bottom == t.rows() - 1 {
+        t.damage.mark_all()
+    } else {
+        t.mark_rows(top, bottom)
+    }
+}
+
+priv fn Terminal.in_margins(t: Terminal) -> bool {
+    let m = t.margins
+    t.cursor.y >= m.top && t.cursor.y <= m.bottom && t.cursor.x >= m.left && t.cursor.x <= m.right
+}
+
+/// IL.
+pub fn Terminal.insert_lines(mut t: Terminal, n: u16) {
+    if t.in_margins() {
+        t.scroll_region_down(t.cursor.y, n)
+        t.cursor.x = t.margins.left
+        t.fit_cursor()
+    }
+    t.cursor.pending_wrap = false
+}
+
+/// DL.
+pub fn Terminal.delete_lines(mut t: Terminal, n: u16) {
+    if t.in_margins() {
+        let _ = t.scroll_region_up(t.cursor.y, n, false)
+        t.cursor.x = t.margins.left
+        t.fit_cursor()
+    }
+    t.cursor.pending_wrap = false
+}
+
+/// The end of the cells ICH and DCH shift on the cursor row, when the cursor is inside the
+/// left and right margins.
+priv fn Terminal.shift_end(t: Terminal) -> Option<u64> {
+    if t.cursor.x < t.margins.left || t.cursor.x > t.margins.right { return .None }
+    .Some(std.num.min(t.margins.right, t.line_end(t.cursor.y)).to_u64() + 1)
+}
+
+/// ICH.
+pub fn Terminal.insert_chars(mut t: Terminal, n: u16) {
+    if t.shift_end() is .Some(end) {
+        let blank = t.blank()
+        let x = t.cursor.x.to_u64()
+        let y = t.cursor.y
+        let row = t.grid.row_mut(y)
+        row.insert_blanks(x, n.to_u64(), end, blank)
+        t.mark_cells(y, x, end)
+    }
+    t.cursor.pending_wrap = false
+}
+
+/// DCH.
+pub fn Terminal.delete_chars(mut t: Terminal, n: u16) {
+    if t.shift_end() is .Some(end) {
+        let blank = t.blank()
+        let x = t.cursor.x.to_u64()
+        let y = t.cursor.y
+        let row = t.grid.row_mut(y)
+        row.delete_cells(x, n.to_u64(), end, blank)
+        t.mark_cells(y, x, end)
+    }
+    t.cursor.pending_wrap = false
+}
+
+/// ECH.
+pub fn Terminal.erase_chars(mut t: Terminal, n: u16) {
+    let blank = t.blank()
+    let x = t.cursor.x.to_u64()
+    let y = t.cursor.y
+    let end = std.num.min(x + n.to_u64(), t.line_end(y).to_u64() + 1)
+    let row = t.grid.row_mut(y)
+    row.erase(x, end, blank)
+    t.images_covered(y, x, end)
+    t.mark_cells(y, x, end)
+    t.cursor.pending_wrap = false
+}
+
+priv fn Terminal.erase_cells(mut t: Terminal, y: u16, start: u64, end: u64, blank: engine.cell.Cell, selective: bool) {
+    let to_end = end == t.cols().to_u64()
+    let row = t.grid.row_mut(y)
+    if selective { row.erase_unprotected(start, end, blank) } else { row.erase(start, end, blank) }
+    if to_end { row.set_wrapped(false) }
+    t.mark_cells(y, start, end)
+    t.images_covered(y, start, end)
+}
+
+/// Erases rows `from..to` whole; a plain erase also drops their shell marks.
+priv fn Terminal.erase_rows(mut t: Terminal, from: u16, to: u16, blank: engine.cell.Cell, selective: bool) {
+    let cols = t.cols().to_u64()
+    for y in from..to {
+        t.erase_cells(y, 0, cols, blank, selective)
+        if !selective {
+            let row = t.grid.row_mut(y)
+            row.clear_attrs()
+        }
+    }
+}
+
+/// EL (`selective`: DECSEL).
+pub fn Terminal.erase_line(mut t: Terminal, mode: u16, selective: bool) {
+    let blank = t.blank()
+    let x = t.cursor.x.to_u64()
+    let y = t.cursor.y
+    let cols = t.cols().to_u64()
+    match mode {
+        0 => t.erase_cells(y, x, cols, blank, selective),
+        1 => t.erase_cells(y, 0, x + 1, blank, selective),
+        2 => t.erase_cells(y, 0, cols, blank, selective),
+        _ => {}
+    }
+    t.cursor.pending_wrap = false
+}
+
+/// ED (`selective`: DECSED).
+pub fn Terminal.erase_display(mut t: Terminal, mode: u16, selective: bool) {
+    let blank = t.blank()
+    let x = t.cursor.x.to_u64()
+    let y = t.cursor.y
+    let rows = t.rows()
+    match mode {
+        0 => {
+            t.erase_cells(y, x, t.cols().to_u64(), blank, selective)
+            t.erase_rows(y + 1, rows, blank, selective)
+        }
+        1 => {
+            t.erase_rows(0, y, blank, selective)
+            t.erase_cells(y, 0, x + 1, blank, selective)
+        }
+        2 => {
+            t.images_erased(false)
+            t.erase_rows(0, rows, blank, selective)
+        }
+        3 => {
+            t.images_erased(true)
+            if t.alt_active { t.inactive.clear_history() } else { t.grid.clear_history() }
+            if !t.alt_active && t.display_offset > 0 {
+                t.display_offset = 0
+                t.damage.mark_all()
+            }
+        }
+        _ => {}
+    }
+    t.cursor.pending_wrap = false
+}
+
+/// Clears the scrollback and the screen but for the line the cursor is on, which moves to
+/// the top row with the cursor: the clear of iTerm2's and Ghostty's Cmd+K. At a prompt
+/// (OSC 133) the whole prompt stays, from the row it starts on; elsewhere the cursor's
+/// line, wrapped rows included. On the alternate screen only the scrollback goes, so a
+/// full-screen program keeps its screen.
+pub fn Terminal.clear_keeping_cursor_line(mut t: Terminal) {
+    t.invalidate_content()
+    if !t.alt_active {
+        let y = t.cursor.y
+        let prompt: Option<u16> = if t.at_prompt() { t.prompt_row_above(y) } else { .None }
+        let start = prompt ?? t.first_line_row(y)
+        if start > 0 {
+            let blank = t.blank()
+            let bottom = t.rows() - 1
+            let _ = t.grid.scroll_up(0, bottom, start, blank, false)
+            t.cursor.y -= start
+        }
+        t.selection.clear()
+        t.damage.mark_all()
+    }
+    t.erase_display(3, false)
+}
+
+/// The row at or above `y` where the prompt `y` belongs to starts, with no output between.
+priv fn Terminal.prompt_row_above(t: Terminal, y: u16) -> Option<u16> {
+    let r = y
+    loop {
+        let marks = t.grid.row(r).marks()
+        if r != y && marks.contains(engine.grid.ShellMarks.OUTPUT) { return .None }
+        if marks.contains(engine.grid.ShellMarks.PROMPT) { return .Some(r) }
+        if r == 0 { return .None }
+        r -= 1
+    }
+}
+
+/// DECALN: fills the screen with single-width rows of `E`, resets margins and
+/// homes the cursor.
+pub fn Terminal.screen_alignment(mut t: Terminal) {
+    let cols = t.cols()
+    let rows = t.rows()
+    let e = engine.cell.Cell.new('E', engine.style.StyleId.DEFAULT, engine.cell.CellFlags.EMPTY)
+    for y in 0..rows {
+        let row = t.grid.row_mut(y)
+        let cells = row.cells_mut(cols.to_u64())
+        for x in 0..cells.len() { cells[x] = e }
+        row.set_wrapped(false)
+        row.set_line_size(.Single)
+    }
+    t.margins = Margins.full(cols, rows)
+    t.cursor.x = 0
+    t.cursor.y = 0
+    t.cursor.pending_wrap = false
+    t.damage.mark_all()
+}
+
+/// Switches to the alternate screen, optionally clearing it.
+pub fn Terminal.enter_alt_screen(mut t: Terminal, clear: bool) {
+    let pointer = t.pointer_shape()
+    if !t.alt_active {
+        t.parked = Parked {
+            position: (t.cursor.x, t.cursor.y),
+            wrap: t.cursor.pending_wrap,
+            saved_on_entry: clear,
+            resized: false,
+        }
+        if t.inactive.rows() == 0 { t.inactive = engine.grid.Grid.new(t.cols(), t.rows(), 0) }
+        std.mem.swap(mut t.grid, mut t.inactive)
+        t.alt_active = true
+        t.display_offset = 0
+        t.selection.clear()
+    }
+    if clear {
+        for y in 0..t.rows() {
+            let row = t.grid.row_mut(y)
+            row.clear(engine.cell.Cell.BLANK)
+        }
+        t.graphics.clear_screen(1)
+    }
+    t.damage.mark_all()
+    t.fit_cursor()
+    t.pointer_shape_changed(pointer)
+}
+
+pub fn Terminal.exit_alt_screen(mut t: Terminal, release: bool) {
+    let pointer = t.pointer_shape()
+    if t.alt_active {
+        std.mem.swap(mut t.grid, mut t.inactive)
+        t.alt_active = false
+        if t.parked.resized {
+            t.cursor.x = t.parked.position.0
+            t.cursor.y = t.parked.position.1
+            t.cursor.pending_wrap = t.parked.wrap
+        }
+        if release {
+            t.inactive = engine.grid.Grid.unallocated()
+            t.graphics.clear_screen(1)
+        }
+        t.selection.clear()
+        t.damage.mark_all()
+        t.fit_cursor()
+    }
+    t.pointer_shape_changed(pointer)
+}

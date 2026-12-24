@@ -1,0 +1,95 @@
+/// Interning cell styles, and what happens when their ids run short.
+///
+/// Style ids have 18 bits (`MAX_STYLES`, 262 144). Mark and sweep reclaims the
+/// ids no cell uses. When a collection still leaves more than three quarters
+/// of them live, the oldest half of the primary screen's scrollback is
+/// compacted: its RGB colors become the nearest 256-palette colors, so the
+/// many truecolor styles only it used merge into a few ids, while the screen
+/// and newer scrollback keep their exact colors. Should the ids still run
+/// out, a new style takes its own palette reduction, from the last
+/// `PALETTE_RESERVE` ids kept for those, and once they too are used, the
+/// default style.
+namespace engine.terminal
+
+/// Style ids only palette reductions may take.
+pub const PALETTE_RESERVE: u64 = 1 << 12
+
+pub fn StyleKey.reduced(k: StyleKey) -> StyleKey {
+    StyleKey {
+        style: engine.style.Style {
+            fg: k.style.fg.reduced(),
+            bg: k.style.bg.reduced(),
+            underline_color: k.style.underline_color.reduced(),
+            attrs: k.style.attrs,
+        },
+        link: k.link,
+    }
+}
+
+pub fn Terminal.intern_style(mut t: Terminal, key: StyleKey) -> engine.style.StyleId {
+    if key == (StyleKey {}) { return engine.style.StyleId.DEFAULT }
+    if t.styles.lookup(key) is .Some(id) { return engine.style.StyleId { id } }
+    if t.styles.wants_collect() { t.collect_garbage() }
+    if t.styles.insert(key) is .Some(id) { return engine.style.StyleId { id } }
+    t.fallback_style(key)
+}
+
+/// The style ids ran out: the palette reduction of `key`, or the default.
+@cold
+priv fn Terminal.fallback_style(mut t: Terminal, key: StyleKey) -> engine.style.StyleId {
+    engine.style.StyleId { id: reduced_id(mut t.styles, key) }
+}
+
+/// The id of a style's palette reduction, from the spare ids if need be; 0 when none is left.
+priv fn reduced_id(mut styles: engine.intern.Interner<StyleKey>, key: StyleKey) -> u32 {
+    let reduced = key.reduced()
+    if styles.lookup(reduced) is .Some(id) { return id }
+    styles.insert_spare(reduced) ?? 0
+}
+
+/// Part of a collection that left most style ids live (see the module docs).
+pub fn Terminal.compact_styles(mut t: Terminal, min_collect: u64) {
+    if t.styles.live() <= MAX_STYLES / 4 * 3 { return }
+    // The primary screen, taken out so that its cells and the style table change together.
+    let primary = engine.grid.Grid.unallocated()
+    if t.alt_active { std.mem.swap(mut primary, mut t.inactive) } else { std.mem.swap(mut primary, mut t.grid) }
+    t.compact_styles_of(mut primary, min_collect)
+    if t.alt_active { std.mem.swap(mut primary, mut t.inactive) } else { std.mem.swap(mut primary, mut t.grid) }
+}
+
+priv fn Terminal.compact_styles_of(mut t: Terminal, mut primary: engine.grid.Grid, min_collect: u64) {
+    let old = primary.history_len() / 2
+    if old == 0 { return }
+    let bound = t.styles.id_bound()
+    let kept = engine.intern.Marks.new(bound)
+    primary.for_each_cell_in(old, primary.total_lines()) { c => kept.set(c.style().id.to_u64()) }
+    // One of the two is the empty grid that stands in for the primary.
+    t.grid.for_each_cell { c => kept.set(c.style().id.to_u64()) }
+    t.inactive.for_each_cell { c => kept.set(c.style().id.to_u64()) }
+    if t.cursor.pen.id.get() is .Some(pen) { kept.set(pen.style().id.to_u64()) }
+    // The keys of the ids only the old half uses, which the sweep frees.
+    let seen = engine.intern.Marks.new(bound)
+    let old_ids: Vec<u32> = []
+    primary.for_each_cell_in(0, old) { c =>
+        let id = c.style().id
+        if !kept.get(id.to_u64()) && !seen.get(id.to_u64()) {
+            seen.set(id.to_u64())
+            old_ids.push(id)
+        }
+    }
+    if old_ids.is_empty() { return }
+    let old_keys: Vec<StyleKey> = []
+    for id in old_ids { old_keys.push(t.styles.get(id).to_owned()) }
+    t.styles.sweep(kept, min_collect)
+    // As many ids were freed as there are reduced keys, so all of them fit.
+    let new_ids: Vec<u32> = Vec.filled(bound, NO_ID)
+    for i in 0..old_ids.len() { new_ids[old_ids[i].to_u64()] = reduced_id(mut t.styles, old_keys[i]) }
+    primary.map_cells_in(0, old) { mut c =>
+        let id = c.style().id.to_u64()
+        if id < new_ids.len() && new_ids[id] != NO_ID { c.set_style(engine.style.StyleId { id: new_ids[id] }) }
+    }
+    if t.display_offset > 0 { t.damage.mark_all() }
+}
+
+/// No id in a table of new ids.
+const NO_ID: u32 = 0xffff_ffff

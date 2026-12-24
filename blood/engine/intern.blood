@@ -138,6 +138,19 @@ pub fn Interner.lookup<K: Eq + Key>(t: Interner<K>, key: K) -> Option<u32> {
     }
 }
 
+/// `lookup` of a text that is not a `str` yet, so that asking does not allocate.
+pub fn Interner.lookup_text(t: Interner<str>, text: [u8]) -> Option<u32> {
+    if t.slots.is_empty() { return .None }
+    let mask = t.slots.len() - 1
+    let at = std.SipHash.sip_hash(text, t.sip) & mask
+    loop {
+        let slot = t.slots[at]
+        if slot == 0 { return .None }
+        if std.bytes.eq(t.items[slot.to_u64() - 1], text) { return .Some(slot - 1) }
+        at = at + 1 & mask
+    }
+}
+
 /// Size of the id space, for sizing [`Marks`].
 pub fn Interner.id_bound<K>(t: Interner<K>) -> u64 { t.items.len() }
 
@@ -230,6 +243,7 @@ test "interns and reuses swept ids" {
     let t: Interner<str> = Interner.new([""], 8, fixed_key())
     assert t.insert("a") == .Some(1) && t.insert("b") == .Some(2) && t.insert("c") == .Some(3)
     assert t.lookup("b") == .Some(2)
+    assert t.lookup_text(b"b") == .Some(2) && t.lookup_text(b"x") is .None
 
     let marks = Marks.new(t.id_bound())
     marks.set(2)

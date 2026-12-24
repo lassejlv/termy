@@ -117,11 +117,35 @@ pub struct Fields { data: [u8], sep: u8, at: u64 = 0, done: bool = false }
 pub fn Fields.new(data: [u8], sep: u8) -> Fields { Fields { data, sep } }
 
 pub fn Fields.next(mut f: Fields) -> Option<[u8]> {
+    let .Some(at) = f.span() else { return .None }
+    .Some(f.data[at.0..at.1])
+}
+
+/// Two pieces at once; `.None` when fewer are left.
+pub fn Fields.next_pair(mut f: Fields) -> Option<([u8], [u8])> {
+    let .Some(a) = f.span() else { return .None }
+    let .Some(b) = f.span() else { return .None }
+    .Some((f.data[a.0..a.1], f.data[b.0..b.1]))
+}
+
+/// Where the next piece starts and ends.
+priv fn Fields.span(mut f: Fields) -> Option<(u64, u64)> {
     if f.done { return .None }
     let from = f.at
     let end = std.bytes.find_byte(f.data, from, f.data.len(), f.sep)
     if end == f.data.len() { f.done = true } else { f.at = end + 1 }
-    .Some(f.data[from..end])
+    .Some((from, end))
+}
+
+/// `u8::is_ascii_whitespace`.
+pub fn is_ascii_space(b: u8) -> bool { b == ' ' || b >= 0x09 && b <= 0x0d && b != 0x0b }
+
+pub fn trim_ascii(s: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to = s.len()
+    while from < to && is_ascii_space(s[from]) { from += 1 }
+    while to > from && is_ascii_space(s[to - 1]) { to -= 1 }
+    s[from..to]
 }
 
 pub fn all_digits(s: [u8]) -> bool {
@@ -172,4 +196,77 @@ test "splitting, numbers and percent escapes" {
     assert plain_text(b"caf\xc3\xa9", 5) == .Some("caf\u{e9}") && plain_text(b"\xc2\x85", 9) is .None && plain_text(b"\xc3", 9) is .None
     assert text_prefix(b"ab\xc3\xa9", 3) == "ab"
     assert field_value(b"i=1:p=body", ':', b"p") is .Some(x) && x == b"body"
+}
+
+pub fn Terminal.osc(mut t: Terminal, data: [u8], bell_terminated: bool) {
+    let (command, rest) = split_once(data, ';')
+    let .Some(command) = number(command) else { return }
+    let st = if bell_terminated { "\x07" } else { "\x1b\\" }
+    match command {
+        0 | 1 | 2 => {
+            let text = text_prefix(t.title_text(rest), MAX_TITLE)
+            if command != 2 { t.icon = text.clone() }
+            if command != 1 { t.set_title(move text) }
+        }
+        4 => t.osc_palette(rest, st),
+        5 => t.osc_special_colors(rest, st),
+        6 | 106 => t.osc_special_modes(command, rest),
+        7 => t.osc_cwd(rest),
+        8 => t.osc_hyperlink(rest),
+        9 => t.osc_notify(rest),
+        10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 => t.osc_dynamic_colors(command, rest, st),
+        21 => t.osc_kitty_colors(rest, st),
+        22 => t.osc_pointer_shape(rest, st),
+        46 => t.osc_log_file(rest),
+        60 | 61 | 62 => t.report_allowed(command, rest, st),
+        50 => t.osc_font(rest, st),
+        52 => t.osc_clipboard(rest),
+        66 => t.osc_text_size(rest),
+        99 => t.osc_kitty_notification(rest, st),
+        104 => t.osc_reset_palette(rest),
+        105 => t.osc_reset_special(rest),
+        110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 => t.osc_reset_dynamic(command),
+        133 => t.osc_shell_mark(rest),
+        176 => t.osc_app_id(rest),
+        777 => t.osc_rxvt(rest),
+        1337 => t.osc_iterm(rest, st),
+        3008 => t.osc_context(rest),
+        5522 => t.osc_kitty_clipboard(rest),
+        7501 => t.osc_program_status(rest, st),
+        21337 => t.osc_session_status(rest),
+        30001 => t.push_colors(engine.parser.Params.default()),
+        30101 => t.pop_colors(engine.parser.Params.default()),
+        _ => {}
+    }
+}
+
+pub fn Terminal.set_title(mut t: Terminal, move title: str) {
+    if title != t.title {
+        t.title = title.clone()
+        t.events.push(.Title(title))
+    }
+}
+
+/// OSC 7 ; file://host/path
+priv fn Terminal.osc_cwd(mut t: Terminal, rest: [u8]) {
+    let from: u64 = if rest.starts_with(b"file://") { 7 } else if rest.starts_with(b"kitty-shell-cwd://") { 18 } else { return }
+    let .Some(slash) = std.bytes.find_byte_opt(rest[from..], '/') else { return }
+    let path = std.text.from_utf8_lossy(percent_decode(rest[from + slash..]))
+    t.cwd = .Some(path.clone())
+    t.events.push(.Cwd(path))
+}
+
+/// OSC 8 ; params ; uri: an empty URI ends the link.
+priv fn Terminal.osc_hyperlink(mut t: Terminal, rest: [u8]) {
+    let (params, uri) = split_once(rest, ';')
+    let id = field_value(params, ':', b"id") ?? params[..0]
+    let link: u32 = if uri.is_empty() || uri.len() > MAX_URI || id.len() > MAX_LINK_ID {
+        0
+    } else {
+        t.intern_link(Hyperlink { id: std.text.from_utf8_lossy(id), uri: std.text.from_utf8_lossy(uri) })
+    }
+    if link != t.cursor.pen.link {
+        t.cursor.pen.link = link
+        t.cursor.pen.id = PenCell.NONE
+    }
 }

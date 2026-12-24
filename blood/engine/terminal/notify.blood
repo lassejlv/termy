@@ -137,3 +137,193 @@ impl engine.snapshot.Wire for PendingNotifications {
         }
     }
 }
+
+/// Whether `pair` of a chunk's metadata is `key=value`, a one-letter key.
+@inline
+priv fn is_meta(pair: [u8], key: u8) -> bool { pair.len() >= 2 && pair[0] == key && pair[1] == '=' }
+
+/// The value of `key` in the `:`-separated metadata of one OSC 99 chunk: the last one given.
+priv fn meta_value(meta: [u8], key: u8) -> Option<[u8]> {
+    let to = meta.len()
+    loop {
+        let from = to
+        while from > 0 && meta[from - 1] != ':' { from -= 1 }
+        if is_meta(meta[from..to], key) { return .Some(meta[from + 2..to]) }
+        if from == 0 { return .None }
+        to = from - 1
+    }
+}
+
+/// An identifier with only the characters the protocol allows (anything else is removed, so
+/// nothing else reaches a reply).
+priv fn identifier(raw: [u8]) -> str {
+    let out: Vec<u8> = []
+    for b in raw {
+        if out.len() == MAX_WORD { break }
+        if std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '+' || b == '.' { out.push(b) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Escape-code-safe text: base64 decoded when `encoded`; `.None` if it isn't UTF-8 or holds a
+/// control character.
+priv fn safe_text(raw: [u8], encoded: bool) -> Option<str> {
+    if !encoded { return plain_text(raw, raw.len()) }
+    let .Some(data) = engine.base64.decode(raw) else { return .None }
+    plain_text(data, data.len())
+}
+
+priv fn word(raw: [u8]) -> Option<str> {
+    let .Some(w) = safe_text(raw, true) else { return .None }
+    if w.is_empty() || w.len() > MAX_WORD { .None } else { .Some(w) }
+}
+
+priv fn push_capped(mut text: str, more: str) {
+    let room = NOTIFY_MAX_TEXT.saturating_sub(text.len())
+    let end = more.floor_char_boundary(std.num.min(more.len(), room))
+    text.push(more[..end])
+}
+
+/// OSC 99 ; metadata ; payload
+pub fn Terminal.osc_kitty_notification(mut t: Terminal, rest: [u8], st: str) {
+    if std.bytes.find_byte_opt(rest, ';').is_none() { return }
+    let (meta, payload) = split_once(rest, ';')
+    let raw_id = meta_value(meta, 'i')
+    let id = identifier(raw_id ?? meta[..0])
+    let kind = utf8(meta_value(meta, 'p') ?? b"title") ?? ""
+    match kind {
+        "?" => {
+            t.reply("\x1b]99;i=$id:p=?;a=focus,report:o=always,unfocused,invisible:p=title,body,close,?,alive,buttons:u=0,1,2:c=1:w=1:s=system,silent$st")
+            return
+        }
+        "alive" => {
+            t.events.push(.NotificationsAliveQuery { id })
+            return
+        }
+        "close" => {
+            if raw_id.is_some() { t.events.push(.CloseNotification { id }) }
+            return
+        }
+        "title" | "body" | "buttons" | "icon" => {}
+        _ => return,
+    }
+    let encoded = meta_value(meta, 'e') is .Some(e) && e == b"1"
+    let n = t.notifications.take(id)
+    n.id = if raw_id.is_some() { .Some(id.clone()) } else { .None }
+    apply_meta(mut n, meta)
+    if kind == "title" || kind == "body" {
+        let .Some(text) = safe_text(payload, encoded) else { return }
+        if kind == "title" { push_capped(mut n.title, text) } else { push_capped(mut n.body, text) }
+    } else if kind == "buttons" {
+        for label in (safe_text(payload, encoded) ?? "").split_views("\u{2028}") {
+            if !label.is_empty() && n.buttons.len() < MAX_LIST { n.buttons.push(first_chars(label, MAX_WORD)) }
+        }
+    }
+    // Icon data is not kept: icons come by name (`n`) or cache key (`g`).
+    if meta_value(meta, 'd') is .Some(d) && d == b"0" {
+        t.notifications.put(move id, move n)
+        return
+    }
+    if n.title.is_empty() { n.title = std.mem.take(mut n.body) }
+    if !n.title.is_empty() { t.events.push(.DesktopNotification(n)) }
+}
+
+/// The first `max` characters of `text`.
+priv fn first_chars(text: str, max: u64) -> str {
+    let end: u64 = 0
+    let n: u64 = 0
+    while end < text.len() && n < max {
+        end += std.text.scalar_len(text.byte(end))
+        n += 1
+    }
+    text[..end].clone()
+}
+
+/// The user activated notification `id` (a click, or `button` 1-based): if it asked to
+/// be told (`report`), tells the program.
+pub fn Terminal.notification_activated(mut t: Terminal, id: str, button: Option<u16>) {
+    let id = reply_id(id)
+    match button {
+        .Some(b) => t.reply("\x1b]99;i=$id;$b\x1b\\"),
+        .None => t.reply("\x1b]99;i=$id;\x1b\\"),
+    }
+}
+
+/// Notification `id` was closed: if it asked (`report_close`), tells the program.
+/// `untracked` says the platform can't tell when notifications close (macOS).
+pub fn Terminal.notification_closed(mut t: Terminal, id: str, untracked: bool) {
+    let id = reply_id(id)
+    let tail = if untracked { "untracked" } else { "" }
+    t.reply("\x1b]99;i=$id:p=close;$tail\x1b\\")
+}
+
+priv fn reply_id(id: str) -> str {
+    let id = identifier(id)
+    if id.is_empty() { "0" } else { id }
+}
+
+/// Answers `Event.NotificationsAliveQuery` with the ids of the program's notifications
+/// still showing.
+pub fn Terminal.answer_notifications_alive(mut t: Terminal, query_id: str, alive: [str]) {
+    let ids = std.text.join([identifier(id) for id in alive], ",")
+    t.reply("\x1b]99;i=${identifier(query_id)}:p=alive;$ids\x1b\\")
+}
+
+priv fn apply_meta(mut n: DesktopNotification, meta: [u8]) {
+    n.focus = true
+    if meta_value(meta, 'a') is .Some(list) {
+        let actions = Fields.new(list, ',')
+        while actions.next() is .Some(action) {
+            match utf8(action) ?? "" {
+                "focus" => n.focus = true,
+                "-focus" => n.focus = false,
+                "report" => n.report = true,
+                "-report" => n.report = false,
+                _ => {}
+            }
+        }
+    }
+    if meta_value(meta, 'c') is .Some(c) { n.report_close = c == b"1" }
+    if meta_value(meta, 'u') is .Some(u) { n.urgency = if u == b"0" { .Low } else if u == b"2" { .Critical } else { .Normal } }
+    if meta_value(meta, 'o') is .Some(o) {
+        n.occasion = if o == b"unfocused" { .Unfocused } else if o == b"invisible" { .Invisible } else { .Always }
+    }
+    if meta_value(meta, 'w') is .Some(w) {
+        let ms: Option<i64> = try std.num.parse_i64_bytes(w)
+        n.expires_ms = if ms is .Some(ms) && ms >= 0 { .Some(std.num.min(ms, 0xffff_ffff).to_u32()) } else { .None }
+    }
+    if meta_value(meta, 'f') is .Some(f) && word(f) is .Some(app) { n.app_name = .Some(app) }
+    if meta_value(meta, 's') is .Some(s) && word(s) is .Some(sound) { n.sound = .Some(sound) }
+    if meta_value(meta, 'g') is .Some(g) {
+        let g = identifier(g)
+        n.icon_id = if g.is_empty() { .None } else { .Some(g) }
+    }
+    add_words(mut n.types, meta, 't')
+    add_words(mut n.icon_names, meta, 'n')
+}
+
+/// Every `key` of the metadata, base64 words, into `list`.
+priv fn add_words(mut list: Vec<str>, meta: [u8], key: u8) {
+    let pairs = Fields.new(meta, ':')
+    while pairs.next() is .Some(pair) {
+        if is_meta(pair, key) && word(pair[2..]) is .Some(value) && list.len() < MAX_LIST && !list.contains(value) {
+            list.push(value)
+        }
+    }
+}
+
+/// The notification being assembled under `id`, or a new one.
+priv fn PendingNotifications.take(mut p: PendingNotifications, id: str) -> DesktopNotification {
+    let found: DesktopNotification = DesktopNotification {}
+    for _ in 0..p.list.len() {
+        let .Some(entry) = p.list.pop_front() else { break }
+        let (key, n) = move entry
+        if key == id { found = move n } else { p.list.push_back((key, n)) }
+    }
+    found
+}
+
+priv fn PendingNotifications.put(mut p: PendingNotifications, move id: str, move n: DesktopNotification) {
+    if p.list.len() == MAX_PENDING { let _ = p.list.pop_front() }
+    p.list.push_back((id, n))
+}

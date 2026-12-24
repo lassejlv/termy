@@ -1,0 +1,602 @@
+/// The terminal: applies parsed control functions to the screen model and
+/// exposes what a renderer and the I/O layer need.
+namespace engine.terminal
+
+/// Most style ids a terminal hands out; ids are 18 bits in a cell.
+pub const MAX_STYLES: u64 = 1 << 18
+/// Upper bound on live grapheme clusters and hyperlinks.
+pub const MAX_SIDE_ENTRIES: u64 = 1 << 24
+/// Deepest title stack (XTWINOPS 22/23).
+pub const MAX_TITLE_STACK: u64 = 16
+/// Most reply bytes held for `take_output`; later replies are dropped.
+pub const MAX_OUTPUT: u64 = 1 << 20
+
+/// `TerminalOptions.scrollback_bytes` by default.
+pub const DEFAULT_SCROLLBACK_BYTES: u64 = 256 << 20
+const NO_PIXELS: (u16, u16) = (0, 0)
+/// Foreground and background color numbers DECAC starts with.
+const ASSIGNED_COLORS: (u8, u8) = (7, 0)
+
+/// Construction parameters for a [`Terminal`].
+pub struct TerminalOptions {
+    cols: u16 = 80,
+    rows: u16 = 24,
+    /// Lines of scrollback kept for the primary screen.
+    scrollback_lines: u64 = 10_000,
+    /// Dense-equivalent history budget, independent of idle compaction.
+    scrollback_bytes: u64 = DEFAULT_SCROLLBACK_BYTES,
+    /// Cursor shape for DECSCUSR 0 and after reset.
+    cursor_shape: CursorShape = .Block,
+    cursor_blink: bool = false,
+    /// Colors after reset and for OSC 104/110/111/112.
+    palette: Palette = xterm_palette(),
+    /// Characters besides whitespace that end a word for word selection.
+    word_separators: str = engine.selection.DEFAULT_WORD_SEPARATORS,
+    /// Most bytes live OSC 8 hyperlinks may hold (URI, id and 384 bytes each);
+    /// links only the oldest scrollback uses lose their link to stay under it.
+    link_budget: u64 = DEFAULT_LINK_BUDGET,
+    /// What programs may do with the clipboard through OSC 52.
+    clipboard: ClipboardPolicy = ClipboardPolicy {},
+    /// Which risky escape sequences programs may use.
+    security: SecurityPolicy = SecurityPolicy {},
+    /// Most bytes inline images may hold (pixels of every frame, plus a little per image);
+    /// past it images nothing shows go first, then the least recently used.
+    image_memory_limit: u64 = engine.image.DEFAULT_IMAGE_MEMORY,
+    /// Lay out right-to-left text for display (implicit BiDi mode), see `Terminal.visual_row`.
+    bidi: bool = true,
+    /// UTF-8 input; off, bytes 0x80-0x9f are 8-bit C1 controls ([`Terminal.set_utf8`]).
+    utf8: bool = true,
+    /// Keys the hash tables that hold text from program output. No default: draw it with
+    /// `std.crypto.SipKey.random()?`; tests pass `engine.intern.fixed_key()`.
+    sip: std.crypto.SipKey,
+}
+
+/// Key of an interned style: the visual style plus the hyperlink id (0 = none).
+@derive(Copy, Eq, Show, Default)
+pub struct StyleKey { style: engine.style.Style = engine.style.Style {}, link: u32 = 0 }
+
+impl engine.snapshot.Wire for StyleKey {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.style, mut w)
+        engine.snapshot.Wire.write(x.link, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        StyleKey { style: engine.snapshot.Wire.read(mut r)?, link: engine.snapshot.Wire.read(mut r)? }
+    }
+}
+
+@inline
+priv fn color_word(c: engine.style.Color) -> u64 {
+    match c {
+        .Default => 0,
+        .Indexed(i) => 1 << 24 | i.to_u64(),
+        .Rgb(r, g, b) => 2 << 24 | r.to_u64() << 16 | g.to_u64() << 8 | b.to_u64(),
+    }
+}
+
+/// Two words, one-to-one: fg | bg, underline color | attrs | link. Interning runs after every
+/// SGR change, so the key hashes as two numbers.
+impl engine.intern.Key for StyleKey {
+    @inline
+    fn key_hash(x: Self, sip: std.crypto.SipKey) -> u64 {
+        let h = engine.intern.FxHasher { state: 0 }
+        h.add(color_word(x.style.fg) | color_word(x.style.bg) << 32)
+        h.add(color_word(x.style.underline_color) | x.style.attrs.bits.to_u64() << 26 | x.link.to_u64() << 37)
+        h.finish()
+    }
+}
+
+/// Scroll margins, inclusive.
+@derive(Copy, Eq, Show)
+pub struct Margins { top: u16, bottom: u16, left: u16, right: u16 }
+
+impl engine.snapshot.Wire for Margins {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.top, mut w)
+        engine.snapshot.Wire.write(x.bottom, mut w)
+        engine.snapshot.Wire.write(x.left, mut w)
+        engine.snapshot.Wire.write(x.right, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Margins {
+            top: engine.snapshot.Wire.read(mut r)?,
+            bottom: engine.snapshot.Wire.read(mut r)?,
+            left: engine.snapshot.Wire.read(mut r)?,
+            right: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+pub fn Margins.full(cols: u16, rows: u16) -> Margins { Margins { top: 0, bottom: rows - 1, left: 0, right: cols - 1 } }
+
+/// A VT/xterm-compatible terminal screen model.
+pub struct Terminal {
+    parser: engine.parser.Parser,
+    /// The active screen.
+    grid: engine.grid.Grid,
+    /// The other screen: alternate while the primary is active, and vice versa.
+    inactive: engine.grid.Grid,
+    history_lines: u64,
+    history_bytes: u64,
+    /// Primary cursor during an alternate screen visit, distinct from DECSC.
+    parked: Parked = Parked {},
+    alt_active: bool = false,
+    cursor: Cursor = Cursor {},
+    /// DECSC state per screen, indexed by [`Terminal.screen_index`].
+    saved: [SavedCursor; 2] = [SavedCursor {}; 2],
+    modes: Modes = Modes {},
+    margins: Margins,
+    tabs: TabStops,
+    charsets: Charsets = Charsets {},
+    styles: engine.intern.Interner<StyleKey>,
+    sgr_cache: SgrCache = SgrCache {},
+    graphemes: engine.intern.Interner<str>,
+    cluster_cache: ClusterCache = ClusterCache {},
+    cluster_memo: ClusterMemo = ClusterMemo {},
+    links: Links,
+    palette: Palette,
+    default_palette: Palette,
+    cursor_shape: CursorShape,
+    cursor_blink: bool,
+    default_cursor_shape: CursorShape,
+    default_cursor_blink: bool,
+    /// Read with [`Terminal.title`].
+    title: str = "",
+    title_stack: Vec<(Option<str>, Option<str>)> = [],
+    icon: str = "",
+    window: WindowState = WindowState {},
+    badge: str = "",
+    tab_color: Option<Rgb> = .None,
+    contexts: Vec<Context> = [],
+    pointer_mode: PointerMode = .UnlessTracking,
+    bell_volume: u8 = 8,
+    margin_bell_volume: u8 = 8,
+    assigned_colors: (u8, u8) = ASSIGNED_COLORS,
+    /// XTSAVE: DEC private mode values, one per mode.
+    saved_modes: Vec<(u16, bool)> = [],
+    sgr_stack: Vec<Saved> = [],
+    /// ReGIS: its interpreter and bitmap once a program used it, and the bitmap's image.
+    regis: Option<engine.regis.Regis> = .None,
+    regis_reports: bool = false,
+    regis_image: Option<engine.image.ImageId> = .None,
+    sync: SyncUpdate = SyncUpdate {},
+    /// UTF-8 input (`TerminalOptions.utf8`).
+    utf8: bool,
+    udk: Udk,
+    kitty_clipboard: KittyClipboard,
+    highlight: Option<Highlight> = .None,
+    locator: Locator = Locator {},
+    /// The window's font, for OSC 50 queries.
+    font: Option<(str, f32)> = .None,
+    user_vars: UserVars = UserVars {},
+    session_status: SessionStatus,
+    security: SecurityPolicy,
+    /// Size of a cell in pixels (width, height); 0 until the host sets it.
+    cell_pixels: (u16, u16) = NO_PIXELS,
+    /// Kitty keyboard flags per screen, indexed by [`Terminal.screen_index`].
+    kitty: [KittyFlags; 2] = [KittyFlags {}; 2],
+    output: Vec<u8> = [],
+    events: Events = Events {},
+    /// OSC 7501 records.
+    status: ProgramStatus,
+    /// OSC 9;4.
+    progress: Progress = Progress {},
+    /// OSC 99 notifications being assembled from chunks.
+    notifications: PendingNotifications = PendingNotifications {},
+    /// XTPUSHCOLORS / XTPOPCOLORS.
+    color_stack: ColorStack,
+    /// The scheme the embedder set; `.None` derives it from the background.
+    color_scheme: Option<ColorScheme> = .None,
+    /// OSC 22 stacks per screen, indexed by [`Terminal.screen_index`].
+    pointer_shapes: [Vec<PointerShape>; 2] = [[], []],
+    prompt: Prompt = Prompt {},
+    damage: Damage,
+    /// Read with [`Terminal.display_offset`].
+    display_offset: u64 = 0,
+    /// A row was made double width or height; until then printing and cursor
+    /// movement skip looking at line sizes.
+    double_rows: bool = false,
+    cluster: Cluster = Cluster {},
+    dcs: Dcs = Dcs {},
+    graphics: engine.image.Graphics,
+    /// Text of the grapheme cluster being joined.
+    cluster_text: ClusterText = ClusterText {},
+    selection: engine.selection.SelectionState,
+    clipboard: ClipboardPolicy,
+    /// The selection of an OSC 52 read waiting for the user (`ClipboardRead.Ask`).
+    clipboard_pending: Option<u8> = .None,
+    /// The directory the shell last reported (OSC 7).
+    cwd: Option<str> = .None,
+    /// BiDi modes and the display layout of right-to-left rows.
+    bidi: BidiState,
+    content_generation: u64 = 0,
+    /// Output behind an image file that has not been read yet.
+    unread: Vec<u8> = [],
+    /// `TerminalOptions.sip`.
+    sip: std.crypto.SipKey,
+}
+
+pub fn Terminal.new(move opts: TerminalOptions) -> Terminal {
+    let TerminalOptions {
+        cols, rows, scrollback_lines, scrollback_bytes, cursor_shape, cursor_blink, palette, word_separators,
+        link_budget, clipboard, security, image_memory_limit, bidi, utf8, sip,
+    } = move opts
+    let size = Terminal.bounded_size(cols, rows)
+    let history = history_limit(size.0, scrollback_lines, scrollback_bytes)
+    let parser = engine.parser.Parser.new()
+    parser.set_utf8(utf8)
+    let styles = engine.intern.Interner.new([StyleKey {}], MAX_STYLES, sip)
+    Terminal {
+        parser,
+        grid: engine.grid.Grid.new(size.0, size.1, history),
+        inactive: engine.grid.Grid.unallocated(),
+        history_lines: scrollback_lines,
+        history_bytes: scrollback_bytes,
+        margins: Margins.full(size.0, size.1),
+        tabs: TabStops.new(size.0),
+        styles: engine.intern.Interner.with_spare(move styles, PALETTE_RESERVE),
+        graphemes: engine.intern.Interner.new([], MAX_SIDE_ENTRIES, sip),
+        links: Links.new(link_budget, sip),
+        default_palette: palette.clone(),
+        palette,
+        cursor_shape,
+        cursor_blink,
+        default_cursor_shape: cursor_shape,
+        default_cursor_blink: cursor_blink,
+        utf8,
+        security,
+        damage: Damage.new(size.0, size.1),
+        graphics: engine.image.Graphics.new(image_memory_limit),
+        selection: engine.selection.SelectionState.new(move word_separators),
+        clipboard,
+        bidi: BidiState.new(bidi),
+        udk: std.Default.default(),
+        kitty_clipboard: std.Default.default(),
+        session_status: std.Default.default(),
+        status: std.Default.default(),
+        color_stack: std.Default.default(),
+        sip,
+    }
+}
+
+/// Index of the active screen in the per-screen arrays: 1 for the alternate screen.
+@inline
+pub fn Terminal.screen_index(t: Terminal) -> u64 { if t.alt_active { 1 } else { 0 } }
+
+/// Changes whenever screen or history content may have changed.
+pub fn Terminal.content_generation(t: Terminal) -> u64 { t.content_generation }
+
+pub fn Terminal.invalidate_content(mut t: Terminal) {
+    t.content_generation = t.content_generation.wrapping_add(1)
+    t.bidi.invalidate()
+}
+
+@inline
+pub fn Terminal.cols(t: Terminal) -> u16 { t.grid.cols() }
+
+@inline
+pub fn Terminal.rows(t: Terminal) -> u16 { t.grid.rows() }
+
+/// Parses `bytes` and applies them to the screen.
+///
+/// Image files (kitty t=f, t=t and t=s) are read outside: when the bytes name one, what follows
+/// it waits in the terminal until [`Terminal.read_image_files`], which a host calls after every
+/// feed. Nothing is lost or reordered meanwhile, further feeds only append.
+pub fn Terminal.feed(mut t: Terminal, bytes: [u8]) {
+    if t.wants_image_files() {
+        t.unread.push_bytes(bytes)
+        return
+    }
+    let (taken, job) = t.feed_part(bytes, false)
+    if move job is .Some(job) {
+        t.unread.push_bytes(bytes[taken..])
+        t.graphics.pending = .Some(Box.new(move job))
+    }
+}
+
+/// An image file waits to be read, and with it the output behind it.
+@inline
+pub fn Terminal.wants_image_files(t: Terminal) -> bool { t.graphics.pending is .Some(_) }
+
+/// Reads the image files the output fed so far named, and applies the output behind them.
+pub fn Terminal.read_image_files(mut t: Terminal) needs { engine.image.file.Sys } {
+    while t.take_image_job() is .Some(job) {
+        t.commit_upload(engine.image.Decode.prepare(move job))
+        if t.wants_image_files() { continue }
+        let rest = std.mem.take(mut t.unread)
+        t.feed(rest)
+    }
+}
+
+/// Parses as much of `bytes` as it can: up to an image that must be decoded (with `defer`) or
+/// read from a file first. Returns the bytes taken and that job, for `Decode.prepare` and
+/// [`Terminal.commit_upload`]. The commit can leave a job of its own in
+/// [`Terminal.take_image_job`].
+pub fn Terminal.feed_part(mut t: Terminal, bytes: [u8], defer_images: bool) -> (u64, Option<engine.image.Decode>) {
+    if t.holding_sync() { let _ = t.commit_sync_if_due(engine.time.Instant.now()) }
+    // A held update an image file stopped, whose image is there now.
+    t.continue_replay()
+    let at: u64 = 0
+    while at < bytes.len() && !t.wants_image_files() {
+        if t.holding_sync() {
+            at += t.hold_sync(bytes[at..], defer_images)
+            continue
+        }
+        t.invalidate_content()
+        t.graphics.defer = defer_images
+        at += t.parse(bytes[at..])
+        t.graphics.defer = false
+    }
+    t.flush_cluster()
+    (at, t.take_image_job())
+}
+
+/// The image job that stopped the output, if there is one.
+pub fn Terminal.take_image_job(mut t: Terminal) -> Option<engine.image.Decode> {
+    let .Some(job) = std.mem.take(mut t.graphics.pending) else { return .None }
+    .Some(job.take())
+}
+
+/// Runs the parser over `bytes`; returns how many it took.
+pub fn Terminal.parse(mut t: Terminal, bytes: [u8]) -> u64 {
+    let parser = std.mem.take(mut t.parser)
+    let taken = parser.advance(mut t, bytes)
+    t.parser = move parser
+    taken
+}
+
+/// The size of one cell in pixels, for XTWINOPS 14 and 16 replies, SGR-pixel mouse
+/// reports and in-band size reports (mode 2048).
+pub fn Terminal.set_cell_pixel_size(mut t: Terminal, width: u16, height: u16) {
+    if t.cell_pixels.0 == width && t.cell_pixels.1 == height { return }
+    t.cell_pixels = (width, height)
+    let size = t.cell_size()
+    t.graphics.rescale(size)
+    t.size_changed()
+}
+
+/// Cursor position on the screen (add `display_offset` for its viewport row) and appearance.
+pub fn Terminal.cursor(t: Terminal) -> CursorState {
+    CursorState {
+        x: t.cursor.x,
+        y: t.cursor.y,
+        visible: t.modes.cursor_visible,
+        shape: t.cursor_shape,
+        blinking: t.cursor_blink,
+    }
+}
+
+/// Modes that decide how keys, mouse, paste and focus are encoded.
+pub fn Terminal.input_modes(t: Terminal) -> engine.input.InputModes {
+    let m = t.modes
+    engine.input.InputModes {
+        app_cursor: m.app_cursor,
+        app_keypad: m.app_keypad,
+        bracketed_paste: m.bracketed_paste,
+        focus_events: m.focus_events,
+        mouse: match m.mouse_tracking {
+            9 => .X10,
+            // Highlight tracking reports presses and releases as 1000 does.
+            1000 | 1001 => .Normal,
+            1002 => .ButtonEvent,
+            1003 => .AnyEvent,
+            _ => .None,
+        },
+        mouse_encoding: match m.mouse_format {
+            1005 => .Utf8,
+            1006 => .Sgr,
+            1015 => .Urxvt,
+            1016 => .SgrPixels,
+            _ => .X10,
+        },
+        kitty_flags: t.kitty[t.screen_index()].current(),
+        paste_events: m.paste_events,
+        backarrow_bs: m.backarrow_bs,
+        alt_screen: t.alt_active,
+        newline: m.newline,
+        alternate_scroll: m.alternate_scroll,
+        mouse_shift: m.mouse_shift,
+        cell_size: t.cell_pixels,
+        alt_escape: m.meta_escape || m.alt_escape,
+        app_escape: m.app_escape,
+        modify_other_keys: m.modify_other_keys,
+        format_other_keys: m.format_other_keys,
+    }
+}
+
+/// Bytes to write back to the PTY (replies to DA, DSR, OSC queries, ...). Replies
+/// past 1 MiB that nobody has taken are dropped.
+pub fn Terminal.take_output(mut t: Terminal) -> Option<Vec<u8>> {
+    if t.output.is_empty() { .None } else { .Some(std.mem.take(mut t.output)) }
+}
+
+/// Events since the last call, oldest first. At most 64 events (8 MiB of payload)
+/// wait between calls: past that, an event a later one of its kind supersedes (a
+/// title, directory, resize request, bell, or clipboard request per selection) is
+/// dropped first, else the oldest.
+pub fn Terminal.drain_events(mut t: Terminal) -> Vec<Event> { t.events.drain() }
+
+pub fn Terminal.title(t: Terminal) -> view str { t.title }
+
+/// The style of `id`; ids this terminal never handed out read as the default style.
+pub fn Terminal.style(t: Terminal, id: engine.style.StyleId) -> engine.style.Style {
+    if t.styles.try_get(id.id) is .Some(key) { key.style } else { t.styles.get(0).style }
+}
+
+/// The cluster of a cell with `CellFlags.GRAPHEME`; `.None` for other cells and for
+/// cluster ids that are no longer in the table (a cell copied before later output).
+pub fn Terminal.grapheme(t: Terminal, cell: engine.cell.Cell) -> Option<view str> {
+    if !cell.flags().contains(engine.cell.CellFlags.GRAPHEME) { return .None }
+    t.graphemes.try_get(cell.content())
+}
+
+/// The OSC 8 hyperlink of a cell with `CellFlags.HYPERLINK`.
+pub fn Terminal.hyperlink(t: Terminal, cell: engine.cell.Cell) -> Option<view Hyperlink> {
+    let .Some(key) = t.styles.try_get(cell.style().id) else { return .None }
+    if key.link == 0 { return .None }
+    t.links.get(key.link)
+}
+
+pub fn Terminal.palette(t: Terminal) -> view Palette { t.palette }
+
+/// Replaces the colors (a theme change). OSC 104/110/111/112 and RIS reset to them.
+pub fn Terminal.set_palette(mut t: Terminal, move palette: Palette) {
+    t.default_palette = palette.clone()
+    t.palette = move palette
+    t.damage.mark_all()
+    t.color_scheme_changed()
+}
+
+/// Drops the scrollback, as ED 3 does.
+pub fn Terminal.clear_history(mut t: Terminal) {
+    t.invalidate_content()
+    t.erase_display(3, false)
+}
+
+/// Replaces the configured cursor (a config change). DECSCUSR 0 and RIS return to it, and
+/// a cursor the application hasn't restyled takes it at once.
+pub fn Terminal.set_default_cursor(mut t: Terminal, shape: CursorShape, blink: bool) {
+    if t.cursor_shape == t.default_cursor_shape && t.cursor_blink == t.default_cursor_blink {
+        t.cursor_shape = shape
+        t.cursor_blink = blink
+    }
+    t.default_cursor_shape = shape
+    t.default_cursor_blink = blink
+}
+
+/// Viewport rows changed since the last [`Terminal.clear_damage`].
+pub fn Terminal.damage(t: Terminal) -> view Damage { t.damage }
+
+pub fn Terminal.clear_damage(mut t: Terminal) { t.damage.clear() }
+
+pub fn Terminal.is_alt_screen(t: Terminal) -> bool { t.alt_active }
+
+/// DECSCNM: the whole screen is drawn with foreground and background swapped.
+pub fn Terminal.reverse_video(t: Terminal) -> bool { t.modes.reverse_video }
+
+/// Mode 2026: an update is being held (see [`Terminal.sync_deadline`]). The screen
+/// shows the frame before it meanwhile, so renderers need not hold anything themselves.
+pub fn Terminal.synchronized_output(t: Terminal) -> bool { t.holding_sync() }
+
+/// The viewport as text: rows joined by newlines, trailing blanks trimmed.
+pub fn Terminal.text(t: Terminal) -> str {
+    let out: Vec<u8> = []
+    for y in 0..t.rows() {
+        let row = t.viewport_row(y)
+        let start = out.len()
+        for cell in row.cells() {
+            if cell.flags().intersects(engine.cell.CellFlags.WIDE_SPACER.union(engine.cell.CellFlags.WRAP_SPACER)) {
+                continue
+            }
+            if t.grapheme(cell) is .Some(cluster) {
+                out.push_str(cluster)
+            } else {
+                let _ = out.push_scalar(cell.char() ?? ' ')
+            }
+        }
+        trim_end_byte(mut out, start, ' ')
+        out.push('\n')
+    }
+    trim_end_byte(mut out, 0, '\n')
+    std.text.from_utf8_lossy(out)
+}
+
+/// Drops the `byte`s at the end of `out`, down to length `from`.
+priv fn trim_end_byte(mut out: Vec<u8>, from: u64, byte: u8) {
+    let end = out.len()
+    while end > from && out[end - 1] == byte { end -= 1 }
+    out.truncate(end)
+}
+
+/// Marks screen row `y` changed in viewport coordinates.
+@inline
+pub fn Terminal.mark_row(mut t: Terminal, y: u16) {
+    let v = y.to_u64() + t.display_offset
+    if v < t.damage.height { t.damage.mark(v.to_u16()) }
+}
+
+@inline
+pub fn Terminal.mark_cells(mut t: Terminal, y: u16, start: u64, end: u64) {
+    if t.damage.is_all() { return }
+    let v = y.to_u64() + t.display_offset
+    if v < t.damage.height {
+        // Edits can clear the other half of a wide glyph at either boundary.
+        let to = std.num.min(end + 1, t.cols().to_u64()).to_u16()
+        t.damage.mark_span(v.to_u16(), start.saturating_sub(1).to_u16(), to)
+    }
+}
+
+pub fn Terminal.mark_rows(mut t: Terminal, top: u16, bottom: u16) {
+    let offset = t.display_offset
+    t.damage.mark_range(top.to_u64() + offset, bottom.to_u64() + offset)
+}
+
+/// Style id of the current pen, interned on first use after a change.
+@inline
+pub fn Terminal.pen_style(mut t: Terminal) -> engine.style.StyleId { t.pen_cell().style() }
+
+/// Blank cell carrying the current pen's style id and flags, interned on
+/// first use after a change.
+@inline
+pub fn Terminal.pen_cell(mut t: Terminal) -> engine.cell.Cell {
+    if t.cursor.pen.id.get() is .Some(cell) { return cell }
+    let key = StyleKey { style: t.cursor.pen.style, link: t.cursor.pen.link }
+    let id = t.intern_style(key)
+    let flags = t.cursor.pen.flags()
+    t.cursor.pen.id = PenCell.new(id, flags)
+    engine.cell.Cell.new(0, id, flags)
+}
+
+/// Blank cell for erasing: the pen's background only (xterm BCE).
+pub fn Terminal.blank(mut t: Terminal) -> engine.cell.Cell {
+    let bg = t.cursor.pen.style.bg
+    if bg is .Default { return engine.cell.Cell.BLANK }
+    let style = t.intern_style(StyleKey { style: engine.style.Style { bg }, link: 0 })
+    engine.cell.Cell.new(0, style, engine.cell.CellFlags.EMPTY)
+}
+
+/// Queues a reply to the program; dropped whole when it does not fit.
+pub fn Terminal.reply(mut t: Terminal, s: str) { t.reply_bytes(s) }
+
+pub fn Terminal.reply_bytes(mut t: Terminal, bytes: [u8]) {
+    if bytes.len() > MAX_OUTPUT.saturating_sub(t.output.len()) { return }
+    let start = t.output.len()
+    t.output.push_bytes(bytes)
+    if t.modes.c1_8bit { t.eight_bit_controls(start) }
+}
+
+/// After S8C1T, the 7-bit introducers (`ESC [`, `ESC ]`, `ESC P`, `ESC \\`, `ESC _`) of the
+/// output from `start` on become C1 controls: single bytes when UTF-8 is off, UTF-8 encoded
+/// (as xterm sends them) when it is on.
+priv fn Terminal.eight_bit_controls(mut t: Terminal, start: u64) {
+    let read = start
+    let write = start
+    while read < t.output.len() {
+        let b = t.output[read]
+        let next: u8 = if read + 1 < t.output.len() { t.output[read + 1] } else { 0 }
+        if b == 0x1b && next >= 0x40 && next <= 0x5f {
+            if t.utf8 {
+                t.output[write] = 0xc2
+                write += 1
+            }
+            t.output[write] = next + 0x40
+            read += 1
+        } else {
+            t.output[write] = b
+        }
+        write += 1
+        read += 1
+    }
+    t.output.truncate(write)
+}
+
+/// UTF-8 input (the default) or 8-bit: C1 controls as single bytes 0x80-0x9f and
+/// Latin-1 text, as xterm reads them without UTF-8 (config `[terminal] utf8`).
+pub fn Terminal.set_utf8(mut t: Terminal, utf8: bool) {
+    t.utf8 = utf8
+    t.parser.set_utf8(utf8)
+}
+
+/// Output the embedder asked for with data it supplied (clipboard answers, paste events):
+/// not bounded like replies to the program, which could otherwise flood the queue.
+pub fn Terminal.reply_host_bytes(mut t: Terminal, bytes: [u8]) { t.output.push_bytes(bytes) }

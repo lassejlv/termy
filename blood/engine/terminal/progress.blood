@@ -49,3 +49,56 @@ impl engine.snapshot.Wire for Progress {
         }
     }
 }
+
+/// OSC 9 ; rest: `true` when `rest` was a ConEmu sub-command (1 to 12 then `;`).
+pub fn Terminal.osc_conemu(mut t: Terminal, rest: [u8]) -> bool {
+    let .Some(semi) = std.bytes.find_byte_opt(rest, ';') else { return false }
+    if semi == 0 || !all_digits(rest[..semi]) { return false }
+    let command: u32 = 0
+    for d in rest[..semi] { command = std.num.min(command * 10 + (d - '0').to_u32(), 1000) }
+    if command < 1 || command > 12 { return false }
+    let args = rest[semi + 1..]
+    if command == 4 {
+        t.set_progress(args)
+    } else if command == 9 {
+        let quoted = args.len() >= 2 && args[0] == '"' && args[args.len() - 1] == '"'
+        let path = if quoted { args[1..args.len() - 1] } else { args }
+        if !path.is_empty() { t.events.push(.Cwd(std.text.from_utf8_lossy(path))) }
+    }
+    true
+}
+
+priv fn progress_number(part: Option<[u8]>) -> Option<u32> {
+    let .Some(p) = part else { return .None }
+    if p.is_empty() || p.len() > 5 || !all_digits(p) { return .None }
+    let n: u32 = 0
+    for d in p { n = n * 10 + (d - '0').to_u32() }
+    .Some(n)
+}
+
+/// OSC 9 ; 4 ; state [; value]
+priv fn Terminal.set_progress(mut t: Terminal, args: [u8]) {
+    let parts = Fields.new(args, ';')
+    let state = progress_number(parts.next())
+    let value: Option<u8> = match progress_number(parts.next()) {
+        .Some(v) => .Some(std.num.min(v, 100).to_u8()),
+        .None => .None,
+    }
+    let old = t.progress
+    let new: Progress = match state ?? 99 {
+        0 => Progress {},
+        1 => Progress { state: .Normal, value: value ?? 0 },
+        2 => Progress { state: .Error, value: value ?? old.value },
+        3 => Progress { state: .Indeterminate, value: old.value },
+        4 => Progress { state: .Paused, value: value ?? old.value },
+        _ => return,
+    }
+    if new != old {
+        t.progress = new
+        t.events.push(.Progress(new))
+        if new.state is .None { t.session_status_progress_ended() }
+    }
+}
+
+/// What OSC 9;4 last reported.
+pub fn Terminal.progress(t: Terminal) -> Progress { t.progress }

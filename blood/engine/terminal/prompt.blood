@@ -82,3 +82,351 @@ impl engine.snapshot.Wire for Prompt {
         }
     }
 }
+
+/// The options of a primary OSC 133;A or N, which replace the previous prompt's.
+priv fn Prompt.set_options(mut p: Prompt, options: [u8]) {
+    let redraw = prompt_option(options, b"redraw")
+    p.redraw = if redraw == b"0" { .Never } else if redraw == b"last" { .Last } else { .All }
+    p.special_keys = prompt_option(options, b"special_key") == b"1"
+    let events = prompt_option(options, b"click_events")
+    let cl = prompt_option(options, b"cl")
+    p.click = if events == b"1" { .Events }
+        else if events == b"2" { .RelativeEvents }
+        else if cl == b"line" { .Line }
+        else if cl == b"m" || cl == b"v" || cl == b"w" { .Lines }
+        else { .Off }
+}
+
+/// OSC 133;L, and A and N before they mark: a new line unless the cursor is at the start
+/// of one.
+pub fn Terminal.fresh_line(mut t: Terminal) {
+    let left: u16 = if t.cursor.x < t.margins.left { 0 } else { t.margins.left }
+    if t.cursor.x != left || t.cursor.pending_wrap {
+        t.carriage_return()
+        t.index()
+    }
+}
+
+/// OSC 133;A and N (`fresh`) or P: a prompt starts on the cursor row; returns its mark.
+pub fn Terminal.prompt_start(mut t: Terminal, options: [u8], fresh: bool) -> engine.grid.ShellMarks {
+    let kind = field_value(options, ';', b"k")
+    let primary = kind.is_none() || kind is .Some(k) && k == b"i"
+    if fresh {
+        // A new prompt starts its own line: output that wrapped onto this row stays a line
+        // of its own when the screen reflows.
+        if t.cursor.x == 0 && t.cursor.y > 0 {
+            let above = t.grid.row_mut(t.cursor.y - 1)
+            above.set_wrapped(false)
+        }
+        if primary { t.prompt.set_options(options) }
+    }
+    if primary { t.drop_running_status() }
+    t.prompt.active = true
+    t.prompt.eol = .None
+    if primary { return engine.grid.ShellMarks.PROMPT }
+    // k=r: a right-side prompt, on a row already marked.
+    if kind is .Some(k) && (k == b"s" || k == b"c") { engine.grid.ShellMarks.CONTINUATION } else { engine.grid.ShellMarks.NONE }
+}
+
+/// OSC 133;B, and I (`to_eol`): the command line starts.
+pub fn Terminal.input_start(mut t: Terminal, to_eol: bool) {
+    let line = t.cursor_line()
+    t.prompt.active = true
+    t.prompt.eol = if to_eol { .Some(line) } else { .None }
+}
+
+/// OSC 133;C: the command runs; kitty's `cmdline` and `cmdline_url` say what it is.
+pub fn Terminal.output_start(mut t: Terminal, options: [u8]) {
+    t.command_end()
+    t.prompt.command_line = command_line(options)
+}
+
+/// OSC 133;D, and C.
+pub fn Terminal.command_end(mut t: Terminal) {
+    t.prompt.active = false
+    t.prompt.eol = .None
+}
+
+/// The absolute line the cursor's line starts on.
+priv fn Terminal.cursor_line(t: Terminal) -> u64 { t.screen_line(t.first_line_row(t.cursor.y)) }
+
+/// The cursor is at a shell prompt or in its command line, on the primary screen: after
+/// OSC 133;A, P, B or I, before C or D (or, after I, the end of that line).
+pub fn Terminal.at_prompt(t: Terminal) -> bool {
+    if t.alt_active || !t.prompt.active { return false }
+    match t.prompt.eol {
+        .Some(line) => t.cursor_line() <= line,
+        .None => true,
+    }
+}
+
+/// The command line the shell sent with the latest OSC 133;C (kitty's `cmdline` or
+/// `cmdline_url`), decoded, without control characters but newlines and tabs. It is the
+/// program's text: show it as plain text.
+pub fn Terminal.command_line(t: Terminal) -> Option<view str> { opt_view(t.prompt.command_line) }
+
+/// A plain left click on absolute `line` (see `Terminal.lines`), column `col`. When the
+/// cursor is at a prompt whose shell takes clicks (OSC 133;A `click_events` or `cl`) and
+/// the click is on or below that prompt, queues what moves the shell's cursor there (an SGR
+/// mouse press, or arrow keys) and returns true: the click is then the shell's, not the
+/// start of a selection. Call it for a click released where it was pressed while mouse
+/// tracking is off.
+pub fn Terminal.click_prompt(mut t: Terminal, line: u64, col: u16) -> bool {
+    let click = t.prompt.click
+    if click is .Off || !t.at_prompt() || !t.modes.cursor_visible { return false }
+    let top_line = t.screen_line(0)
+    if line < top_line || line - top_line >= t.rows().to_u64() { return false }
+    let y = (line - top_line).to_u16()
+    let x = std.num.min(col, t.cols() - 1)
+    let .Some(top) = t.prompt_row(t.cursor.y, false) else { return false }
+    if y < top { return false }
+    match click {
+        .Events => t.reply("\x1b[<0;${x + 1};${y + 1}M"),
+        .RelativeEvents => {
+            let from = std.num.max(t.prompt_row(y, true) ?? top, top)
+            t.reply("\x1b[<0;${x + 1};${y - from + 1}M")
+        }
+        _ => t.move_to_click(y, x),
+    }
+    true
+}
+
+/// Before a resize: blanks the prompt the shell redraws, from its first row (or with
+/// `redraw=last` from the cursor's line) to the bottom, so the reflow neither rewraps it
+/// nor leaves the old copy behind, and keeps `cursor` within `cols` so its blank row stays
+/// one row. The rows keep their marks.
+pub fn Terminal.clear_prompt_for_redraw(mut t: Terminal, cols: u16, mut cursor: (u16, u16)) {
+    if !t.at_prompt() { return }
+    let start: u16 = 0
+    match t.prompt.redraw {
+        .Never => return,
+        .Last => start = t.first_line_row(t.cursor.y),
+        .All => {
+            let .Some(y) = t.prompt_row(t.cursor.y, false) else { return }
+            start = y
+        }
+    }
+    let width = t.cols().to_u64()
+    for y in start..t.rows() {
+        let row = t.grid.row_mut(y)
+        row.erase(0, width, engine.cell.Cell.BLANK)
+        row.set_wrapped(false)
+        t.mark_row(y)
+    }
+    cursor.0 = std.num.min(cursor.0, cols - 1)
+    t.cursor.pending_wrap = false
+}
+
+/// After a resize: OSC 133;I's line is wherever the cursor's line went, if the cursor was
+/// on it.
+pub fn Terminal.prompt_resized(mut t: Terminal, was_at_prompt: bool) {
+    if t.prompt.eol.is_none() { return }
+    if was_at_prompt { t.prompt.eol = .Some(t.cursor_line()) } else { t.command_end() }
+}
+
+/// Queues the arrow keys (or kitty's special keys) that move the shell's cursor to row `y`,
+/// column `x`.
+priv fn Terminal.move_to_click(mut t: Terminal, y: u16, x: u16) {
+    let moves = t.click_moves(y, x)
+    let left = moves < 0
+    let press: Vec<u8> = []
+    if t.prompt.special_keys {
+        press.push_bytes(if left { "\x1b[1;1u" } else { "\x1b[1u" })
+    } else {
+        let key: engine.input.Key = if left { .Left } else { .Right }
+        engine.input.encode_key(engine.input.KeyEvent.new(key, engine.input.Mods.NONE), t.input_modes(), mut press)
+    }
+    let count = (if left { -moves } else { moves }).to_u64()
+    for _ in 0..std.num.min(count, MAX_CLICK_MOVES) { t.reply_bytes(press) }
+}
+
+/// Left (negative) or right presses from the cursor to row `y`, column `x`. With `cl=line`
+/// the target stays on the cursor's line.
+priv fn Terminal.click_moves(t: Terminal, y: u16, x: u16) -> i64 {
+    let (y, x) = (y, x)
+    let flags = t.grid.row(y).cell(x).flags()
+    if flags.contains(engine.cell.CellFlags.WIDE_SPACER) && x > 0 {
+        x -= 1
+    } else if flags.contains(engine.cell.CellFlags.WRAP_SPACER) && y + 1 < t.rows() {
+        y += 1
+        x = 0
+    }
+    if t.prompt.click is .Line {
+        let start = t.first_line_row(t.cursor.y)
+        let end = t.last_line_row(t.cursor.y)
+        if y < start {
+            y = start
+            x = 0
+        } else if y > end {
+            y = end
+            x = t.cols()
+        }
+    }
+    let from = std.num.min(y, t.cursor.y)
+    t.text_index(from, y, x).to_i64() - t.text_index(from, t.cursor.y, t.cursor.x).to_i64()
+}
+
+/// Characters of the command from the start of row `from` to row `y`, column `x`: each
+/// line break counts one, a wide character one, a line's leading empty cells none (fish
+/// indents continuation lines with them).
+priv fn Terminal.text_index(t: Terminal, from: u16, y: u16, x: u16) -> u64 {
+    let n: u64 = 0
+    for r in from..y { n += t.row_chars(r, t.cols()) + (if t.grid.row(r).wrapped() { 0 } else { 1 }) }
+    n + t.row_chars(y, x)
+}
+
+priv fn Terminal.row_chars(t: Terminal, y: u16, x: u16) -> u64 {
+    let row = t.grid.row(y)
+    let end = row.cols().to_u64()
+    if !row.wrapped() { while end > 0 && row.cell((end - 1).to_u16()).is_empty() { end -= 1 } }
+    if y == t.cursor.y { end = std.num.max(end, t.cursor.x.to_u64()) }
+    end = std.num.min(end, x.to_u64())
+    let at: u64 = 0
+    let continued = y > 0 && t.grid.row(y - 1).wrapped()
+    if !continued { while at < end && row.cell(at.to_u16()).is_empty() { at += 1 } }
+    let spacers = engine.cell.CellFlags.WIDE_SPACER.union(engine.cell.CellFlags.WRAP_SPACER)
+    let n: u64 = 0
+    while at < end {
+        if !row.cell(at.to_u16()).flags().intersects(spacers) { n += 1 }
+        at += 1
+    }
+    n
+}
+
+/// The row of the prompt at or above row `y`: the nearest primary prompt mark, or with
+/// `secondary` the nearest of either kind; none when command output starts first.
+priv fn Terminal.prompt_row(t: Terminal, y: u16, secondary: bool) -> Option<u16> {
+    let r = y + 1
+    while r > 0 {
+        r -= 1
+        let marks = t.grid.row(r).marks()
+        if marks.contains(engine.grid.ShellMarks.PROMPT) { return .Some(r) }
+        if secondary && marks.contains(engine.grid.ShellMarks.CONTINUATION) { return .Some(r) }
+        if marks.contains(engine.grid.ShellMarks.OUTPUT) { return .None }
+    }
+    .None
+}
+
+/// The first row of the line (soft wraps joined) that row `y` is part of.
+pub fn Terminal.first_line_row(t: Terminal, y: u16) -> u16 {
+    let r = y
+    while r > 0 && t.grid.row(r - 1).wrapped() { r -= 1 }
+    r
+}
+
+/// The last row of the line that row `y` is part of.
+priv fn Terminal.last_line_row(t: Terminal, y: u16) -> u16 {
+    let r = y
+    while r + 1 < t.rows() && t.grid.row(r).wrapped() { r += 1 }
+    r
+}
+
+/// Absolute line number of screen row `y`.
+priv fn Terminal.screen_line(t: Terminal, y: u16) -> u64 { t.grid.first_line() + t.grid.history_len() + y.to_u64() }
+
+/// The value of `key=value` in `;`-separated OSC 133 options, empty when it isn't there.
+priv fn prompt_option(options: [u8], key: [u8]) -> [u8] { field_value(options, ';', key) ?? options[..0] }
+
+/// kitty's `cmdline=` (quoted as printf %q quotes, semicolons included) or `cmdline_url=`
+/// (percent-encoded), the rest of the sequence.
+priv fn command_line(options: [u8]) -> Option<str> {
+    if options.starts_with(b"cmdline=") { return .Some(shown_command(unquote(options[8..]))) }
+    if options.starts_with(b"cmdline_url=") { return .Some(shown_command(percent_decode(options[12..]))) }
+    .None
+}
+
+/// The text without control characters but newlines and tabs, at most `MAX_COMMAND_LINE` bytes.
+priv fn shown_command(bytes: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(bytes)
+    let out: Vec<u8> = Vec.with_capacity(std.num.min(text.len(), MAX_COMMAND_LINE))
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let len = std.text.scalar_len(b)
+        let control = b < 0x20 && b != '\n' && b != '\t' || b == 0x7f || b == 0xc2 && text.byte(i + 1) < 0xa0
+        if !control {
+            if out.len() + len > MAX_COMMAND_LINE { break }
+            for j in 0..len { out.push(text.byte(i + j)) }
+        }
+        i += len
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Undoes shell quoting: backslash escapes, '...' and bash's $'...'.
+priv fn unquote(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let more = i + 1 < s.len()
+        if s[i] == '\\' && more {
+            out.push(s[i + 1])
+            i += 2
+        } else if s[i] == '\'' {
+            let end = std.bytes.find_byte(s, i + 1, s.len(), '\'')
+            out.push_bytes(s[i + 1..end])
+            i = end + 1
+        } else if s[i] == '$' && more && s[i + 1] == '\'' {
+            i = ansi_c(s, i + 2, mut out)
+        } else {
+            out.push(s[i])
+            i += 1
+        }
+    }
+    out
+}
+
+/// The body of bash's $'...' from `from`, just past the opening quote, into `out`; returns the
+/// index past the closing quote.
+priv fn ansi_c(s: [u8], from: u64, mut out: Vec<u8>) -> u64 {
+    let i = from
+    while i < s.len() {
+        if s[i] == '\'' { return i + 1 }
+        if s[i] != '\\' || i + 1 == s.len() {
+            out.push(s[i])
+            i += 1
+            continue
+        }
+        let c = s[i + 1]
+        i += 2
+        let octal = c >= '0' && c <= '7'
+        if !octal && c != 'x' {
+            out.push(match c {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                'e' | 'E' => 0x1b,
+                'a' => 0x07,
+                'b' => 0x08,
+                'f' => 0x0c,
+                'v' => 0x0b,
+                _ => c,
+            })
+            continue
+        }
+        if octal { i -= 1 }
+        let max: u64 = if octal { 3 } else { 2 }
+        let value: u32 = 0
+        let digits: u64 = 0
+        while digits < max && i < s.len() {
+            let .Some(d) = hex_digit(s[i]) else { break }
+            if octal && d > 7 { break }
+            value = value * (if octal { 8 } else { 16 }) + d.to_u32()
+            digits += 1
+            i += 1
+        }
+        out.push(if digits == 0 { c } else { value.to_u8() })
+    }
+    i
+}
+
+test "shell quoting" {
+    let cases: Vec<(str, str)> = [
+        ("echo\\ a\\;b", "echo a;b"),
+        ("printf $'x\\ty\\n\\x41\\101\\e' 'it'\\''s'", "printf x\ty\nAA\u{1b} it's"),
+        ("$'\\xzz\\q' '", "xzzq "),
+        ("a\\", "a\\"),
+    ]
+    for c in cases { assert std.text.from_utf8_lossy(unquote(c.0)) == c.1 }
+    assert shown_command(b"a\x1b[31m\xc2\x85\tb") == "a[31m\tb"
+}

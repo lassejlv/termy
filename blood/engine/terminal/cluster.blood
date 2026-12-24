@@ -1,0 +1,410 @@
+/// Grapheme clusters: when a code point joins the cluster before it, what that
+/// does to its width, and storing finished clusters in the grapheme table.
+///
+/// The width policy is the one TUIs lay out by (Claude Code's Ink, glibc's
+/// wcswidth, string-width): every code point with a width takes cells of its
+/// own, so a spacing vowel sign or the second consonant of an Indic conjunct
+/// adds a cell, and a code point without width joins the cell before it (or is
+/// dropped when there is none). Only emoji sequences join with a width of
+/// their own: a regional indicator pair, a pictograph after a ZWJ in an emoji
+/// sequence (the state of UAX #29 rules GB11-GB13, `width.Segmenter`) and an
+/// emoji modifier after a modifier base. VS16 widens an emoji with a variation
+/// sequence, a keycap (U+20E3) widens a keycap base (`#`, `*`, digits), and
+/// VS15 leaves the width as it is.
+namespace engine.terminal
+
+/// Longest cluster kept, in UTF-8 bytes; further combining marks are dropped.
+pub const MAX_CLUSTER_BYTES: u64 = 64
+const VS15: u32 = 0xfe0e
+const VS16: u32 = 0xfe0f
+const KEYCAP: u32 = 0x20e3
+
+@inline
+priv fn is_emoji_modifier(c: u32) -> bool { c >= 0x1_f3fb && c <= 0x1_f3ff }
+
+/// Where the last printed cluster sits and the break state after it: 16
+/// bytes, written in full after every printed run.
+@derive(Copy, Show, Default)
+pub struct Cluster {
+    x: u16 = 0,
+    y: u16 = 0,
+    /// First code point of the cluster.
+    base: u32 = 0,
+    /// Last code point of the cluster.
+    prev: u32 = 0,
+    /// The break state (`Segmenter.bits`) in the low half, the bits below
+    /// in the high half, so one store ends a cluster and one test tells
+    /// ASCII printing it can skip the cluster.
+    state: u32 = 0,
+}
+
+impl engine.snapshot.Wire for Cluster {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.x, mut w)
+        engine.snapshot.Wire.write(x.y, mut w)
+        engine.snapshot.Wire.write(x.base, mut w)
+        engine.snapshot.Wire.write(x.prev, mut w)
+        engine.snapshot.Wire.write(x.state, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Cluster {
+            x: engine.snapshot.Wire.read(mut r)?,
+            y: engine.snapshot.Wire.read(mut r)?,
+            base: r.scalar()?,
+            prev: r.scalar()?,
+            state: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+/// `Cluster.state` bits.
+const CLUSTER_ACTIVE: u32 = 1 << 16
+/// Occupies two cells.
+const CLUSTER_WIDE: u32 = 1 << 17
+/// Code points were joined; the cluster text is in `Terminal.cluster_text`.
+const CLUSTER_EXTENDED: u32 = 1 << 18
+const CLUSTER_SEGMENTER: u32 = 0xffff
+
+/// What appending a code point does to a cluster's width.
+@derive(Copy, Eq, Show)
+pub enum ClusterEffect {
+    /// A variation selector after a code point without variations: dropped.
+    Ignore,
+    Keep,
+    Wide,
+}
+
+/// A cluster starting with `c` at `x`, `y`.
+@inline
+pub fn Cluster.start(x: u16, y: u16, c: u32, props: engine.width.Props) -> Cluster {
+    let wide = if props.width() == 2 { CLUSTER_WIDE } else { 0 }
+    let state = CLUSTER_ACTIVE | wide | engine.width.Segmenter.start(c, props).bits().to_u32()
+    Cluster { x, y, base: c, prev: c, state }
+}
+
+/// This cluster placed at `x`, `y`, its text already stored in its cell.
+pub fn Cluster.stored_at(c: Cluster, x: u16, y: u16) -> Cluster {
+    Cluster { x, y, state: c.state & ~CLUSTER_EXTENDED, ..c }
+}
+
+/// A cluster starting with printable ASCII `c`.
+@inline
+pub fn Cluster.ascii(x: u16, y: u16, c: u32) -> Cluster {
+    Cluster { x, y, base: c, prev: c, state: CLUSTER_ACTIVE | engine.width.Segmenter.ASCII.bits.to_u32() }
+}
+
+@inline
+pub fn Cluster.active(c: Cluster) -> bool { c.state & CLUSTER_ACTIVE != 0 }
+
+@inline
+pub fn Cluster.wide(c: Cluster) -> bool { c.state & CLUSTER_WIDE != 0 }
+
+@inline
+pub fn Cluster.extended(c: Cluster) -> bool { c.state & CLUSTER_EXTENDED != 0 }
+
+@inline
+pub fn Cluster.segmenter(c: Cluster) -> engine.width.Segmenter { engine.width.Segmenter.from_bits(c.state.to_u16()) }
+
+/// Advances the break state past `c`.
+priv fn Cluster.step(mut k: Cluster, c: u32, props: engine.width.Props) {
+    let seg = k.segmenter()
+    seg.advance(c, props)
+    k.state = k.state & ~CLUSTER_SEGMENTER | seg.bits().to_u32()
+}
+
+pub fn Cluster.set_wide(mut k: Cluster, wide: bool) {
+    k.state = if wide { k.state | CLUSTER_WIDE } else { k.state & ~CLUSTER_WIDE }
+}
+
+/// Ends the cluster (anything but printing happened); `base` stays for REP.
+@inline
+pub fn Cluster.end(mut k: Cluster) { k.state = 0 }
+
+/// `c` continues this cluster: it has no width of its own, or it
+/// continues an emoji sequence (see the module docs).
+@inline
+pub fn Cluster.joins(k: Cluster, c: u32, props: engine.width.Props) -> bool {
+    if !k.active() { return false }
+    if props.width() == 0 { return !(c < 0x20 || c >= 0x7f && c <= 0x9f) }
+    match props.class() {
+        .RegionalIndicator => k.segmenter().ri_open(),
+        .Pictographic => k.after_joiner(),
+        _ => is_emoji_modifier(c) && engine.width.emoji_modifier_base(k.prev),
+    }
+}
+
+/// After an emoji ZWJ: a pictograph, which has no join bits, joins.
+@inline
+pub fn Cluster.after_joiner(k: Cluster) -> bool { k.segmenter().after_joiner() }
+
+/// Width change from appending `c` (which `joins` accepted).
+pub fn Cluster.effect(k: Cluster, c: u32) -> ClusterEffect {
+    let keycap_base = k.base == '#' || k.base == '*' || k.base >= '0' && k.base <= '9'
+    if (c == VS15 || c == VS16) && !engine.width.emoji_vs_base(k.prev) { return .Ignore }
+    // A keycap base turns wide with its keycap, not with VS16 alone.
+    if c == VS16 && !keycap_base { return .Wide }
+    if c == KEYCAP && keycap_base { return .Wide }
+    if is_emoji_modifier(c) { .Wide } else { .Keep }
+}
+
+/// Passes over `c`, which `effect` said to drop, keeping the break state.
+pub fn Cluster.skip(mut k: Cluster, c: u32, props: engine.width.Props) { k.step(c, props) }
+
+/// Appends `c` to the cluster text and advances the break state.
+pub fn Cluster.append(mut k: Cluster, c: u32, props: engine.width.Props, mut text: ClusterText) {
+    if !k.extended() {
+        text.len = 0
+        text.push(k.base)
+        k.state |= CLUSTER_EXTENDED
+    }
+    text.push(c)
+    k.prev = c
+    k.step(c, props)
+}
+
+/// Bytes of a cluster text that serve as its own cache key, in words.
+const CLUSTER_KEY_WORDS: u64 = 4
+
+/// The 32 bytes a cluster is cached by.
+@derive(Copy, Eq)
+pub struct ClusterKey { a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0 }
+
+/// The set, of 32, a key belongs to.
+@inline
+pub fn ClusterKey.set(k: ClusterKey) -> u64 {
+    let mix = k.a ^ k.b.rotate_left(16) ^ k.c.rotate_left(32) ^ k.d.rotate_left(48)
+    mix.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59
+}
+
+/// Text of the cluster being joined: UTF-8 packed little-endian into words,
+/// so a short text compares as four words. Bytes past the end are zero in the
+/// last word and stale in the words after it.
+@derive(Copy)
+pub struct ClusterText { words: [u64; 8] = [0; 8], len: u8 = 0 }
+
+impl engine.snapshot.Wire for ClusterText {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        for word in x.words { engine.snapshot.Wire.write(word, mut w) }
+        engine.snapshot.Wire.write(x.len, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let words: [u64; 8] = [0; 8]
+        for i in 0..8u64 { words[i] = engine.snapshot.Wire.read(mut r)? }
+        ClusterText { words, len: engine.snapshot.Wire.read(mut r)? }
+    }
+}
+
+/// Appends `c` unless the text is full.
+pub fn ClusterText.push(mut t: ClusterText, c: u32) {
+    let len = t.len.to_u64()
+    let n: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x1_0000 { 3 } else { 4 }
+    if len + n > MAX_CLUSTER_BYTES { return }
+    // Encoded in registers: byte stores read back as a word would stall.
+    let cp = c.to_u64()
+    let value = match n {
+        1 => cp,
+        2 => 0x80c0 | cp >> 6 | (cp & 0x3f) << 8,
+        3 => 0x80_80e0 | cp >> 12 | (cp >> 6 & 0x3f) << 8 | (cp & 0x3f) << 16,
+        _ => 0x8080_80f0 | cp >> 18 | (cp >> 12 & 0x3f) << 8 | (cp >> 6 & 0x3f) << 16 | (cp & 0x3f) << 24,
+    }
+    let i = len / 8
+    let shift = len % 8 * 8
+    t.words[i] = t.words[i] & ((1u64 << shift) - 1) | value << shift
+    if shift + n * 8 > 64 { t.words[i + 1] = value >> (64 - shift) }
+    t.len += n.to_u8()
+}
+
+/// The text's bytes, of which the first `len` count.
+pub fn ClusterText.bytes(t: ClusterText) -> [u8; 64] {
+    let bytes: [u8; 64] = [0; 64]
+    for i in 0..64u64 { bytes[i] = (t.words[i / 8] >> (i % 8 * 8)).to_u8() }
+    bytes
+}
+
+/// The id of the text in the table.
+pub fn ClusterText.lookup(t: ClusterText, graphemes: engine.intern.Interner<str>) -> Option<u32> {
+    // A damaged checkpoint can hold any length.
+    if t.len.to_u64() > MAX_CLUSTER_BYTES { return .None }
+    let bytes = t.bytes()
+    graphemes.lookup_text(bytes[..t.len.to_u64()])
+}
+
+/// The text as a string; empty when it is not UTF-8, which only a damaged checkpoint can cause.
+pub fn ClusterText.to_text(t: ClusterText) -> str {
+    if t.len.to_u64() > MAX_CLUSTER_BYTES { return "" }
+    let bytes = t.bytes()
+    std.text.from_utf8_slice(bytes[..t.len.to_u64()]) catch { std.Malformed { .. } => "" }
+}
+
+/// The text itself as a cache key, when it is short enough.
+@inline
+pub fn ClusterText.key(t: ClusterText) -> Option<ClusterKey> {
+    let len = t.len.to_u64()
+    if len > 32 { return .None }
+    .Some(ClusterKey {
+        a: if len > 0 { t.words[0] } else { 0 },
+        b: if len > 8 { t.words[1] } else { 0 },
+        c: if len > 16 { t.words[2] } else { 0 },
+        d: if len > 24 { t.words[3] } else { 0 },
+    })
+}
+
+@derive(Copy)
+pub struct CachedCluster { key: ClusterKey = ClusterKey {}, id: u32 = 0 }
+
+/// Grapheme ids of recently interned clusters of up to 32 bytes, keyed by
+/// the text itself in 32 sets of two, most recently used first, so repeated
+/// clusters skip the hash table. Cleared when ids are collected.
+@derive(Copy)
+pub struct ClusterCache { slots: [CachedCluster; 64] = [CachedCluster {}; 64] }
+
+/// The id of an already interned cluster, through the cache.
+pub fn ClusterCache.find(mut c: ClusterCache, graphemes: engine.intern.Interner<str>, text: ClusterText) -> Option<u32> {
+    let .Some(key) = text.key() else { return text.lookup(graphemes) }
+    let at = key.set() * 2
+    if c.slots[at].key == key { return .Some(c.slots[at].id) }
+    if c.slots[at + 1].key != key {
+        let .Some(id) = text.lookup(graphemes) else { return .None }
+        c.slots[at + 1] = CachedCluster { key, id }
+    }
+    let hit = c.slots[at + 1]
+    c.slots[at + 1] = c.slots[at]
+    c.slots[at] = hit
+    .Some(hit.id)
+}
+
+/// Appends `c` (which `Cluster.joins` accepted) to the cluster printed last.
+/// The cell gets the cluster's grapheme id when the cluster ends or the feed does.
+pub fn Terminal.extend_cluster(mut t: Terminal, c: u32, props: engine.width.Props) {
+    let effect = t.cluster.effect(c)
+    if effect == .Ignore {
+        t.cluster.skip(c, props)
+        return
+    }
+    t.cluster.append(c, props, mut t.cluster_text)
+    if effect == .Wide && !t.cluster.wide() {
+        let x = t.cluster.x.to_u64()
+        t.widen_cluster(x)
+    }
+}
+
+/// Stores the cluster printed last into its cell. It stays open, so input
+/// fed later can still extend it.
+pub fn Terminal.flush_cluster(mut t: Terminal) {
+    if !t.cluster.extended() { return }
+    let id = t.intern_grapheme()
+    let x = t.cluster.x.to_u64()
+    let y = t.cluster.y
+    let row = t.grid.row_mut(y)
+    let cells = row.cells_mut(x + 1)
+    cells[x].set_content(id)
+    cells[x].set_flags(cells[x].flags().union(engine.cell.CellFlags.GRAPHEME))
+    t.mark_cells(y, x, x + 1)
+}
+
+/// Stores and ends the cluster printed last. Runs before anything but
+/// printing touches the grid.
+@inline
+pub fn Terminal.finish_cluster(mut t: Terminal) {
+    if t.cluster.extended() { t.flush_cluster() }
+    t.cluster.end()
+}
+
+/// Grapheme id of the cluster in `cluster_text`.
+pub fn Terminal.intern_grapheme(mut t: Terminal) -> u32 {
+    let found = t.cluster_cache.find(t.graphemes, t.cluster_text)
+    if found is .Some(id) { return id }
+    if t.graphemes.wants_collect() { t.collect_garbage() }
+    let text = t.cluster_text.to_text()
+    t.graphemes.insert(move text) ?? 0
+}
+
+/// Widening is a second write. Insert just the new spacer, or move the base
+/// and its original style together when the pair would cross the margin.
+pub fn Terminal.widen_cluster(mut t: Terminal, x: u64) {
+    let x = x
+    let right = t.right_edge().to_u64()
+    let inserted = false
+    if x >= right {
+        let left = t.margins.left.to_u64()
+        if !t.modes.autowrap || right <= left { return }
+        let y = t.cluster.y
+        let base = t.grid.row(y).cell(x.to_u16())
+        let last_column = right == t.cols().to_u64() - 1
+        let row = t.grid.row_mut(y)
+        let cells = row.cells_mut(x + 1)
+        cells[x] = if last_column {
+            engine.cell.Cell.new(0, engine.style.StyleId.DEFAULT, engine.cell.CellFlags.WRAP_SPACER)
+        } else {
+            engine.cell.Cell.BLANK
+        }
+        t.mark_row(y)
+        t.wrap()
+        t.cluster.y = t.cursor.y
+        t.cluster.x = t.cursor.x
+        x = t.cursor.x.to_u64()
+        right = t.right_edge().to_u64()
+        let y = t.cursor.y
+        let blank = t.blank()
+        let row = t.grid.row_mut(y)
+        if t.modes.insert {
+            row.insert_blanks(x, std.num.min(2, right + 1 - x), right + 1, blank)
+            inserted = true
+        }
+        row.split_wide(x)
+        let cells = row.cells_mut(x + 1)
+        cells[x] = base
+        t.mark_row(y)
+        t.images_covered(y, x, x + 1)
+        if x >= right {
+            t.cursor.pending_wrap = true
+            return
+        }
+        t.cursor.x += 1
+    }
+    let y = t.cluster.y
+    if t.modes.insert && !inserted {
+        let blank = t.blank()
+        let row = t.grid.row_mut(y)
+        row.insert_blanks(x + 1, 1, right + 1, blank)
+    }
+    t.images_covered(y, x + 1, x + 2)
+    t.cluster.set_wide(true)
+    let row = t.grid.row_mut(y)
+    row.split_wide(x + 2)
+    let cells = row.cells_mut(x + 2)
+    cells[x].set_flags(cells[x].flags().union(engine.cell.CellFlags.WIDE))
+    let spacer = cells[x].flags()
+        .without(engine.cell.CellFlags.WIDE)
+        .without(engine.cell.CellFlags.GRAPHEME)
+        .union(engine.cell.CellFlags.WIDE_SPACER)
+    cells[x + 1] = engine.cell.Cell.new(0, cells[x].style(), spacer)
+    t.mark_row(y)
+    if !t.cursor.pending_wrap && t.cursor.x.to_u64() == x + 1 {
+        if x + 2 > right {
+            t.cursor.x = right.to_u16()
+            t.cursor.pending_wrap = t.modes.autowrap
+        } else {
+            t.cursor.x = (x + 2).to_u16()
+        }
+    }
+}
+
+test "cluster text packs utf-8 across words" {
+    let text = ClusterText {}
+    let want = ""
+    for c in [0x65u32, 0x301, 0x4e2d, 0x1_f468, 0x200d, 0x1_f469, 0x200d, 0x1_f467, 0xfe0f] {
+        text.push(c)
+        want.push_scalar(c)
+        assert text.to_text() == want
+    }
+    let table: engine.intern.Interner<str> = engine.intern.Interner.new([], 8, engine.intern.fixed_key())
+    assert text.lookup(table) is .None
+    let _ = table.insert("other")
+    let id = table.insert(want.clone())
+    assert id is .Some(_) && text.lookup(table) == id
+    let cache = ClusterCache {}
+    assert cache.find(table, text) == id && cache.find(table, text) == id
+    for _ in 0..40u64 { text.push(0x301) }
+    assert text.len <= 64 && text.to_text().len() == text.len.to_u64()
+}

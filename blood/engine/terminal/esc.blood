@@ -1,0 +1,150 @@
+/// Escape sequences, including VT52 mode.
+namespace engine.terminal
+
+pub fn Terminal.esc(mut t: Terminal, intermediates: [u8], byte: u8) {
+    if t.modes.vt52 {
+        if intermediates.is_empty() { t.vt52_esc(byte) }
+        return
+    }
+    if intermediates.is_empty() {
+        t.esc_plain(byte)
+        return
+    }
+    if intermediates.len() > 1 { return }
+    match intermediates[0] {
+        // S7C1T / S8C1T: replies with 7-bit or 8-bit introducers.
+        ' ' => match byte {
+            'F' => t.modes.c1_8bit = false,
+            'G' => t.modes.c1_8bit = true,
+            _ => {}
+        },
+        '#' => match byte {
+            '3' => t.set_line_size(.DoubleHeightTop),
+            '4' => t.set_line_size(.DoubleHeightBottom),
+            '5' => t.set_line_size(.Single),
+            '6' => t.set_line_size(.DoubleWidth),
+            '8' => t.screen_alignment(),
+            _ => {}
+        },
+        '(' => t.charsets.designate(0, Charset.from_final(byte)),
+        ')' => t.charsets.designate(1, Charset.from_final(byte)),
+        '*' => t.charsets.designate(2, Charset.from_final(byte)),
+        '+' => t.charsets.designate(3, Charset.from_final(byte)),
+        '-' => t.charsets.designate(1, Charset.from_final_96(byte)),
+        '.' => t.charsets.designate(2, Charset.from_final_96(byte)),
+        '/' => t.charsets.designate(3, Charset.from_final_96(byte)),
+        _ => {}
+    }
+}
+
+priv fn Terminal.esc_plain(mut t: Terminal, byte: u8) {
+    match byte {
+        '7' => t.save_cursor(),
+        '8' => t.restore_cursor(),
+        'D' => t.index(),
+        'E' => {
+            t.index()
+            t.carriage_return()
+        }
+        'H' => t.tabs.set(t.cursor.x, true),
+        'M' => t.reverse_index(),
+        '6' => t.back_index(),
+        '9' => t.forward_index(),
+        'Z' => t.reply("\u{1b}[?62;4;22c"),
+        'c' => t.full_reset(),
+        '=' => t.modes.app_keypad = true,
+        '>' => t.modes.app_keypad = false,
+        'N' => t.charsets.single_shift(2),
+        'O' => t.charsets.single_shift(3),
+        'n' => t.charsets.invoke(2),
+        'o' => t.charsets.invoke(3),
+        _ => {}
+    }
+}
+
+priv fn Terminal.vt52_esc(mut t: Terminal, byte: u8) {
+    match byte {
+        'A' => t.cursor_up(1),
+        'B' => t.cursor_down(1),
+        'C' => t.cursor_forward(1),
+        'D' => t.cursor_back(1),
+        'F' => t.charsets.designate(0, .DecSpecial),
+        'G' => t.charsets.designate(0, .Ascii),
+        'H' => t.goto(0, 0),
+        'I' => t.reverse_index(),
+        'J' => t.erase_display(0, false),
+        'K' => t.erase_line(0, false),
+        'Y' => t.modes.vt52_address = .Some(.None),
+        'Z' => t.reply("\u{1b}/Z"),
+        '=' => t.modes.app_keypad = true,
+        '>' => t.modes.app_keypad = false,
+        '<' => t.modes.vt52 = false,
+        _ => {}
+    }
+}
+
+/// Consumes the row and column characters of VT52 `ESC Y`.
+pub fn Terminal.vt52_address(mut t: Terminal, c: u32) {
+    let value = std.num.min(c.saturating_sub(0x20), 0xffff).to_u16()
+    let .Some(row) = t.modes.vt52_address else { return }
+    let .Some(row) = row else {
+        t.modes.vt52_address = .Some(.Some(value))
+        return
+    }
+    // Out-of-range coordinates leave that coordinate unchanged, as on a VT100.
+    t.modes.vt52_address = .None
+    if row < t.rows() { t.cursor.y = row }
+    if value < t.cols() { t.cursor.x = value }
+    t.cursor.pending_wrap = false
+    t.fit_cursor()
+}
+
+/// RIS: back to the initial state, keeping size, options, the cell size and color
+/// scheme the embedder set, and pending output.
+pub fn Terminal.full_reset(mut t: Terminal) {
+    let opts = TerminalOptions {
+        cols: t.cols(),
+        rows: t.rows(),
+        scrollback_lines: t.history_lines,
+        scrollback_bytes: t.history_bytes,
+        cursor_shape: t.default_cursor_shape,
+        cursor_blink: t.default_cursor_blink,
+        palette: t.default_palette.clone(),
+        word_separators: t.selection.separators.clone(),
+        link_budget: t.links.budget,
+        clipboard: t.clipboard,
+        security: t.security,
+        image_memory_limit: t.graphics.limit(),
+        bidi: t.bidi.enabled,
+        utf8: t.utf8,
+        sip: t.sip,
+    }
+    let had_status = !t.status.is_empty()
+    let had_progress = t.progress != (Progress {})
+    if t.tab_color is .Some(_) { t.events.push(.TabColor(.None)) }
+    if !t.contexts.is_empty() { t.events.push(.Contexts) }
+    if !t.badge.is_empty() { t.events.push(.Badge("")) }
+    t.set_logging(false)
+    let pointer = t.pointer_shape()
+    let fresh = Terminal.new(move opts)
+    fresh.content_generation = t.content_generation.wrapping_add(1)
+    fresh.graphics.continue_after_reset(t.graphics)
+    std.mem.swap(mut fresh, mut t)
+    // `fresh` holds the old terminal now: what outlives a reset moves back.
+    t.regis_reports = fresh.regis_reports
+    t.window = fresh.window
+    std.mem.swap(mut t.icon, mut fresh.icon)
+    std.mem.swap(mut t.font, mut fresh.font)
+    // User-defined keys live in the terminal's setup, as on a VT220.
+    std.mem.swap(mut t.udk, mut fresh.udk)
+    std.mem.swap(mut t.output, mut fresh.output)
+    std.mem.swap(mut t.events, mut fresh.events)
+    std.mem.swap(mut t.title, mut fresh.title)
+    std.mem.swap(mut t.cwd, mut fresh.cwd)
+    // What the embedder told the terminal about its window.
+    t.cell_pixels = fresh.cell_pixels
+    t.color_scheme = fresh.color_scheme
+    if had_status { t.events.push(.ProgramStatus) }
+    if had_progress { t.events.push(.Progress(Progress {})) }
+    t.pointer_shape_changed(pointer)
+}

@@ -1,0 +1,36 @@
+/// Mark and sweep for the side tables cells point into (styles, grapheme
+/// clusters, hyperlinks). Runs when a table reaches its collection threshold,
+/// never on the print path otherwise.
+namespace engine.terminal
+
+pub fn Terminal.collect_garbage(mut t: Terminal) {
+    let styles = engine.intern.Marks.new(t.styles.id_bound())
+    let graphemes = engine.intern.Marks.new(t.graphemes.id_bound())
+    mark_grid(t.grid, mut styles, mut graphemes)
+    mark_grid(t.inactive, mut styles, mut graphemes)
+    let cells = t.grid.total_lines() * t.grid.cols().to_u64() + t.inactive.total_lines() * t.inactive.cols().to_u64()
+    if t.cursor.pen.id.get() is .Some(pen) { styles.set(pen.style().id.to_u64()) }
+
+    let links = engine.intern.Marks.new(t.links.id_bound())
+    links.set(t.cursor.pen.link.to_u64())
+    for id in 0..t.styles.id_bound() {
+        if styles.get(id) { links.set(t.styles.get(id.to_u32()).link.to_u64()) }
+    }
+
+    // Scanning costs O(cells), so collections stay at least cells/64 inserts apart.
+    let min = std.num.max(cells / 64, 1024)
+    t.styles.sweep(styles, min)
+    t.compact_styles(min)
+    t.sgr_cache = SgrCache {}
+    t.graphemes.sweep(graphemes, min)
+    t.cluster_cache = ClusterCache {}
+    t.cluster_memo = ClusterMemo {}
+    t.links.sweep(links, min)
+}
+
+priv fn mark_grid(grid: engine.grid.Grid, mut styles: engine.intern.Marks, mut graphemes: engine.intern.Marks) {
+    grid.for_each_cell { cell =>
+        styles.set(cell.style().id.to_u64())
+        if cell.flags().contains(engine.cell.CellFlags.GRAPHEME) { graphemes.set(cell.content().to_u64()) }
+    }
+}

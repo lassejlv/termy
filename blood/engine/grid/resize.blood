@@ -1,0 +1,275 @@
+/// Resizing. Rows move between the screen and scrollback when the height
+/// changes; with reflow, soft-wrapped lines are rewrapped to the new width.
+namespace engine.grid
+
+/// Resizes to `cols` x `rows`, keeping the cursor (`(x, y)` on screen) and `anchors`
+/// (absolute line, column) on their content.
+///
+/// Shrinking the height first drops blank rows below the cursor, then moves
+/// rows from the top into scrollback; growing pulls rows back from scrollback,
+/// then adds blank rows. With `reflow`, soft-wrapped lines are rewrapped to the
+/// new width; otherwise rows are cut or padded. A width change renumbers
+/// lines from the same first line number.
+pub fn Grid.resize(mut g: Grid, cols: u16, rows: u16, mut cursor: (u16, u16), reflow: bool, mut anchors: [(i64, u16)]) {
+    // Avoid a temporary slab with both the old height and the new width.
+    if cols.to_u64() * g.rows.to_u64() > engine.terminal.Terminal.MAX_CELLS { g.set_rows(rows, mut cursor) }
+    if cols != g.cols {
+        let first_line = g.first_line
+        let hot_history = g.hot_history
+        g = if reflow { g.rewrapped(cols, mut cursor, mut anchors) } else { g.cut(cols, mut cursor) }
+        g.first_line = first_line
+        g.hot_history = hot_history
+    }
+    g.set_rows(rows, mut cursor)
+}
+
+priv fn Grid.set_rows(mut g: Grid, rows: u16, mut cursor: (u16, u16)) {
+    if rows < g.rows {
+        let excess = g.rows - rows
+        while excess > 0 && g.rows - 1 > cursor.1 && g.row(g.rows - 1).is_blank() {
+            g.pop_bottom()
+            excess -= 1
+        }
+        let from_top = std.num.min(excess, cursor.1)
+        g.rows -= from_top
+        cursor.1 -= from_top
+        for _ in from_top..excess { g.pop_bottom() }
+        while g.history_len() > g.max_history {
+            if g.cold.pop_front() is .None {
+                let slot = take_line(g.lines.pop_front())
+                g.free.push(slot)
+            }
+            g.first_line += 1
+        }
+    } else {
+        let extra = rows - g.rows
+        let pulled = std.num.min(g.history_len(), extra.to_u64()).to_u16()
+        g.warm(pulled.to_u64().saturating_sub(g.screen_start()))
+        g.rows += pulled
+        cursor.1 += pulled
+        for _ in pulled..extra {
+            let slot = g.alloc_slot()
+            g.lines.push_back(slot)
+            g.rows += 1
+        }
+    }
+}
+
+priv fn Grid.pop_bottom(mut g: Grid) {
+    let slot = take_line(g.lines.pop_back())
+    g.free.push(slot)
+    g.rows -= 1
+}
+
+/// Copy with every row cut or padded to `cols`.
+priv fn Grid.cut(g: Grid, cols: u16, mut cursor: (u16, u16)) -> Grid {
+    let out = Grid.empty(cols, g.rows, g.max_history)
+    let scratch: Vec<engine.cell.Cell> = []
+    for index in 0..g.total_lines() {
+        let row = g.line_in(index, mut scratch)
+        let n = std.num.min(row.cells().len(), cols.to_u64())
+        let slot = out.alloc_slot()
+        let dst = out.slot_mut(slot)
+        let cells = dst.cells_mut(n)
+        let _ = cells.copy_from(row.cells())
+        if n > 0 && n == cols && cells[n - 1].flags().contains(engine.cell.CellFlags.WIDE) {
+            cells[n - 1] = engine.cell.Cell.new(0, cells[n - 1].style(), engine.cell.CellFlags.EMPTY)
+        }
+        dst.set_wrapped(row.wrapped())
+        dst.copy_attrs(row.meta())
+        out.lines.push_back(slot)
+    }
+    cursor.0 = std.num.min(cursor.0, cols - 1)
+    out
+}
+
+/// Copy with soft-wrapped lines rewrapped to `cols`, keeping the current height.
+priv fn Grid.rewrapped(g: Grid, cols: u16, mut cursor: (u16, u16), mut anchors: [(i64, u16)]) -> Grid {
+    let history = g.history_len()
+    let cursor_line = history + cursor.1.to_u64()
+    let end = g.total_lines()
+    while end > cursor_line + 1 && g.line(end - 1).is_blank() { end -= 1 }
+
+    let out = Rewrap.new(cols, g.rows, g.max_history)
+    let new_cursor: (u64, u64) = (0, 0)
+    let old_top: u64 = 0
+    // Anchors by old line index, and where they land in the rewrapped lines.
+    let first_line = g.first_line.to_i64()
+    let order: Vec<u64> = [i for i in 0..anchors.len()]
+    order.sort_by { a, b => anchors[a].0.cmp(anchors[b].0).then(a.cmp(b)) }
+    let landed: Vec<Option<(i64, u64)>> = Vec.filled(anchors.len(), .None)
+    let next_anchor: u64 = 0
+    while next_anchor < order.len() && anchors[order[next_anchor]].0 < first_line { next_anchor += 1 }
+    let scratch: Vec<engine.cell.Cell> = []
+    for index in 0..end {
+        let row = g.line_in(index, mut scratch)
+        if index == history { old_top = out.next_line() }
+        out.carry_attrs(row.meta())
+        let wrapped = row.wrapped() && index + 1 < end
+        let cells = row.cells()
+        let count = if wrapped { g.cols.to_u64() } else { content_len(cells) }
+        let at_cursor = index == cursor_line
+        if at_cursor { count = std.num.max(count, cursor.0.to_u64() + 1) }
+        let from = next_anchor
+        while next_anchor < order.len() && anchors[order[next_anchor]].0 - first_line <= index.to_i64() { next_anchor += 1 }
+        for x in 0..count {
+            let cell = if x < cells.len() { cells[x] } else { engine.cell.Cell.BLANK }
+            let pos = if cell.flags().contains(engine.cell.CellFlags.WRAP_SPACER) { out.next_pos() } else { out.place(cell) }
+            if at_cursor && x == cursor.0 {
+                new_cursor = pos
+                out.stop = pos.0 + g.rows.to_u64()
+            }
+            for i in from..next_anchor {
+                let a = order[i]
+                if anchors[a].1 == x { landed[a] = .Some((pos.0.to_i64(), pos.1)) }
+            }
+        }
+        for i in from..next_anchor {
+            let a = order[i]
+            let x = anchors[a].1.to_u64()
+            if x >= count {
+                let (line, col) = out.next_pos()
+                landed[a] = .Some((line.to_i64(), std.num.min(col + x - count, cols.to_u64() - 1)))
+            }
+        }
+        if !wrapped { out.end_line() }
+    }
+
+    // The cursor's line is below `end`, so the loop has placed it.
+    let (new_line, new_col) = new_cursor
+    let rows = g.rows.to_u64()
+    let top = std.num.min(std.num.max(old_top, out.total.saturating_sub(rows)), new_line)
+    let first = top.saturating_sub(g.max_history)
+    while out.total < top + rows { out.new_line() }
+    // After the cursor's last possible screen row, only a scratch row remains.
+    if out.total > out.stop {
+        let slot = take_line(out.grid.lines.pop_back())
+        out.grid.free.push(slot)
+    }
+    assert out.grid.lines.len() == top + rows - first
+    for i in 0..anchors.len() {
+        let old = anchors[i].0 - first_line
+        let (index, col) = match landed[i] {
+            .Some(at) => at,
+            // Above the oldest line: they keep their distance from it.
+            // Blank lines below the cursor: they keep their distance from it.
+            .None => (if old < 0 { old } else { new_line.to_i64() + old - cursor_line.to_i64() }, anchors[i].1.to_u64()),
+        }
+        anchors[i] = (first_line + index - first.to_i64(), std.num.min(col, cols.to_u64() - 1).to_u16())
+    }
+    cursor = (std.num.min(new_col, cols.to_u64() - 1).to_u16(), (new_line - top).to_u16())
+    let Rewrap { grid, .. } = move out
+    grid
+}
+
+/// Length of `cells` without trailing blank cells.
+priv fn content_len(cells: [engine.cell.Cell]) -> u64 {
+    let n = cells.len()
+    while n > 0 && cells[n - 1] == engine.cell.Cell.BLANK { n -= 1 }
+    n
+}
+
+/// Writes cells into new rows of a given width, wrapping as it goes.
+struct Rewrap {
+    grid: Grid,
+    /// Logical output count, including discarded rows. Anchors use these indices.
+    total: u64,
+    /// Exclusive upper bound once the cursor has landed.
+    stop: u64,
+    col: u64,
+    /// A line is open and accepts more cells.
+    open: bool,
+    /// Shell marks and line size of an old row for the line its first cell starts.
+    attrs: Option<RowMeta>,
+}
+
+priv fn Rewrap.new(cols: u16, rows: u16, history: u64) -> Rewrap {
+    Rewrap { grid: Grid.empty(cols, rows, history), total: 0, stop: std.u64.MAX, col: 0, open: false, attrs: .None }
+}
+
+@inline
+priv fn Rewrap.cols(w: Rewrap) -> u64 { w.grid.cols.to_u64() }
+
+priv fn Rewrap.new_line(mut w: Rewrap) {
+    // Recycle old history as we go. Never evict the cursor for lines
+    // below it: keep counting those but reuse a single scratch slot.
+    if w.total > w.stop {
+        let slot = take_line(w.grid.lines.pop_back())
+        w.grid.free.push(slot)
+    } else if w.total < w.stop && w.grid.lines.len() == w.grid.max_history.saturating_add(w.grid.rows.to_u64()) {
+        let slot = take_line(w.grid.lines.pop_front())
+        w.grid.free.push(slot)
+    }
+    w.total += 1
+    let slot = w.grid.alloc_slot()
+    w.grid.lines.push_back(slot)
+    w.col = 0
+    w.open = true
+    if w.attrs is .Some(meta) {
+        let row = w.current()
+        row.copy_attrs(meta)
+    }
+    w.attrs = .None
+}
+
+/// Puts the shell marks and line size of an old row on the line where its
+/// first cell lands.
+priv fn Rewrap.carry_attrs(mut w: Rewrap, meta: RowMeta) {
+    if !meta.has_attrs() { return }
+    if w.open && w.col < w.cols() {
+        let row = w.current()
+        row.copy_attrs(meta)
+    } else {
+        w.attrs = .Some(meta)
+    }
+}
+
+/// The open line.
+@inline
+priv fn Rewrap.current(mut w: Rewrap) -> RowMut {
+    let slot = w.grid.lines.slots[w.grid.lines.at(w.grid.lines.len() - 1)]
+    w.grid.slot_mut(slot)
+}
+
+/// Index of the line the next cell lands on.
+priv fn Rewrap.next_line(w: Rewrap) -> u64 { w.next_pos().0 }
+
+/// Position the next narrow cell lands on.
+@inline
+priv fn Rewrap.next_pos(w: Rewrap) -> (u64, u64) {
+    if w.open && w.col < w.cols() { (w.total - 1, w.col) } else { (w.total, 0) }
+}
+
+/// `push` in Rust. Returns where the cell went.
+priv fn Rewrap.place(mut w: Rewrap, cell: engine.cell.Cell) -> (u64, u64) {
+    let cell = cell
+    let cols = w.cols()
+    let halves = engine.cell.CellFlags.WIDE.union(engine.cell.CellFlags.WIDE_SPACER)
+    if cols < 2 && cell.flags().intersects(halves) {
+        cell = engine.cell.Cell.new(0, cell.style(), engine.cell.CellFlags.EMPTY)
+    }
+    let width: u64 = if cell.flags().contains(engine.cell.CellFlags.WIDE) { 2 } else { 1 }
+    if !w.open {
+        w.new_line()
+    } else if w.col + width > cols {
+        let col = w.col
+        let row = w.current()
+        if col < cols {
+            let cells = row.cells_mut(col + 1)
+            cells[col] = engine.cell.Cell.new(0, engine.style.StyleId.DEFAULT, engine.cell.CellFlags.WRAP_SPACER)
+        }
+        row.set_wrapped(true)
+        w.new_line()
+    }
+    let col = w.col
+    let row = w.current()
+    let cells = row.cells_mut(col + 1)
+    cells[col] = cell
+    w.col += 1
+    (w.total - 1, col)
+}
+
+priv fn Rewrap.end_line(mut w: Rewrap) {
+    if !w.open { w.new_line() }
+    w.open = false
+}

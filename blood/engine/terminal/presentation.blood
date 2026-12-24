@@ -1,0 +1,134 @@
+/// Presentation state reports and restores (VT510): DECRQPSR asks for the cursor information
+/// (DECCIR) or the tab stops (DECTABSR), and DECRSPS puts either back; DECST8C resets the tab
+/// stops; xterm's XTSAVE / XTRESTORE keep DEC private mode values.
+namespace engine.terminal
+
+/// Most modes XTSAVE keeps.
+const MAX_SAVED_MODES: u64 = 64
+
+/// DECRQPSR CSI Ps $ w: 1 DECCIR, 2 DECTABSR.
+pub fn Terminal.report_presentation(mut t: Terminal, ps: u16) {
+    if ps == 1 {
+        t.reply("\x1bP1$$u${t.cursor_information()}\x1b\\")
+    } else if ps == 2 {
+        let stops = ""
+        for x in 0..t.cols() {
+            if t.tabs.is_set(x) {
+                if !stops.is_empty() { stops.push("/") }
+                stops.push("${x + 1}")
+            }
+        }
+        t.reply("\x1bP2$$u$stops\x1b\\")
+    }
+}
+
+/// Pr;Pc;Pp;Srend;Satt;Sflag;Pgl;Pgr;Scss;Sdesig.
+priv fn Terminal.cursor_information(t: Terminal) -> str {
+    let attrs = t.cursor.pen.style.attrs
+    let rend: u8 = 0x40
+    if attrs.contains(engine.style.Attrs.BOLD) { rend |= 1 }
+    if !(attrs.underline() is .None) { rend |= 2 }
+    if attrs.contains(engine.style.Attrs.BLINK) { rend |= 4 }
+    if attrs.contains(engine.style.Attrs.INVERSE) { rend |= 8 }
+    let (gl, shift, sets) = t.charsets.state()
+    let sflag: u8 = 0x40
+    if t.modes.origin { sflag |= 1 }
+    if shift == .Some(2) { sflag |= 2 }
+    if shift == .Some(3) { sflag |= 4 }
+    if t.cursor.pending_wrap { sflag |= 8 }
+    let css: u8 = 0x40
+    for g in 0..sets.len() { if sets[g].is_96() { css |= 1u8 << g.to_u8() } }
+    let s = "${t.cursor.y + 1};${t.cursor.x + 1};1;"
+    s.push_scalar(rend.to_u32())
+    s.push(";")
+    s.push(if t.cursor.pen.protected { "A" } else { "@" })
+    s.push(";")
+    s.push_scalar(sflag.to_u32())
+    s.push(";$gl;2;")
+    s.push_scalar(css.to_u32())
+    s.push(";")
+    for set in sets { s.push_scalar(set.designator().to_u32()) }
+    s
+}
+
+/// DECRSPS DCS 1 $ t (tabs false) or DCS 2 $ t: what DECCIR or DECTABSR reported.
+pub fn Terminal.restore_presentation(mut t: Terminal, tabs: bool, data: [u8]) {
+    let .Some(text) = utf8(data) else { return }
+    if tabs {
+        t.tabs.clear_all()
+        for stop in text.split("/") {
+            let x = std.num.parse_u16(stop) ?? 0
+            if x > 0 { t.tabs.set(x - 1, true) }
+        }
+        return
+    }
+    let fields = text.split(";")
+    if fields.len() != 10 { return }
+    let .Some(row) = (try std.num.parse_u16(fields[0])).ok() else { return }
+    let .Some(col) = (try std.num.parse_u16(fields[1])).ok() else { return }
+    let .Some(rend) = flag_byte(fields[3]) else { return }
+    let .Some(att) = flag_byte(fields[4]) else { return }
+    let .Some(sflag) = flag_byte(fields[5]) else { return }
+    let .Some(gl) = (try std.num.parse_u16(fields[6])).ok() else { return }
+    let .Some(css) = flag_byte(fields[8]) else { return }
+    let attrs = t.cursor.pen.style.attrs
+    attrs.set(engine.style.Attrs.BOLD, rend & 1 != 0)
+    attrs.set_underline(if rend & 2 != 0 { .Single } else { .None })
+    attrs.set(engine.style.Attrs.BLINK, rend & 4 != 0)
+    attrs.set(engine.style.Attrs.INVERSE, rend & 8 != 0)
+    t.cursor.pen.style.attrs = attrs
+    t.cursor.pen.protected = att & 1 != 0
+    t.cursor.pen.id = PenCell.NONE
+    t.modes.origin = sflag & 1 != 0
+    let shift: Option<u8> = match sflag & 6 {
+        2 => .Some(2),
+        4 => .Some(3),
+        _ => .None,
+    }
+    let sets: [Charset; 4] = [.Ascii, .Ascii, .Ascii, .Ascii]
+    let g: u64 = 0
+    for i in 0..fields[9].len() {
+        let b = fields[9].byte(i)
+        if b >= 0x20 && b < 0x30 { continue }
+        if g == 4 { break }
+        sets[g] = if css & 1u8 << g.to_u8() != 0 { Charset.from_final_96(b) } else { Charset.from_final(b) }
+        g += 1
+    }
+    t.charsets.restore(std.num.min(gl, 3).to_u8(), shift, sets)
+    t.cursor.x = std.num.clamp(col, 1, t.cols()) - 1
+    t.cursor.y = std.num.clamp(row, 1, t.rows()) - 1
+    t.fit_cursor()
+    t.cursor.pending_wrap = sflag & 8 != 0 && t.cursor.x == t.line_end(t.cursor.y)
+}
+
+/// The low six bits of a field's first byte, when it is one DECCIR sends.
+priv fn flag_byte(s: str) -> Option<u8> {
+    if s.is_empty() { return .None }
+    let b = s.byte(0)
+    if b >= 0x40 && b < 0x80 { .Some(b - 0x40) } else { .None }
+}
+
+/// DECST8C CSI ? 5 W: tab stops every eight columns.
+pub fn Terminal.reset_tab_stops(mut t: Terminal) { t.tabs = TabStops.new(t.cols()) }
+
+/// XTSAVE CSI ? Pm s: remembers the listed DEC private modes, one value each.
+pub fn Terminal.save_dec_modes(mut t: Terminal, params: engine.parser.Params) {
+    for i in 0..params.len() {
+        let mode = params.get(i) ?? 0
+        let value = t.dec_mode_value(mode)
+        if value != 1 && value != 2 { continue }
+        t.saved_modes.retain { m => m.0 != mode }
+        if t.saved_modes.len() == MAX_SAVED_MODES { t.saved_modes.drop_front(1) }
+        t.saved_modes.push((mode, value == 1))
+    }
+}
+
+/// XTRESTORE CSI ? Pm r: sets the listed modes to what XTSAVE remembered.
+pub fn Terminal.restore_dec_modes(mut t: Terminal, params: engine.parser.Params) {
+    for i in 0..params.len() {
+        let mode = params.get(i) ?? 0
+        if t.saved_modes.find_index({ m => m.0 == mode }) is .Some(at) {
+            t.set_dec_mode(mode, t.saved_modes[at].1)
+        }
+    }
+}

@@ -28,3 +28,82 @@ impl engine.snapshot.Wire for Highlight {
         }
     }
 }
+
+/// XTHIMOUSE CSI func ; startx ; starty ; firstrow ; lastrow T, under mode 1001: a non-zero
+/// func starts the highlight at (startx, starty); its end stays on rows firstrow to lastrow - 1
+/// (1-based). func 0 aborts.
+pub fn Terminal.start_highlight(mut t: Terminal, params: engine.parser.Params) {
+    if t.modes.mouse_tracking != 1001 { return }
+    t.end_highlight()
+    if (params.get(0) ?? 0) == 0 { return }
+    let cols = t.cols()
+    let rows = t.rows()
+    let start = (highlight_at(params, 1, cols), highlight_at(params, 2, rows))
+    let first = highlight_at(params, 3, rows)
+    let last = params.get(4) ?? 0
+    last = std.num.clamp(if last > 2 { last - 2 } else { 0 }, first, rows - 1)
+    t.highlight = .Some(Highlight { start, end: start, rows: (first, last) })
+    t.mark_row(start.1)
+}
+
+/// Parameter i as a 0-based coordinate below max.
+priv fn highlight_at(params: engine.parser.Params, i: u64, max: u16) -> u16 {
+    std.num.clamp(params.get(i) ?? 1, 1, max) - 1
+}
+
+/// Hands a mouse event to a running highlight (mode 1001, after XTHIMOUSE): motion moves its
+/// end, a release reports CSI t (start and end the same) or CSI T (start, end, mouse) and ends
+/// it. Returns whether the event was the highlight's: then don't encode it.
+pub fn Terminal.mouse_highlight(mut t: Terminal, ev: engine.input.MouseEvent) -> bool {
+    let .Some(h) = t.highlight else { return false }
+    let end = (std.num.min(ev.col, t.cols() - 1), std.num.clamp(ev.row, h.rows.0, h.rows.1))
+    match ev.action {
+        .Motion => {
+            let old = h.end
+            t.highlight = .Some(Highlight { end, ..h })
+            for y in std.num.min(old.1, end.1)..std.num.max(old.1, end.1) + 1 { t.mark_row(y) }
+            true
+        }
+        .Release => {
+            t.end_highlight()
+            let report: Vec<u8> = Vec.with_capacity(16)
+            if h.start == end {
+                report.push_bytes(b"\x1b[t")
+                t.highlight_coords(mut report, [end.0, end.1])
+            } else {
+                report.push_bytes(b"\x1b[T")
+                t.highlight_coords(mut report, [h.start.0, h.start.1, end.0, end.1, ev.col, ev.row])
+            }
+            t.reply_bytes(report)
+            true
+        }
+        .Press => {
+            t.end_highlight()
+            false
+        }
+    }
+}
+
+/// The highlighted cells while a highlight runs: its start and end (screen x, y) in reading
+/// order. Draw them like a selection.
+pub fn Terminal.mouse_highlight_range(t: Terminal) -> Option<((u16, u16), (u16, u16))> {
+    let .Some(h) = t.highlight else { return .None }
+    let forward = h.start.1 < h.end.1 || h.start.1 == h.end.1 && h.start.0 <= h.end.0
+    if forward { .Some((h.start, h.end)) } else { .Some((h.end, h.start)) }
+}
+
+pub fn Terminal.end_highlight(mut t: Terminal) {
+    let .Some(h) = t.highlight else { return }
+    t.highlight = .None
+    let last = std.num.min(std.num.max(h.start.1, h.end.1), t.rows() - 1)
+    for y in std.num.min(h.start.1, h.end.1)..last + 1 { t.mark_row(y) }
+}
+
+/// 1-based coordinates as X10 bytes (32 + n, at most 255), or UTF-8 under mode 1005.
+priv fn Terminal.highlight_coords(t: Terminal, mut out: Vec<u8>, coords: [u16]) {
+    let utf8 = t.input_modes().mouse_encoding is .Utf8
+    for c in coords {
+        let n = 33 + c.to_u32()
+        if utf8 { let _ = out.push_scalar(std.num.min(n, 2047)) } else { out.push(std.num.min(n, 255).to_u8()) }
+    }
+}

@@ -1,0 +1,380 @@
+/// ANSI and DEC private modes (SM/RM, DECSET/DECRST, DECRQM).
+namespace engine.terminal
+
+@derive(Copy, Show)
+pub struct Modes {
+    /// IRM (4).
+    insert: bool = false,
+    /// LNM (20): LF also returns the carriage.
+    newline: bool = false,
+    /// DECCKM (1).
+    app_cursor: bool = false,
+    /// DECSCNM (5).
+    reverse_video: bool = false,
+    /// DECOM (6).
+    origin: bool = false,
+    /// DECAWM (7).
+    autowrap: bool = true,
+    /// DECTCEM (25).
+    cursor_visible: bool = true,
+    /// DECKPAM / DECNKM (66).
+    app_keypad: bool = false,
+    /// DECLRMM (69).
+    left_right_margins: bool = false,
+    /// Programs may resize the screen (40, xterm's "allow 80/132 columns").
+    allow_resize: bool = false,
+    /// Mouse tracking protocol (DECSET 9/1000/1001/1002/1003), stored as its mode number.
+    mouse_tracking: u16 = 0,
+    /// Mouse report encoding (DECSET 1005/1006/1015/1016), 0 for the X10 default.
+    mouse_format: u16 = 0,
+    /// 1004.
+    focus_events: bool = false,
+    /// 2004.
+    bracketed_paste: bool = false,
+    /// 2026.
+    sync_output: bool = false,
+    /// 46 (XTLOGGING): output is being logged, as far as the embedder was told.
+    logging: bool = false,
+    /// 5522: pastes are announced as OSC 5522 type listings.
+    paste_events: bool = false,
+    /// S8C1T: replies use 8-bit C1 introducers.
+    c1_8bit: bool = false,
+    /// DECSACE 2: DECCARA / DECRARA work on rectangles, not streams.
+    rect_extent: bool = false,
+    /// XTCHECKSUM bits for DECRQCRA.
+    checksum: u8 = 0,
+    /// XTSMTITLE 0 / 1: titles are set / queried in hex.
+    title_set_hex: bool = false,
+    title_query_hex: bool = false,
+    /// DECBKM (67): the backarrow key sends BS, not DEL.
+    backarrow_bs: bool = false,
+    /// DECNCSM (95): DECCOLM doesn't clear the screen.
+    keep_screen_on_columns: bool = false,
+    /// Reverse wraparound (45): BS and CUB continue on the line above when it wrapped.
+    reverse_wrap: bool = false,
+    /// Extended reverse wraparound (1045): across any line, and from the top to the bottom.
+    reverse_wrap_extended: bool = false,
+    /// DECSCL conformance level, 61-65.
+    level: u8 = 62,
+    /// 1007: the wheel sends cursor keys on the alternate screen.
+    alternate_scroll: bool = true,
+    /// XTSHIFTESCAPE: the application wants Shift+mouse reported.
+    mouse_shift: bool = false,
+    /// 1036 metaSendsEscape.
+    meta_escape: bool = false,
+    /// 1039 altSendsEscape.
+    alt_escape: bool = true,
+    /// 7727 application escape key (mintty).
+    app_escape: bool = false,
+    /// XTMODKEYS modifyOtherKeys (0-2).
+    modify_other_keys: u8 = 0,
+    /// XTFMTKEYS formatOtherKeys.
+    format_other_keys: bool = false,
+    /// 2031: report color scheme changes.
+    color_scheme_updates: bool = false,
+    /// 2048: report size changes in band.
+    in_band_resize: bool = false,
+    /// DECSDM (80): sixel images go to the top-left corner and leave the cursor alone.
+    sixel_display: bool = false,
+    /// 8452: the cursor ends right of a sixel image instead of below its first column.
+    sixel_right: bool = false,
+    /// DECANM reset: VT52 compatibility mode.
+    vt52: bool = false,
+    /// VT52 `ESC Y`: waiting for the row (`.None` inside) or the column.
+    vt52_address: Option<Option<u16>> = .None,
+}
+
+impl engine.snapshot.Wire for Modes {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.insert, mut w)
+        engine.snapshot.Wire.write(x.newline, mut w)
+        engine.snapshot.Wire.write(x.app_cursor, mut w)
+        engine.snapshot.Wire.write(x.reverse_video, mut w)
+        engine.snapshot.Wire.write(x.origin, mut w)
+        engine.snapshot.Wire.write(x.autowrap, mut w)
+        engine.snapshot.Wire.write(x.cursor_visible, mut w)
+        engine.snapshot.Wire.write(x.app_keypad, mut w)
+        engine.snapshot.Wire.write(x.left_right_margins, mut w)
+        engine.snapshot.Wire.write(x.allow_resize, mut w)
+        engine.snapshot.Wire.write(x.mouse_tracking, mut w)
+        engine.snapshot.Wire.write(x.mouse_format, mut w)
+        engine.snapshot.Wire.write(x.focus_events, mut w)
+        engine.snapshot.Wire.write(x.bracketed_paste, mut w)
+        engine.snapshot.Wire.write(x.sync_output, mut w)
+        engine.snapshot.Wire.write(x.logging, mut w)
+        engine.snapshot.Wire.write(x.paste_events, mut w)
+        engine.snapshot.Wire.write(x.c1_8bit, mut w)
+        engine.snapshot.Wire.write(x.rect_extent, mut w)
+        engine.snapshot.Wire.write(x.checksum, mut w)
+        engine.snapshot.Wire.write(x.title_set_hex, mut w)
+        engine.snapshot.Wire.write(x.title_query_hex, mut w)
+        engine.snapshot.Wire.write(x.backarrow_bs, mut w)
+        engine.snapshot.Wire.write(x.keep_screen_on_columns, mut w)
+        engine.snapshot.Wire.write(x.reverse_wrap, mut w)
+        engine.snapshot.Wire.write(x.reverse_wrap_extended, mut w)
+        engine.snapshot.Wire.write(x.level, mut w)
+        engine.snapshot.Wire.write(x.alternate_scroll, mut w)
+        engine.snapshot.Wire.write(x.mouse_shift, mut w)
+        engine.snapshot.Wire.write(x.meta_escape, mut w)
+        engine.snapshot.Wire.write(x.alt_escape, mut w)
+        engine.snapshot.Wire.write(x.app_escape, mut w)
+        engine.snapshot.Wire.write(x.modify_other_keys, mut w)
+        engine.snapshot.Wire.write(x.format_other_keys, mut w)
+        engine.snapshot.Wire.write(x.color_scheme_updates, mut w)
+        engine.snapshot.Wire.write(x.in_band_resize, mut w)
+        engine.snapshot.Wire.write(x.sixel_display, mut w)
+        engine.snapshot.Wire.write(x.sixel_right, mut w)
+        engine.snapshot.Wire.write(x.vt52, mut w)
+        engine.snapshot.Wire.write(x.vt52_address, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Modes {
+            insert: engine.snapshot.Wire.read(mut r)?,
+            newline: engine.snapshot.Wire.read(mut r)?,
+            app_cursor: engine.snapshot.Wire.read(mut r)?,
+            reverse_video: engine.snapshot.Wire.read(mut r)?,
+            origin: engine.snapshot.Wire.read(mut r)?,
+            autowrap: engine.snapshot.Wire.read(mut r)?,
+            cursor_visible: engine.snapshot.Wire.read(mut r)?,
+            app_keypad: engine.snapshot.Wire.read(mut r)?,
+            left_right_margins: engine.snapshot.Wire.read(mut r)?,
+            allow_resize: engine.snapshot.Wire.read(mut r)?,
+            mouse_tracking: engine.snapshot.Wire.read(mut r)?,
+            mouse_format: engine.snapshot.Wire.read(mut r)?,
+            focus_events: engine.snapshot.Wire.read(mut r)?,
+            bracketed_paste: engine.snapshot.Wire.read(mut r)?,
+            sync_output: engine.snapshot.Wire.read(mut r)?,
+            logging: engine.snapshot.Wire.read(mut r)?,
+            paste_events: engine.snapshot.Wire.read(mut r)?,
+            c1_8bit: engine.snapshot.Wire.read(mut r)?,
+            rect_extent: engine.snapshot.Wire.read(mut r)?,
+            checksum: engine.snapshot.Wire.read(mut r)?,
+            title_set_hex: engine.snapshot.Wire.read(mut r)?,
+            title_query_hex: engine.snapshot.Wire.read(mut r)?,
+            backarrow_bs: engine.snapshot.Wire.read(mut r)?,
+            keep_screen_on_columns: engine.snapshot.Wire.read(mut r)?,
+            reverse_wrap: engine.snapshot.Wire.read(mut r)?,
+            reverse_wrap_extended: engine.snapshot.Wire.read(mut r)?,
+            level: engine.snapshot.Wire.read(mut r)?,
+            alternate_scroll: engine.snapshot.Wire.read(mut r)?,
+            mouse_shift: engine.snapshot.Wire.read(mut r)?,
+            meta_escape: engine.snapshot.Wire.read(mut r)?,
+            alt_escape: engine.snapshot.Wire.read(mut r)?,
+            app_escape: engine.snapshot.Wire.read(mut r)?,
+            modify_other_keys: engine.snapshot.Wire.read(mut r)?,
+            format_other_keys: engine.snapshot.Wire.read(mut r)?,
+            color_scheme_updates: engine.snapshot.Wire.read(mut r)?,
+            in_band_resize: engine.snapshot.Wire.read(mut r)?,
+            sixel_display: engine.snapshot.Wire.read(mut r)?,
+            sixel_right: engine.snapshot.Wire.read(mut r)?,
+            vt52: engine.snapshot.Wire.read(mut r)?,
+            vt52_address: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+/// The modes DECSTR resets.
+pub fn Modes.soft_reset(mut m: Modes) {
+    let d = Modes {}
+    m.insert = d.insert
+    m.origin = d.origin
+    m.autowrap = d.autowrap
+    m.cursor_visible = d.cursor_visible
+    m.app_cursor = d.app_cursor
+    m.app_keypad = d.app_keypad
+    m.left_right_margins = d.left_right_margins
+    m.reverse_wrap = d.reverse_wrap
+    m.reverse_wrap_extended = d.reverse_wrap_extended
+}
+
+/// DECRQM answers.
+const MODE_NOT_RECOGNIZED: u8 = 0
+const MODE_SET: u8 = 1
+const MODE_RESET: u8 = 2
+const MODE_PERMANENTLY_SET: u8 = 3
+const MODE_PERMANENTLY_RESET: u8 = 4
+
+priv fn mode_state(on: bool) -> u8 { if on { MODE_SET } else { MODE_RESET } }
+
+pub fn Terminal.set_ansi_mode(mut t: Terminal, mode: u16, on: bool) {
+    match mode {
+        4 => t.modes.insert = on,
+        // BDSM: implicit (set) or explicit (reset) BiDi.
+        8 => {
+            t.bidi.explicit = !on
+            t.bidi_mode_changed()
+        }
+        20 => t.modes.newline = on,
+        _ => {}
+    }
+}
+
+pub fn Terminal.set_dec_mode(mut t: Terminal, mode: u16, on: bool) {
+    match mode {
+        1 => t.modes.app_cursor = on,
+        2 => t.modes.vt52 = !on,
+        3 => t.set_column_mode(on),
+        5 => {
+            if t.modes.reverse_video != on {
+                t.modes.reverse_video = on
+                t.damage.mark_all()
+            }
+        }
+        6 => {
+            t.modes.origin = on
+            t.goto(0, 0)
+        }
+        7 => t.modes.autowrap = on,
+        12 => t.cursor_blink = on,
+        25 => t.modes.cursor_visible = on,
+        40 => t.modes.allow_resize = on,
+        46 => t.set_logging(on),
+        45 => t.modes.reverse_wrap = on,
+        1045 => t.modes.reverse_wrap_extended = on,
+        67 => t.modes.backarrow_bs = on,
+        95 => t.modes.keep_screen_on_columns = on,
+        9 | 1000 | 1001 | 1002 | 1003 => {
+            t.modes.mouse_tracking = if on { mode } else { 0 }
+            t.end_highlight()
+            if on { t.locator.off() }
+        }
+        1005 | 1006 | 1015 | 1016 => t.modes.mouse_format = if on { mode } else { 0 },
+        1004 => t.modes.focus_events = on,
+        1007 => t.modes.alternate_scroll = on,
+        1036 => t.modes.meta_escape = on,
+        1039 => t.modes.alt_escape = on,
+        7727 => t.modes.app_escape = on,
+        2031 => t.modes.color_scheme_updates = on,
+        2048 => {
+            t.modes.in_band_resize = on
+            if on { t.report_size() }
+        }
+        47 | 1047 => {
+            if on { t.enter_alt_screen(false) } else { t.exit_alt_screen(mode == 1047) }
+        }
+        66 => t.modes.app_keypad = on,
+        69 => {
+            t.modes.left_right_margins = on
+            if !on {
+                let full = Margins.full(t.cols(), t.rows())
+                t.margins.left = full.left
+                t.margins.right = full.right
+            }
+        }
+        1048 => {
+            if on { t.save_cursor() } else { t.restore_cursor() }
+        }
+        1049 => {
+            if on {
+                t.save_cursor()
+                t.enter_alt_screen(true)
+            } else if t.alt_active {
+                t.exit_alt_screen(true)
+                t.restore_cursor()
+            }
+        }
+        2004 => t.modes.bracketed_paste = on,
+        2026 => {
+            t.modes.sync_output = on
+            if on { t.begin_sync() }
+        }
+        80 => t.modes.sixel_display = on,
+        8452 => t.modes.sixel_right = on,
+        5522 => t.modes.paste_events = on,
+        2500 => {
+            t.bidi.mirror_boxes = on
+            t.bidi_mode_changed()
+        }
+        2501 => {
+            t.bidi.autodetect = on
+            t.bidi_mode_changed()
+        }
+        _ => {}
+    }
+}
+
+pub fn Terminal.report_ansi_mode(mut t: Terminal, mode: u16) {
+    let value = match mode {
+        // KAM: the keyboard is never locked; SRM: no local echo.
+        2 => MODE_PERMANENTLY_RESET,
+        4 => mode_state(t.modes.insert),
+        8 => mode_state(!t.bidi.explicit),
+        12 => MODE_PERMANENTLY_SET,
+        20 => mode_state(t.modes.newline),
+        _ => MODE_NOT_RECOGNIZED,
+    }
+    t.reply("\u{1b}[$mode;$value$$y")
+}
+
+pub fn Terminal.report_dec_mode(mut t: Terminal, mode: u16) {
+    let value = t.dec_mode_value(mode)
+    t.reply("\u{1b}[?$mode;$value$$y")
+}
+
+/// DECRQM's answer for DEC private mode `mode`: 1 set, 2 reset, 3 / 4 permanently, 0 not
+/// recognized.
+pub fn Terminal.dec_mode_value(t: Terminal, mode: u16) -> u8 {
+    match mode {
+        1 => mode_state(t.modes.app_cursor),
+        2 => mode_state(!t.modes.vt52),
+        3 => mode_state(t.cols() == 132),
+        5 => mode_state(t.modes.reverse_video),
+        6 => mode_state(t.modes.origin),
+        7 => mode_state(t.modes.autowrap),
+        12 => mode_state(t.cursor_blink),
+        25 => mode_state(t.modes.cursor_visible),
+        40 => mode_state(t.modes.allow_resize),
+        45 => mode_state(t.modes.reverse_wrap),
+        1045 => mode_state(t.modes.reverse_wrap_extended),
+        67 => mode_state(t.modes.backarrow_bs),
+        95 => mode_state(t.modes.keep_screen_on_columns),
+        // Autorepeat is the keyboard's; jump scrolling, no Tektronix, no national sets.
+        8 => MODE_PERMANENTLY_SET,
+        4 | 38 | 42 => MODE_PERMANENTLY_RESET,
+        46 => if t.security.allow_log_file { mode_state(t.modes.logging) } else { MODE_PERMANENTLY_RESET },
+        9 | 1000 | 1001 | 1002 | 1003 => mode_state(t.modes.mouse_tracking == mode),
+        1005 | 1006 | 1015 | 1016 => mode_state(t.modes.mouse_format == mode),
+        1004 => mode_state(t.modes.focus_events),
+        1007 => mode_state(t.modes.alternate_scroll),
+        1036 => mode_state(t.modes.meta_escape),
+        1039 => mode_state(t.modes.alt_escape),
+        7727 => mode_state(t.modes.app_escape),
+        2031 => mode_state(t.modes.color_scheme_updates),
+        2048 => mode_state(t.modes.in_band_resize),
+        47 | 1047 | 1049 => mode_state(t.alt_active),
+        // Saving the cursor is an action, not a latched mode.
+        1048 => MODE_RESET,
+        66 => mode_state(t.modes.app_keypad),
+        69 => mode_state(t.modes.left_right_margins),
+        2004 => mode_state(t.modes.bracketed_paste),
+        2026 => mode_state(t.modes.sync_output),
+        2027 => MODE_PERMANENTLY_SET,
+        80 => mode_state(t.modes.sixel_display),
+        8452 => mode_state(t.modes.sixel_right),
+        // Every sixel image starts from the default palette.
+        1070 => MODE_PERMANENTLY_SET,
+        5522 => mode_state(t.modes.paste_events),
+        2500 => mode_state(t.bidi.mirror_boxes),
+        2501 => mode_state(t.bidi.autodetect),
+        _ => MODE_NOT_RECOGNIZED,
+    }
+}
+
+/// XTMODKEYS `CSI > Pp ; Pv m`: only modifyOtherKeys (4) is settable; the others are
+/// fixed at the values the encoder follows. A missing `Pv` restores the initial value.
+pub fn Terminal.set_modify_keys(mut t: Terminal, resource: u16, value: Option<u16>) {
+    if resource == 4 { t.modes.modify_other_keys = std.num.min(value ?? 0, 2).to_u8() }
+}
+
+/// XTQMODKEYS `CSI ? Pp m`: answers `CSI > Pp ; Pv m`.
+pub fn Terminal.report_modify_keys(mut t: Terminal, resource: u16) {
+    if t.modify_keys(resource) is .Some(value) { t.reply("\u{1b}[>$resource;${value}m") }
+}
+
+pub fn Terminal.modify_keys(t: Terminal, resource: u16) -> Option<u8> {
+    match resource {
+        0 | 3 | 6 | 7 => .Some(0),
+        1 | 2 => .Some(2),
+        4 => .Some(t.modes.modify_other_keys),
+        _ => .None,
+    }
+}

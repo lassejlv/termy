@@ -48,3 +48,45 @@ impl engine.snapshot.Wire for ClipboardRead {
         std.arena.Ordinal.of(tag.to_u64())
     }
 }
+
+/// OSC 52 ; selection ; base64 | ?
+pub fn Terminal.osc_clipboard(mut t: Terminal, rest: [u8]) {
+    let (selection, data) = split_once(rest, ';')
+    let selection: u8 = if selection.is_empty() { 'c' } else { selection[0] }
+    if data == b"?" {
+        match t.clipboard.read {
+            .Allow => t.events.push(.ClipboardLoad { selection }),
+            .Ask => {
+                t.clipboard_pending = .Some(selection)
+                t.events.push(.ClipboardReadRequest { selection })
+            }
+            .Deny => {}
+        }
+    } else if t.clipboard.write && engine.base64.decode(data) is .Some(data) {
+        t.events.push(.ClipboardStore { selection, data })
+    }
+}
+
+pub fn Terminal.clipboard_policy(t: Terminal) -> ClipboardPolicy { t.clipboard }
+
+/// Changes the policy (a config change). Leaving `Ask` refuses a pending read.
+pub fn Terminal.set_clipboard_policy(mut t: Terminal, policy: ClipboardPolicy) {
+    t.clipboard = policy
+    if policy.read != .Ask { t.clipboard_pending = .None }
+}
+
+/// The selection (`'c'` clipboard, `'p'` primary, ...) of the read waiting for the
+/// user under `ClipboardRead.Ask`; a newer request replaces an older one.
+pub fn Terminal.pending_clipboard_read(t: Terminal) -> Option<u8> { t.clipboard_pending }
+
+/// Answers the pending read: `.Some(data)` sends the clipboard's contents to the program
+/// (through `Terminal.take_output`), `.None` refuses. Returns whether a read was pending.
+pub fn Terminal.answer_clipboard_read(mut t: Terminal, data: Option<[u8]>) -> bool {
+    let .Some(selection) = t.clipboard_pending.take() else { return false }
+    if data is .Some(data) {
+        let reply: Vec<u8> = []
+        encode_clipboard_reply(selection, data, mut reply)
+        t.reply_bytes(reply)
+    }
+    true
+}

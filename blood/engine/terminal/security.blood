@@ -36,3 +36,12 @@ impl engine.snapshot.Wire for SecurityPolicy {
         }
     }
 }
+
+pub fn Terminal.security_policy(t: Terminal) -> SecurityPolicy { t.security }
+
+/// Changes the policy (a config change); it applies to sequences from now on.
+pub fn Terminal.set_security_policy(mut t: Terminal, policy: SecurityPolicy) {
+    if !policy.allow_udk { t.cancel_udk_load() }
+    if !policy.allow_log_file { t.set_logging(false) }
+    t.security = policy
+}

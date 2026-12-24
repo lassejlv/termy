@@ -58,3 +58,59 @@ priv fn intersect(a: engine.style.Style, b: engine.style.Style) -> engine.style.
         attrs,
     }
 }
+
+pub fn Terminal.push_sgr(mut t: Terminal, params: engine.parser.Params) {
+    let all = params.is_empty() || params.len() == 1 && (params.get(0) ?? 1) == 0
+    let attrs: u16 = 0
+    for (code, flag) in SGR_ATTRS { if all || lists(params, code) { attrs |= flag.bits } }
+    let saved = Saved {
+        style: t.cursor.pen.style,
+        attrs: if all { std.u16.MAX } else { attrs },
+        underline: all || lists(params, 4) || lists(params, 21),
+        fg: all || lists(params, 30),
+        bg: all || lists(params, 31),
+    }
+    if t.sgr_stack.len() == MAX_SGR_STACK { t.sgr_stack.drop_front(1) }
+    t.sgr_stack.push(saved)
+}
+
+/// Whether one of the parameters is code.
+priv fn lists(params: engine.parser.Params, code: u16) -> bool {
+    for i in 0..params.len() { if params.get(i) == .Some(code) { return true } }
+    false
+}
+
+pub fn Terminal.pop_sgr(mut t: Terminal) {
+    let .Some(saved) = t.sgr_stack.try_pop() else { return }
+    let style = t.cursor.pen.style
+    for (_, flag) in SGR_ATTRS {
+        if saved.attrs & flag.bits != 0 { style.attrs.set(flag, saved.style.attrs.contains(flag)) }
+    }
+    if saved.attrs == std.u16.MAX {
+        let line = engine.style.Attrs.OVERLINE
+        style.attrs.set(line, saved.style.attrs.contains(line))
+    }
+    if saved.underline {
+        style.attrs.set_underline(saved.style.attrs.underline())
+        style.underline_color = saved.style.underline_color
+    }
+    if saved.fg { style.fg = saved.style.fg }
+    if saved.bg { style.bg = saved.style.bg }
+    t.cursor.pen.style = style
+    t.cursor.pen.id = PenCell.NONE
+}
+
+/// XTREPORTSGR: CSI Ps... m with the attributes and colors every cell shares.
+pub fn Terminal.report_sgr(mut t: Terminal, params: engine.parser.Params) {
+    let .Some(r) = t.rect(params, 0) else { return }
+    let common: Option<engine.style.Style> = .None
+    for y in r.top..r.bottom + 1 {
+        for x in r.left..r.right + 1 {
+            let cell = t.grid.row(y).cell(x)
+            if cell.flags().contains(engine.cell.CellFlags.WIDE_SPACER) { continue }
+            let style = t.style(cell.style()).clone()
+            common = if common is .Some(c) { .Some(intersect(c, style)) } else { .Some(style) }
+        }
+    }
+    t.reply("\x1b[${describe(common ?? engine.style.Style {})}m")
+}

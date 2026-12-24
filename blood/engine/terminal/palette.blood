@@ -115,20 +115,20 @@ const ANSI: [(u8, u8, u8); 16] = [
 
 priv fn cube_level(v: u64) -> u8 { if v == 0 { 0 } else { (55 + v * 40).to_u8() } }
 
-impl std.Default for Palette {
-    /// xterm's colors: 16 ANSI colors, the 6x6x6 cube and a 24-step gray ramp.
-    fn default() -> Self {
-        let colors: Vec<Rgb> = Vec.with_capacity(256)
-        for c in ANSI { colors.push(Rgb.new(c.0, c.1, c.2)) }
-        for i in 0..216u64 {
-            colors.push(Rgb.new(cube_level(i / 36), cube_level(i / 6 % 6), cube_level(i % 6)))
-        }
-        for i in 0..24u64 {
-            let v = (8 + i * 10).to_u8()
-            colors.push(Rgb.new(v, v, v))
-        }
-        Palette { colors, foreground: Rgb.new(0xe5, 0xe5, 0xe5), background: Rgb.new(0, 0, 0) }
+impl std.Default for Palette { fn default() -> Self { xterm_palette() } }
+
+/// xterm's colors: 16 ANSI colors, the 6x6x6 cube and a 24-step gray ramp.
+pub fn xterm_palette() -> Palette {
+    let colors: Vec<Rgb> = Vec.with_capacity(256)
+    for c in ANSI { colors.push(Rgb.new(c.0, c.1, c.2)) }
+    for i in 0..216u64 {
+        colors.push(Rgb.new(cube_level(i / 36), cube_level(i / 6 % 6), cube_level(i % 6)))
     }
+    for i in 0..24u64 {
+        let v = (8 + i * 10).to_u8()
+        colors.push(Rgb.new(v, v, v))
+    }
+    Palette { colors, foreground: Rgb.new(0xe5, 0xe5, 0xe5), background: Rgb.new(0, 0, 0) }
 }
 
 /// Parses `rgb:r/g/b` (1-4 hex digits per channel), `#rgb`, `#rrggbb`, `#rrrgggbbb`,

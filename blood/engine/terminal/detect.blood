@@ -1,0 +1,42 @@
+/// Link detection over the active screen (see engine.detect).
+namespace engine.terminal
+
+/// The working directory the shell last reported (OSC 7), against which detected relative paths
+/// resolve.
+pub fn Terminal.cwd(t: Terminal) -> Option<view str> {
+    if t.cwd is .Some(dir) { .Some(dir) } else { .None }
+}
+
+/// The URL or path at cell at (absolute line, see Terminal.lines), if any. Scans the logical
+/// line at is on; none on a cell with an OSC 8 hyperlink.
+pub fn Terminal.detect_at(t: Terminal, at: engine.search.Point, options: engine.detect.DetectOptions) -> Option<engine.detect.Detected> {
+    if at.line < t.grid.first_line() { return .None }
+    let index = at.line - t.grid.first_line()
+    if index >= t.grid.total_lines() { return .None }
+    if t.grid.line(index).cell(at.col).flags().contains(engine.cell.CellFlags.HYPERLINK) { return .None }
+    let line = engine.detect.LogicalLine.read(t.grid, t.graphemes, index)
+    let .Some(i) = line.index_of(at) else { return .None }
+    for span in engine.detect.scan(line.chars, options.urls, options.paths) {
+        if span.start <= i && i < span.end { return line.detected(span.clone(), t.cwd()) }
+    }
+    .None
+}
+
+/// Every URL and path with a cell in the viewport, top to bottom.
+pub fn Terminal.detect_viewport(t: Terminal, options: engine.detect.DetectOptions) -> Vec<engine.detect.Detected> {
+    let found: Vec<engine.detect.Detected> = []
+    let top = t.viewport_line(0)
+    let bottom = top + t.rows().to_u64()
+    let first = t.grid.history_len() - t.display_offset
+    let index = first
+    while index < first + t.rows().to_u64() {
+        let line = engine.detect.LogicalLine.read(t.grid, t.graphemes, index)
+        for span in engine.detect.scan(line.chars, options.urls, options.paths) {
+            if line.detected(span.clone(), t.cwd()) is .Some(d) && d.end.line >= top && d.start.line < bottom {
+                found.push(d.clone())
+            }
+        }
+        index = line.rows.1 + 1
+    }
+    found
+}

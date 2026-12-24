@@ -82,3 +82,77 @@ impl engine.snapshot.Wire for Context {
         }
     }
 }
+
+priv fn ContextKind.parse(name: str) -> ContextKind {
+    match name {
+        "boot" => .Boot,
+        "container" => .Container,
+        "vm" => .Vm,
+        "elevate" => .Elevate,
+        "chpriv" => .Chpriv,
+        "subcontext" => .Subcontext,
+        "remote" => .Remote,
+        "shell" => .Shell,
+        "command" => .Command,
+        "app" => .App,
+        "service" => .Service,
+        "session" => .Session,
+        _ => .Unknown,
+    }
+}
+
+/// `\x3b` and `\x5c` back to `;` and `\`; `.None` past `max` bytes or not UTF-8. (The parser
+/// already dropped control characters.)
+priv fn unescape(value: [u8], max: u64) -> Option<str> {
+    if value.len() > 4 * max { return .None }
+    let .Some(text) = utf8(value) else { return .None }
+    let text = text.replace("\\x3b", ";").replace("\\x5c", "\\")
+    if text.len() <= max { .Some(text) } else { .None }
+}
+
+/// Sets the field of `c` that `name` stands for.
+priv fn Context.set_field(mut c: Context, name: [u8], raw: [u8]) {
+    let name = utf8(name) ?? ""
+    if name == "type" {
+        if utf8(raw) is .Some(kind) { c.kind = ContextKind.parse(kind) }
+        return
+    }
+    let .Some(value) = unescape(raw, CONTEXT_MAX_FIELD) else { return }
+    match name {
+        "user" => c.user = move value,
+        "hostname" => c.hostname = move value,
+        "cwd" => c.cwd = move value,
+        "cmdline" => c.cmdline = move value,
+        "targetuser" => c.target_user = move value,
+        "targethost" => c.target_host = move value,
+        "vm" | "container" => c.name = move value,
+        _ => {}
+    }
+}
+
+pub fn Terminal.osc_context(mut t: Terminal, rest: [u8]) {
+    let (head, options) = split_once(rest, ';')
+    let .Some(eq) = std.bytes.find_byte_opt(head, '=') else { return }
+    let .Some(id) = unescape(head[eq + 1..], CONTEXT_MAX_ID) else { return }
+    if id.is_empty() { return }
+    for i in 0..id.len() { if id.byte(i) < 0x20 || id.byte(i) >= 0x7f { return } }
+    let found = t.contexts.find_index { c => c.id == id }
+    if head[..eq] == b"start" {
+        if found.is_none() && t.contexts.len() >= MAX_CONTEXTS { return }
+        let context = Context { id }
+        let fields = Fields.new(options, ';')
+        while fields.next() is .Some(field) {
+            if std.bytes.find_byte_opt(field, '=') is .Some(eq) { context.set_field(field[..eq], field[eq + 1..]) }
+        }
+        if found is .Some(i) { t.contexts.truncate(i) }
+        t.contexts.push(move context)
+    } else if head[..eq] == b"end" && found is .Some(i) {
+        t.contexts.truncate(i)
+    } else {
+        return
+    }
+    t.events.push(.Contexts)
+}
+
+/// The open OSC 3008 contexts, outermost first; the last one is active.
+pub fn Terminal.contexts(t: Terminal) -> [Context] { t.contexts.view_of() }

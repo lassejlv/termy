@@ -89,3 +89,174 @@ impl engine.snapshot.Wire for ColorScheme {
         std.arena.Ordinal.of(tag.to_u64())
     }
 }
+
+/// XTWINOPS. Operations on the window become `Event.WindowOp`; resizes in cells or
+/// pixels follow DEC mode 40 like DECCOLM; reports answer from what the embedder said.
+pub fn Terminal.window_op(mut t: Terminal, params: engine.parser.Params) {
+    let rows = t.rows()
+    let cols = t.cols()
+    let (cell_w, cell_h) = t.cell_pixels
+    // Pixel sizes are answered once the host has told us the cell size.
+    let pixels = cell_w > 0 && cell_h > 0
+    let op = params.get(0) ?? 0
+    let which = params.get(1) ?? 0
+    match op {
+        0 => {}
+        1 => t.events.push(.WindowOp(.Deiconify)),
+        2 => t.events.push(.WindowOp(.Iconify)),
+        3 => t.events.push(.WindowOp(.Move { x: which.to_i32(), y: (params.get(2) ?? 0).to_i32() })),
+        4 if pixels => {
+            // Omitted dimensions stay as they are; 0 means the screen's.
+            let screen_w: Option<u32> = if t.window.screen is .Some(s) { .Some(s.0) } else { .None }
+            let screen_h: Option<u32> = if t.window.screen is .Some(s) { .Some(s.1) } else { .None }
+            let .Some(h) = pixel_size(params.get(1), rows, cell_h, screen_h) else { return }
+            let .Some(w) = pixel_size(params.get(2), cols, cell_w, screen_w) else { return }
+            t.request_size(w, h)
+        }
+        5 => t.events.push(.WindowOp(.Raise)),
+        6 => t.events.push(.WindowOp(.Lower)),
+        7 => t.damage.mark_all(),
+        8 => {
+            // Omitted or zero dimensions stay as they are.
+            let h = params.get(2) ?? 0
+            t.request_size(
+                if h == 0 { cols } else { std.num.min(h, MAX_REQUESTED) },
+                if which == 0 { rows } else { std.num.min(which, MAX_REQUESTED) },
+            )
+        }
+        9 => {
+            let how: Maximize = match which {
+                0 => .Restore,
+                1 => .Both,
+                2 => .Vertically,
+                3 => .Horizontally,
+                _ => return,
+            }
+            t.events.push(.WindowOp(.Maximize(how)))
+        }
+        10 => {
+            let how: FullScreen = match which {
+                0 => .Exit,
+                1 => .Enter,
+                2 => .Toggle,
+                _ => return,
+            }
+            t.events.push(.WindowOp(.FullScreen(how)))
+        }
+        11 => t.reply(if t.window.iconified { "\x1b[2t" } else { "\x1b[1t" }),
+        13 => if t.window.position is .Some(p) { t.reply("\x1b[3;${p.0};${p.1}t") },
+        14 if pixels => t.reply("\x1b[4;${rows.to_u32() * cell_h.to_u32()};${cols.to_u32() * cell_w.to_u32()}t"),
+        15 => if t.window.screen is .Some(s) { t.reply("\x1b[5;${s.1};${s.0}t") },
+        16 if pixels => t.reply("\x1b[6;$cell_h;${cell_w}t"),
+        18 => t.reply("\x1b[8;$rows;${cols}t"),
+        19 => {
+            let screen_rows = rows.to_u32()
+            let screen_cols = cols.to_u32()
+            if pixels && t.window.screen is .Some(s) {
+                screen_rows = s.1 / cell_h.to_u32()
+                screen_cols = s.0 / cell_w.to_u32()
+            }
+            t.reply("\x1b[9;$screen_rows;${screen_cols}t")
+        }
+        20 => t.report_title('L'),
+        21 => t.report_title('l'),
+        22 => if which <= 2 {
+            let icon: Option<str> = if which != 2 { .Some(t.icon.clone()) } else { .None }
+            let title: Option<str> = if which != 1 { .Some(t.title.clone()) } else { .None }
+            if t.title_stack.len() == MAX_TITLE_STACK { let _ = t.title_stack.try_remove(0) }
+            t.title_stack.push((icon, title))
+        },
+        23 => if which <= 2 && t.title_stack.try_pop() is .Some(saved) {
+            let (icon, title) = move saved
+            if which != 2 && icon is .Some(icon) { t.icon = icon }
+            if which != 1 && title is .Some(title) { t.set_title(title) }
+        },
+        _ => if op >= 24 { t.request_size(cols, std.num.min(op, MAX_REQUESTED)) },
+    }
+}
+
+/// A dimension of XTWINOPS 4 in cells; `.None` when it needs the unknown screen size.
+priv fn pixel_size(asked: Option<u16>, current: u16, cell: u16, screen: Option<u32>) -> Option<u16> {
+    let .Some(n) = asked else { return .Some(current) }
+    if n > 0 { return .Some(std.num.clamp(n / cell, 1, MAX_REQUESTED)) }
+    let .Some(s) = screen else { return .None }
+    .Some(std.num.clamp(s / cell.to_u32(), 1, MAX_REQUESTED.to_u32()).to_u16())
+}
+
+/// XTWINOPS 20 (`OSC L label ST`) and 21 (`OSC l title ST`): empty unless the policy
+/// allows reporting, and never with control characters.
+priv fn Terminal.report_title(mut t: Terminal, kind: u8) {
+    let label = kind == 'L'
+    let text = if !t.security.allow_title_report { "" } else if label { without_controls(t.icon) } else { without_controls(t.title) }
+    let text = t.title_report(text)
+    t.reply(if label { "\x1b]L$text\x1b\\" } else { "\x1b]l$text\x1b\\" })
+}
+
+/// The icon label: OSC 0 and 1 set it, XTWINOPS 20 reports it (when allowed).
+pub fn Terminal.icon_name(t: Terminal) -> view str { t.icon }
+
+/// What the embedder knows about its window, for XTWINOPS 11, 13, 15, 19 and 4.
+pub fn Terminal.set_window_state(mut t: Terminal, state: WindowState) { t.window = state }
+
+/// DECCOLM: 132 or 80 columns. As on a VT100 the screen is cleared, the
+/// margins reset and the cursor homed, whether or not the width changes.
+pub fn Terminal.set_column_mode(mut t: Terminal, wide: bool) {
+    let rows = t.rows()
+    t.request_size(if wide { 132 } else { 80 }, rows)
+    t.margins = Margins.full(t.cols(), t.rows())
+    // DECNCSM (mode 95) keeps the screen.
+    if !t.modes.keep_screen_on_columns { t.erase_display(2, false) }
+    t.goto(0, 0)
+}
+
+/// DECSCPP: 80 (also for 0) or 132 columns.
+pub fn Terminal.set_columns_per_page(mut t: Terminal, cols: u16) {
+    let rows = t.rows()
+    if cols == 0 || cols == 80 { t.request_size(80, rows) } else if cols == 132 { t.request_size(132, rows) }
+}
+
+pub fn Terminal.request_size(mut t: Terminal, cols: u16, rows: u16) {
+    let (cols, rows) = Terminal.bounded_size(cols, rows)
+    if !t.modes.allow_resize || cols == t.cols() && rows == t.rows() { return }
+    t.resize(cols, rows)
+    t.events.push(.ResizeRequest { cols, rows })
+}
+
+/// The in-band size report (mode 2048): `CSI 48 ; rows ; cols ; height ; width t`, the
+/// text area in cells and pixels (0 until the cell size is set).
+pub fn Terminal.report_size(mut t: Terminal) {
+    let rows = t.rows()
+    let cols = t.cols()
+    let h = rows.to_u32() * t.cell_pixels.1.to_u32()
+    let w = cols.to_u32() * t.cell_pixels.0.to_u32()
+    t.reply("\x1b[48;$rows;$cols;$h;${w}t")
+}
+
+/// After the size in cells or pixels changed.
+pub fn Terminal.size_changed(mut t: Terminal) { if t.modes.in_band_resize { t.report_size() } }
+
+/// The scheme the embedder set ([`Terminal.set_color_scheme`]), else the one the
+/// background color suggests.
+pub fn Terminal.color_scheme(t: Terminal) -> ColorScheme {
+    if t.color_scheme is .Some(scheme) { return scheme }
+    let b = t.palette.background
+    let luma = 299 * b.r.to_u32() + 587 * b.g.to_u32() + 114 * b.b.to_u32()
+    if luma < 128_000 { .Dark } else { .Light }
+}
+
+/// Tells the terminal whether the window now looks dark or light (a theme or system
+/// appearance change); programs that enabled mode 2031 hear about it.
+pub fn Terminal.set_color_scheme(mut t: Terminal, scheme: ColorScheme) {
+    if t.color_scheme != .Some(scheme) {
+        t.color_scheme = .Some(scheme)
+        t.color_scheme_changed()
+    }
+}
+
+/// The user's colors changed: report them under mode 2031.
+pub fn Terminal.color_scheme_changed(mut t: Terminal) { if t.modes.color_scheme_updates { t.report_color_scheme() } }
+
+/// `CSI ? 997 ; 1 n` (dark) or `; 2 n` (light).
+pub fn Terminal.report_color_scheme(mut t: Terminal) {
+    t.reply(if t.color_scheme() is .Dark { "\x1b[?997;1n" } else { "\x1b[?997;2n" })
+}

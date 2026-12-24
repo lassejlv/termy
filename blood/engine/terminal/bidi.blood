@@ -163,3 +163,305 @@ pub fn BidiState.modes(b: BidiState) -> u8 {
     if b.mirror_boxes { modes |= BIDI_BOXES }
     modes
 }
+
+/// SCP CSI Ps SP k: the paragraph direction, 0 the default (left to right), 1 left to right, 2
+/// right to left.
+pub fn Terminal.set_character_path(mut t: Terminal, path: u16) {
+    match path {
+        0 => t.bidi.path = .Default,
+        1 => t.bidi.path = .Ltr,
+        2 => t.bidi.path = .Rtl,
+        _ => return,
+    }
+    t.bidi_mode_changed()
+}
+
+/// A BiDi mode changed: the paragraph whose first position the cursor is at takes it.
+pub fn Terminal.bidi_mode_changed(mut t: Terminal) {
+    if t.bidi.modes() != 0 { t.bidi.stamping = true }
+    if t.cursor.x == 0 { t.enter_paragraph() }
+}
+
+/// The cursor's row takes the current modes when it starts a paragraph (a line feed moved the
+/// cursor there, or a mode changed at its start).
+@inline
+pub fn Terminal.enter_paragraph(mut t: Terminal) {
+    if t.bidi.stamping { t.stamp_paragraph() }
+}
+
+priv fn Terminal.stamp_paragraph(mut t: Terminal) {
+    let y = t.cursor.y
+    let index = t.grid.history_len() + y.to_u64()
+    if index > 0 && t.grid.meta(index - 1).wrapped() { return }
+    let modes = t.bidi.modes()
+    if t.grid.row(y).bidi() != modes {
+        let row = t.grid.row_mut(y)
+        row.set_bidi(modes)
+        t.damage.mark(y)
+    }
+}
+
+/// Viewport row y as it is displayed: none when it shows in logical order (nothing right-to-left
+/// in its paragraph, or BiDi off), else the column maps, levels and mirroring. See VisualRow.
+pub fn Terminal.visual_row(mut t: Terminal, y: u16) -> Option<view VisualRow> {
+    if !t.bidi.enabled || y >= t.rows() { return .None }
+    let index = t.grid.history_len() - t.display_offset + y.to_u64()
+    let known: Option<Scan> = .None
+    let (first, last) = (index, index)
+    let i = t.bidi.scans.len()
+    while i > 0 && known is .None {
+        i -= 1
+        let (a, b, scan) = t.bidi.scans[i]
+        if a <= index && index <= b {
+            known = .Some(scan)
+            first = a
+            last = b
+        }
+    }
+    if known is .None {
+        let rows = t.paragraph(index)
+        first = rows.0
+        last = rows.1
+    }
+    let modes = t.grid.line(first).bidi()
+    let model_rtl = modes & BIDI_RTL != 0
+    let boxes = modes & BIDI_BOXES != 0
+    if modes & BIDI_EXPLICIT != 0 || last - first + 1 > BIDI_MAX_ROWS {
+        if !model_rtl { return .None }
+        t.mirror_row(index, boxes)
+        return .Some(t.bidi.explicit_row)
+    }
+    let scan = known ?? t.scan_paragraph(first, last)
+    if known is .None && first != last {
+        if t.bidi.scans.len() >= 128 { t.bidi.scans.clear() }
+        t.bidi.scans.push((first, last, scan))
+    }
+    let rtl = model_rtl
+    if modes & BIDI_AUTODETECT != 0 && scan.first_rtl is .Some(found) { rtl = found }
+    if !rtl && !scan.any_rtl { return .None }
+    let key = scan.key
+    if rtl { key ^= 1u64 << 63 }
+    if boxes { key ^= 1u64 << 62 }
+    let first_line = t.grid.first_line() + first
+    t.bidi.clock += 1
+    let at = t.cached_layout(first_line, key) ?? t.cache_layout(first, last, first_line, key, rtl, boxes)
+    t.bidi.cache[at].used = t.bidi.clock
+    t.bidi.cache[at].rows.get_view(index - first)
+}
+
+priv fn Terminal.cached_layout(t: Terminal, first_line: u64, key: u64) -> Option<u64> {
+    for i in 0..t.bidi.cache.len() {
+        if t.bidi.cache[i].first_line == first_line && t.bidi.cache[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+/// Lays a paragraph out into the cache, where the least recently used give way; its place there.
+priv fn Terminal.cache_layout(mut t: Terminal, first: u64, last: u64, first_line: u64, key: u64, rtl: bool, boxes: bool) -> u64 {
+    let rows = t.layout(first, last, rtl, boxes)
+    let bytes = rows.cap() * std.mem.size_of<VisualRow>()
+    for r in rows { bytes += 2 * (r.to_logical.cap() + r.to_visual.cap()) + r.flags.cap() }
+    let cap = t.rows().to_u64() * 2 + 8
+    while !t.bidi.cache.is_empty() && (t.bidi.cache.len() >= cap || t.bidi.cached_bytes + bytes > 12 << 20) {
+        let oldest: u64 = 0
+        for i in 1..t.bidi.cache.len() {
+            if t.bidi.cache[i].used < t.bidi.cache[oldest].used { oldest = i }
+        }
+        t.bidi.cached_bytes -= t.bidi.cache[oldest].bytes
+        t.bidi.cache.swap(oldest, t.bidi.cache.len() - 1)
+        let _ = t.bidi.cache.try_pop()
+    }
+    t.bidi.cached_bytes += bytes
+    t.bidi.cache.push(Entry { bytes, first_line, key, used: t.bidi.clock, rows })
+    t.bidi.cache.len() - 1
+}
+
+/// The grid rows of the paragraph holding row index, first and last.
+priv fn Terminal.paragraph(t: Terminal, index: u64) -> (u64, u64) {
+    let total = t.grid.total_lines()
+    let first = index
+    while first > 0 && index - first <= BIDI_MAX_ROWS && t.grid.meta(first - 1).wrapped() { first -= 1 }
+    let last = index
+    while last + 1 < total && last - first <= BIDI_MAX_ROWS && t.grid.meta(last).wrapped() { last += 1 }
+    (first, last)
+}
+
+/// The base character of a cell (a cluster's first), none for spacers.
+priv fn Terminal.base(t: Terminal, cell: engine.cell.Cell) -> Option<u32> {
+    let flags = cell.flags()
+    if flags.intersects(engine.cell.CellFlags.WIDE_SPACER.union(engine.cell.CellFlags.WRAP_SPACER)) { return .None }
+    if flags.contains(engine.cell.CellFlags.GRAPHEME) {
+        let .Some(text) = t.graphemes.try_get(cell.content()) else { return .None }
+        return first_char(text)
+    }
+    // An erased cell between written ones reads as a space.
+    let c = cell.content()
+    .Some(if c != 0 && engine.text.is_scalar(c) { c } else { ' ' })
+}
+
+priv fn first_char(text: str) -> Option<u32> {
+    for c in text.chars() { return .Some(c) }
+    .None
+}
+
+/// How many of a row's cells are written: trailing erased cells don't take part.
+priv fn written(cells: [engine.cell.Cell]) -> u64 {
+    let len = cells.len()
+    while len > 0 && cells[len - 1].content() == 0 && !cells[len - 1].flags().contains(engine.cell.CellFlags.WIDE_SPACER) { len -= 1 }
+    len
+}
+
+@inline
+priv fn mix(key: u64, v: u64) -> u64 { (key ^ v).wrapping_mul(0x0000_0100_0000_01b3) }
+
+/// One pass over rows first to last: a hash of what the layout depends on, and whether anything
+/// is right to left. Free of lookups below U+0590, where nothing is.
+priv fn Terminal.scan_paragraph(t: Terminal, first: u64, last: u64) -> Scan {
+    // The text may survive a resize unchanged, but erased cells and right alignment still depend
+    // on the full width.
+    let key = mix(0xcbf2_9ce4_8422_2325, t.cols().to_u64())
+    let first_rtl: Option<bool> = .None
+    let any_rtl = false
+    for i in first..last + 1 {
+        let row = t.grid.line(i)
+        let cells = row.cells()
+        let len = written(cells)
+        key = mix(key, len | 1 << 40)
+        for x in 0..len {
+            let cell = cells[x]
+            let .Some(c) = t.base(cell) else {
+                key = mix(key, 1 << 41)
+                continue
+            }
+            let wide: u64 = if cell.flags().contains(engine.cell.CellFlags.WIDE) { 1 } else { 0 }
+            key = mix(key, c.to_u64() | wide << 32)
+            if c < 0x590 && first_rtl is .Some(_) { continue }
+            let class = engine.bidi.bidi_class(c)
+            if class.is_rtl() {
+                any_rtl = true
+                if first_rtl is .None { first_rtl = .Some(true) }
+            } else if class is .L && first_rtl is .None {
+                first_rtl = .Some(false)
+            }
+        }
+    }
+    Scan { key, first_rtl, any_rtl }
+}
+
+/// Runs the algorithm over rows first to last in direction rtl and lays out each row.
+priv fn Terminal.layout(mut t: Terminal, first: u64, last: u64, rtl: bool, boxes: bool) -> Vec<VisualRow> {
+    let chars = std.mem.take(mut t.bidi.chars)
+    let units = std.mem.take(mut t.bidi.units)
+    let levels = std.mem.take(mut t.bidi.levels)
+    let order = std.mem.take(mut t.bidi.order)
+    chars.clear()
+    units.clear()
+    for i in first..last + 1 {
+        let row = t.grid.line(i)
+        let cells = row.cells()
+        for col in 0..written(cells) {
+            if t.base(cells[col]) is .Some(c) {
+                let wide = cells[col].flags().contains(engine.cell.CellFlags.WIDE)
+                chars.push(c)
+                units.push(Unit { row: (i - first).to_u32(), col: col.to_u16(), width: if wide { 2 } else { 1 } })
+            }
+        }
+    }
+    t.bidi.bidi.resolve(chars, if rtl { .Rtl } else { .Ltr })
+    let cols = t.cols().to_u64()
+    let rows: Vec<VisualRow> = Vec.with_capacity(last - first + 1)
+    let start: u64 = 0
+    for r in 0..last - first + 1 {
+        let end = start
+        let used: u64 = 0
+        while end < units.len() && units[end].row.to_u64() == r {
+            used += units[end].width.to_u64()
+            end += 1
+        }
+        t.bidi.bidi.line(start, end, mut levels, mut order)
+        rows.push(visual(chars, units, levels, order, start, used, cols, rtl, boxes))
+        start = end
+    }
+    t.bidi.chars = move chars
+    t.bidi.units = move units
+    t.bidi.levels = move levels
+    t.bidi.order = move order
+    rows
+}
+
+/// One row from its characters in visual order; the first is chars[start], and they take used
+/// columns.
+priv fn visual(chars: [u32], units: [Unit], levels: [u8], order: [u64], start: u64, used: u64, cols: u64, rtl: bool, boxes: bool) -> VisualRow {
+    let row = VisualRow {
+        rtl,
+        to_logical: Vec.with_capacity(cols),
+        to_visual: Vec.filled(cols, 0),
+        flags: Vec.filled(cols, if rtl { 1 } else { 0 }),
+    }
+    // Erased cells sit at the end of the line in its direction: on the left of a right-to-left
+    // one, farthest-right logical first.
+    if rtl {
+        let x = cols
+        while x > used {
+            x -= 1
+            row.to_logical.push(x.to_u16())
+        }
+    }
+    for k in order {
+        let u = units[k]
+        let level = levels[k - start]
+        let mirrored = level & 1 == 1 && mirrors(chars[k], boxes)
+        for w in 0..u.width.to_u16() {
+            let col = u.col + w
+            row.to_logical.push(col)
+            if col.to_u64() < cols { row.flags[col.to_u64()] = if mirrored { level | MIRRORED } else { level } }
+        }
+    }
+    if !rtl { for x in used..cols { row.to_logical.push(x.to_u16()) } }
+    row.to_logical.truncate(cols)
+    while row.to_logical.len() < cols { row.to_logical.push(0) }
+    row.link_visual()
+    row
+}
+
+/// Whether c shows its mirror image right to left; box drawing does when a program asked.
+priv fn mirrors(c: u32, boxes: bool) -> bool {
+    engine.bidi.is_mirrored(c) || boxes && c >= 0x2500 && c <= 0x257f
+}
+
+/// Fills to_visual from to_logical.
+priv fn VisualRow.link_visual(mut r: VisualRow) {
+    for x in 0..r.to_logical.len() {
+        let col = r.to_logical[x].to_u64()
+        if col < r.to_visual.len() { r.to_visual[col] = x.to_u16() }
+    }
+}
+
+/// Explicit right-to-left: grid row index reversed whole into explicit_row, mirrorable glyphs
+/// mirrored.
+priv fn Terminal.mirror_row(mut t: Terminal, index: u64, boxes: bool) {
+    let cols = t.cols().to_u64()
+    let row = VisualRow {
+        rtl: true,
+        to_logical: Vec.with_capacity(cols),
+        to_visual: Vec.filled(cols, 0),
+        flags: Vec.filled(cols, 1),
+    }
+    let source = t.grid.line(index)
+    let cells = source.cells()
+    let col = cols
+    while col > 0 {
+        col -= 1
+        let cell = if col < cells.len() { cells[col] } else { engine.cell.Cell.BLANK }
+        if cell.flags().contains(engine.cell.CellFlags.WIDE_SPACER) && col > 0 {
+            row.to_logical.push(col.to_u16() - 1)
+            row.to_logical.push(col.to_u16())
+            col -= 1
+            continue
+        }
+        if t.base(cell) is .Some(c) && mirrors(c, boxes) { row.flags[col] |= MIRRORED }
+        row.to_logical.push(col.to_u16())
+    }
+    row.link_visual()
+    t.bidi.explicit_row = move row
+}

@@ -63,3 +63,135 @@ pub fn Locator.off(mut l: Locator) {
     l.filter = .None
     l.buttons = 0
 }
+
+/// DECLRP events.
+const LOCATOR_UNAVAILABLE: u16 = 0
+const LOCATOR_REQUEST: u16 = 1
+const LOCATOR_OUTSIDE_FILTER: u16 = 10
+
+/// DECELR CSI Ps ; Pu ' z: 0 off, 1 on, 2 on for one report; Pu 1 reports pixels, 0 and 2
+/// cells. Always drops the filter rectangle.
+pub fn Terminal.enable_locator(mut t: Terminal, params: engine.parser.Params) {
+    t.locator.filter = .None
+    let ps = params.get(0) ?? 0
+    if ps == 1 || ps == 2 {
+        t.locator.on = true
+        t.locator.one_shot = ps == 2
+        t.locator.pixels = (params.get(1) ?? 0) == 1
+        t.locator.at = .None
+        t.modes.mouse_tracking = 0
+        t.end_highlight()
+    } else {
+        t.locator.off()
+    }
+}
+
+/// DECSLE CSI Pm ' {: 1 / 2 report button presses or not, 3 / 4 releases; 0 (or none) reports
+/// only on request and drops the filter rectangle.
+pub fn Terminal.select_locator_events(mut t: Terminal, params: engine.parser.Params) {
+    if params.is_empty() { t.locator.on_request() }
+    for i in 0..params.len() {
+        match params.get(i) ?? 0 {
+            0 => t.locator.on_request(),
+            1 => t.locator.report_down = true,
+            2 => t.locator.report_down = false,
+            3 => t.locator.report_up = true,
+            4 => t.locator.report_up = false,
+            _ => {}
+        }
+    }
+}
+
+priv fn Locator.on_request(mut l: Locator) {
+    l.report_down = false
+    l.report_up = false
+    l.filter = .None
+}
+
+/// DECEFR CSI Pt ; Pl ; Pb ; Pr ' w: report once the locator leaves the rectangle. Omitted
+/// edges are the locator's position; without a position the locator is reported unavailable
+/// instead.
+pub fn Terminal.set_locator_filter(mut t: Terminal, params: engine.parser.Params) {
+    if !t.locator.on { return }
+    let .Some(at) = t.locator.at else { t.locator_report(LOCATOR_UNAVAILABLE); return }
+    let top = filter_edge(params, 0, at.0)
+    let left = filter_edge(params, 1, at.1)
+    let bottom = filter_edge(params, 2, at.0)
+    let right = filter_edge(params, 3, at.1)
+    t.locator.filter = .Some(LocatorFilter {
+        top: std.num.min(top, bottom),
+        left: std.num.min(left, right),
+        bottom: std.num.max(top, bottom),
+        right: std.num.max(left, right),
+    })
+    t.check_locator_filter()
+}
+
+priv fn filter_edge(params: engine.parser.Params, i: u64, here: u32) -> u32 {
+    let v = params.get(i) ?? 0
+    if v > 0 { v.to_u32() } else { here }
+}
+
+/// DECRQLP CSI Ps ' |: one report of where the locator is.
+pub fn Terminal.request_locator(mut t: Terminal) {
+    t.locator_report(if t.locator.on { LOCATOR_REQUEST } else { LOCATOR_UNAVAILABLE })
+}
+
+/// Hands a mouse event to the DEC locator. Call it with every mouse event (presses, releases
+/// and motion) before encoding it; it keeps the locator's position and buttons and queues the
+/// reports the program asked for. Returns whether the locator is on: then the program reads the
+/// mouse this way, so neither encode the event nor select with it.
+pub fn Terminal.locator_event(mut t: Terminal, ev: engine.input.MouseEvent) -> bool {
+    if !t.locator.on { return false }
+    let cols = t.cols()
+    let rows = t.rows()
+    let (cw, ch) = t.cell_pixels
+    let pixel = ev.pixels(t.cell_pixels)
+    let inside_px = pixel.0 >= 0
+        && pixel.1 >= 0
+        && (cw == 0 || pixel.0.to_i64() < cols.to_i64() * cw.to_i64())
+        && (ch == 0 || pixel.1.to_i64() < rows.to_i64() * ch.to_i64())
+    t.locator.at = if !(inside_px && ev.col < cols && ev.row < rows) {
+        .None
+    } else if t.locator.pixels {
+        .Some((pixel.1.to_u32() + 1, pixel.0.to_u32() + 1))
+    } else {
+        .Some((ev.row.to_u32() + 1, ev.col.to_u32() + 1))
+    }
+    // The button's bit, and its press event.
+    let button: (u8, u16) = match ev.button {
+        .Some(.Right) => (1, 6),
+        .Some(.Middle) => (2, 4),
+        .Some(.Left) => (4, 2),
+        .Some(.Back) => (8, 8),
+        _ => (0, 8),
+    }
+    if button.0 != 0 && ev.action is .Press {
+        t.locator.buttons |= button.0
+        if t.locator.report_down { t.locator_report(button.1) }
+    } else if button.0 != 0 && ev.action is .Release {
+        t.locator.buttons &= ~button.0
+        if t.locator.report_up { t.locator_report(button.1 + 1) }
+    }
+    t.check_locator_filter()
+    true
+}
+
+/// Reports the locator leaving the filter rectangle (or the window), once.
+priv fn Terminal.check_locator_filter(mut t: Terminal) {
+    let .Some(f) = t.locator.filter else { return }
+    if t.locator.at is .Some(p) && p.0 >= f.top && p.0 <= f.bottom && p.1 >= f.left && p.1 <= f.right { return }
+    t.locator.filter = .None
+    t.locator_report(LOCATOR_OUTSIDE_FILTER)
+}
+
+/// DECLRP; without a position, or for event 0, CSI 0 & w (locator unavailable). A one-shot
+/// locator turns off after it.
+priv fn Terminal.locator_report(mut t: Terminal, event: u16) {
+    if t.locator.at is .Some(p) && event != LOCATOR_UNAVAILABLE {
+        t.reply("\x1b[$event;${t.locator.buttons};${p.0};${p.1};1&w")
+    } else {
+        t.reply("\x1b[0&w")
+    }
+    if t.locator.one_shot { t.locator.off() }
+}

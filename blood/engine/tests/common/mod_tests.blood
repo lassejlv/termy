@@ -1,0 +1,42 @@
+/// What the integration tests share.
+namespace engine.tests.common
+
+pub fn term(cols: u16, rows: u16) -> engine.terminal.Terminal {
+    engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
+        cols, rows, scrollback_lines: 100, sip: engine.intern.fixed_key(),
+    })
+}
+
+/// Terminal after feeding `input`.
+pub fn run(cols: u16, rows: u16, input: str) -> engine.terminal.Terminal {
+    let t = term(cols, rows)
+    t.feed(input)
+    t
+}
+
+pub fn cell(t: engine.terminal.Terminal, x: u16, y: u16) -> engine.cell.Cell { t.viewport_row(y).cell(x) }
+
+pub fn style(t: engine.terminal.Terminal, x: u16, y: u16) -> engine.style.Style { t.style(cell(t, x, y).style()) }
+
+pub fn pos(t: engine.terminal.Terminal) -> (u16, u16) {
+    let c = t.cursor()
+    (c.x, c.y)
+}
+
+/// The replies so far; bytes that are not UTF-8 show as U+FFFD.
+pub fn reply(mut t: engine.terminal.Terminal) -> str { std.text.from_utf8_lossy(t.take_output() ?? []) }
+
+/// Screen text with every row padded to the full width, so positions are visible.
+pub fn grid(t: engine.terminal.Terminal) -> Vec<str> {
+    let out: Vec<str> = []
+    for y in 0..t.rows() {
+        let row = t.viewport_row(y)
+        let line = ""
+        for x in 0..t.cols() {
+            let c = row.cell(x)
+            if t.grapheme(c) is .Some(cluster) { line.push(cluster) } else { line.push_scalar(c.char() ?? '.') }
+        }
+        out.push(move line)
+    }
+    out
+}

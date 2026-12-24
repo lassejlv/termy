@@ -1,0 +1,53 @@
+/// The parser's view of the terminal.
+namespace engine.terminal
+
+impl engine.parser.Perform for Terminal {
+    @inline
+    fn paused(mut p: Self) -> bool { p.take_sync_pause() || p.wants_image_files() }
+
+    @inline
+    fn print(mut p: Self, c: u32) { p.print(c) }
+
+    @inline
+    fn print_ascii(mut p: Self, bytes: [u8]) { p.print_ascii(bytes) }
+
+    @inline
+    fn print_utf8(mut p: Self, bytes: [u8]) -> u64 { p.print_utf8(bytes) }
+
+    fn execute(mut p: Self, byte: u8) {
+        p.finish_cluster()
+        p.execute(byte)
+    }
+
+    fn csi_dispatch(mut p: Self, params: engine.parser.Params, intermediates: [u8], ignore: bool, action: u8) {
+        // SGR changes the next pen without moving the base of an open grapheme.
+        if action != 'm' || !intermediates.is_empty() || ignore { p.finish_cluster() }
+        if !ignore { p.csi(params, intermediates, action) }
+    }
+
+    fn esc_dispatch(mut p: Self, intermediates: [u8], ignore: bool, byte: u8) {
+        p.finish_cluster()
+        if !ignore { p.esc(intermediates, byte) }
+    }
+
+    fn osc_dispatch(mut p: Self, data: [u8], bell_terminated: bool) {
+        p.finish_cluster()
+        p.osc(data, bell_terminated)
+    }
+
+    fn hook(mut p: Self, params: engine.parser.Params, intermediates: [u8], ignore: bool, action: u8) {
+        p.finish_cluster()
+        p.dcs_hook(params, intermediates, ignore, action)
+    }
+
+    fn put(mut p: Self, byte: u8) { p.dcs_put([byte]) }
+
+    fn put_bytes(mut p: Self, bytes: [u8]) { p.dcs_put(bytes) }
+
+    fn unhook(mut p: Self) { p.dcs_unhook() }
+
+    fn apc_dispatch(mut p: Self, data: [u8]) {
+        p.finish_cluster()
+        p.apc(data)
+    }
+}

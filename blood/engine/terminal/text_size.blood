@@ -1,0 +1,123 @@
+/// kitty's text sizing protocol (OSC 66), its width part: OSC 66 ; w=N ; text ST puts the text
+/// in exactly N cells, so a program and the terminal agree on its width. The scale keys (s, n,
+/// d, v, h) are checked and the text drawn at the normal size, as the protocol allows; programs
+/// tell by the cursor not moving s cells. Parts of a character (x, y, c, r) take their cells,
+/// left blank.
+namespace engine.terminal
+
+/// Longest text one escape may carry.
+const TEXT_SIZE_MAX: u64 = 4096
+
+@derive(Copy, Eq, Show)
+struct Metadata {
+    w: u8,
+    /// Columns of the block a part covers (x, c), when it is a part.
+    part: Option<u8>,
+}
+
+/// The metadata's keys with a value to keep, and the largest value of each.
+const SIZE_KEYS: [u8; 8] = b"swndxycr"
+const SIZE_LIMITS: [u8; 8] = [7, 7, 15, 15, 48, 6, 49, 7]
+
+/// The metadata, or none when a value is out of range (the escape is then ignored).
+priv fn metadata(meta: [u8]) -> Option<Metadata> {
+    let values: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+    let pairs = Fields.new(meta, ':')
+    while pairs.next() is .Some(pair) {
+        if pair.is_empty() { continue }
+        let .Some(eq) = pair.find_index({ b => b == '=' }) else { return .None }
+        let .Some(text) = utf8(pair[eq + 1..]) else { return .None }
+        let .Some(value) = (try std.num.parse_u8(text)).ok() else { return .None }
+        if eq != 1 { continue }
+        if pair[0] == 'v' || pair[0] == 'h' {
+            if value > 2 { return .None }
+            continue
+        }
+        let .Some(key) = SIZE_KEYS.find_index({ k => k == pair[0] }) else { continue }
+        if value > SIZE_LIMITS[key] { return .None }
+        values[key] = value
+    }
+    let s = values[0]
+    let w = values[1]
+    let n = values[2]
+    let d = values[3]
+    let x = values[4]
+    let y = values[5]
+    let c = values[6]
+    let r = values[7]
+    if s == 0 || d != 0 && d <= n { return .None }
+    if x | y | c | r == 0 { return .Some(Metadata { w, part: .None }) }
+    let cols = s * w
+    if w == 0 || x > cols || y > s { return .None }
+    if c == 0 { c = cols - x }
+    if r == 0 { r = s - y }
+    if x + c > cols || y + r > s || c == 0 || r == 0 { return .None }
+    .Some(Metadata { w, part: .Some(c) })
+}
+
+/// OSC 66 ; metadata ; text.
+pub fn Terminal.osc_text_size(mut t: Terminal, rest: [u8]) {
+    let .Some(semi) = rest.find_index({ b => b == ';' }) else { return }
+    let .Some(meta) = metadata(rest[..semi]) else { return }
+    let .Some(text) = utf8(rest[semi + 1..]) else { return }
+    if text.len() > TEXT_SIZE_MAX { return }
+    t.finish_cluster()
+    if meta.part is .Some(cells) {
+        t.blank_cells(cells)
+    } else if meta.w == 0 {
+        t.print_text(text)
+    } else if meta.w <= 2 {
+        t.print_in_one_cell(text, meta.w)
+    } else {
+        let (len, used) = fitting_prefix(text, meta.w)
+        t.print_text(text[..len])
+        t.finish_cluster()
+        t.blank_cells(meta.w - used)
+    }
+    t.finish_cluster()
+}
+
+priv fn Terminal.print_text(mut t: Terminal, text: view str) {
+    for c in text.chars() { t.print(c) }
+}
+
+/// The whole text as one cell w (1 or 2) columns wide.
+priv fn Terminal.print_in_one_cell(mut t: Terminal, text: str, w: u8) {
+    let started = false
+    for ch in text.chars() {
+        let c: u32 = ch
+        let props = engine.width.props(c)
+        if started {
+            t.cluster.append(c, props, mut t.cluster_text)
+        } else {
+            t.put_char(c, props.with_width(w))
+            if !t.cluster.active() { return }
+            started = true
+        }
+    }
+}
+
+priv fn Terminal.blank_cells(mut t: Terminal, n: u8) { for _ in 0..n { t.print(' ') } }
+
+/// How many bytes of text fit in limit columns, and the columns they take.
+priv fn fitting_prefix(text: str, limit: u8) -> (u64, u8) {
+    let cluster = Cluster {}
+    let start: u64 = 0
+    let used: u8 = 0
+    let width: u8 = 0
+    for (offset, ch) in text.char_indices() {
+        let c: u32 = ch
+        let props = engine.width.props(c)
+        if cluster.joins(c, props) {
+            if cluster.effect(c) is .Wide { width = 2 }
+            cluster.skip(c, props)
+        } else if props.width() != 0 {
+            used += width
+            start = offset
+            width = props.width()
+            cluster = Cluster.start(0, 0, c, props)
+        }
+        if used + width > limit { return (start, used) }
+    }
+    (text.len(), used + width)
+}

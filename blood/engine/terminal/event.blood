@@ -191,6 +191,19 @@ priv fn Events.oldest_superseded(e: Events) -> Option<u64> {
     oldest
 }
 
+/// Marks this terminal as a display mirror. Only the owner may open program-
+/// supplied image files or generate host events when processing PTY output.
+pub fn Terminal.set_mirror(mut t: Terminal) { t.events.mirrored = true }
+
+/// Enqueues a host event received from the trusted owner of this display.
+pub fn Terminal.deliver_view_event(mut t: Terminal, move event: Event) { t.events.deliver(move event) }
+
+pub fn Terminal.took_image_file(mut t: Terminal) -> bool {
+    let took = t.events.image_file
+    t.events.image_file = false
+    took
+}
+
 priv fn event_note(i: u64) -> Event { .Notification { title: "", body: "$i" } }
 
 test "short queues keep every event" {

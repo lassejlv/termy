@@ -1,0 +1,307 @@
+/// Control sequence dispatch (CSI).
+namespace engine.terminal
+
+/// Parameter `i`, with 0 or missing read as `default`.
+@inline
+priv fn csi_arg(params: engine.parser.Params, i: u64, default: u16) -> u16 {
+    let v = params.get(i) ?? 0
+    if v == 0 { default } else { v }
+}
+
+pub fn Terminal.csi(mut t: Terminal, params: engine.parser.Params, intermediates: [u8], action: u8) {
+    if intermediates.is_empty() { t.csi_plain(params, action) } else { t.csi_marked(params, intermediates, action) }
+}
+
+/// Control sequences without intermediates: one jump on the final byte.
+@inline
+priv fn Terminal.csi_plain(mut t: Terminal, params: engine.parser.Params, action: u8) {
+    if action == 'm' {
+        t.sgr(params)
+        return
+    }
+    let raw = params.get(0) ?? 0
+    let n = if raw == 0 { 1 } else { raw }
+    match action {
+        '@' => t.insert_chars(n),
+        'A' => t.cursor_up(n),
+        'B' | 'e' => t.cursor_down(n),
+        'C' | 'a' => t.cursor_forward(n),
+        'D' => t.cursor_back(n),
+        'E' => {
+            t.cursor_down(n)
+            t.carriage_return()
+        }
+        'F' => {
+            t.cursor_up(n)
+            t.carriage_return()
+        }
+        'G' | '`' => t.goto_col(n - 1),
+        'H' | 'f' => t.goto(n - 1, csi_arg(params, 1, 1) - 1),
+        'I' => t.tab_forward(n),
+        'J' => t.erase_display(raw, false),
+        'K' => t.erase_line(raw, false),
+        'L' => t.insert_lines(n),
+        'M' => t.delete_lines(n),
+        'P' => t.delete_chars(n),
+        'S' => {
+            t.scroll_up(n, false)
+            t.fit_cursor()
+        }
+        'T' => {
+            if params.len() <= 1 {
+                t.scroll_down(n)
+                t.fit_cursor()
+            } else if params.len() == 5 {
+                t.start_highlight(params)
+            }
+        }
+        'X' => t.erase_chars(n),
+        'Z' => t.tab_back(n),
+        'b' => t.repeat_last(n),
+        'c' => if raw == 0 { t.reply("\u{1b}[?62;4;22c") },
+        'd' => t.goto_row(n - 1),
+        'g' => {
+            if raw == 0 { t.tabs.set(t.cursor.x, false) }
+            if raw == 3 { t.tabs.clear_all() }
+        }
+        'h' | 'l' => {
+            let modes = params.iter()
+            while modes.next() is .Some(p) { t.set_ansi_mode(p[0].to_u16(), action == 'h') }
+        }
+        'n' => t.device_status(raw),
+        'r' => t.set_top_bottom_margins(n, csi_arg(params, 1, t.rows())),
+        's' => {
+            if t.modes.left_right_margins {
+                t.set_left_right_margins(n, csi_arg(params, 1, t.cols()))
+            } else {
+                t.save_cursor()
+            }
+        }
+        't' => t.window_op(params),
+        'u' => t.restore_cursor(),
+        'x' => if raw <= 1 { t.reply("\u{1b}[${raw + 2};1;1;128;128;1;0x") },
+        _ => {}
+    }
+}
+
+/// Private and intermediate forms (`CSI ? ...`, `CSI > ...`, `CSI ... $ p`), rarer.
+priv fn Terminal.csi_marked(mut t: Terminal, params: engine.parser.Params, intermediates: [u8], action: u8) {
+    let raw = params.get(0) ?? 0
+    if intermediates.len() == 2 {
+        if intermediates[0] == '?' && intermediates[1] == '$' && action == 'p' { t.report_dec_mode(raw) }
+        return
+    }
+    match intermediates[0] {
+        '?' => t.csi_private(params, raw, action),
+        '>' => t.csi_greater(params, raw, action),
+        '=' => match action {
+            'c' => if raw == 0 { t.reply("\u{1b}P!|00000000\u{1b}\\") },
+            'u' => {
+                let screen = t.screen_index()
+                t.kitty[screen].modify(raw.to_u8(), csi_arg(params, 1, 1))
+            }
+            _ => {}
+        },
+        '<' => {
+            let screen = t.screen_index()
+            if action == 'u' { t.kitty[screen].pop(csi_arg(params, 0, 1)) }
+        }
+        '!' => if action == 'p' { t.soft_reset() },
+        '"' => match action {
+            'p' => t.set_conformance_level(raw, params.get(1) ?? 0),
+            'q' => {
+                t.cursor.pen.protected = raw == 1
+                t.cursor.pen.id = PenCell.NONE
+            }
+            'v' => t.report_displayed_extent(),
+            _ => {}
+        },
+        '$' => match action {
+            'p' => t.report_ansi_mode(raw),
+            '|' => t.set_columns_per_page(raw),
+            'v' => t.copy_rect(params),
+            'x' => t.fill_rect(params),
+            'z' => t.erase_rect(params, false),
+            '{' => t.erase_rect(params, true),
+            'r' => t.change_rect_attributes(params, false),
+            't' => t.change_rect_attributes(params, true),
+            'w' => t.report_presentation(raw),
+            _ => {}
+        },
+        ' ' => match action {
+            'q' => t.set_cursor_style(raw),
+            'k' => t.set_character_path(raw),
+            't' => t.set_bell_volume(raw, false),
+            'u' => t.set_bell_volume(raw, true),
+            _ => {}
+        },
+        '*' => match action {
+            'x' => t.select_attribute_extent(raw),
+            'y' => t.report_checksum(params),
+            '|' => t.set_lines_per_screen(raw),
+            _ => {}
+        },
+        '#' => match action {
+            'y' => t.set_checksum_extension(raw),
+            '{' | 'p' => t.push_sgr(params),
+            '}' | 'q' => t.pop_sgr(),
+            '|' => t.report_sgr(params),
+            'S' => t.report_title_position(),
+            'P' => t.push_colors(params),
+            'Q' => t.pop_colors(params),
+            'R' => t.report_colors(),
+            _ => {}
+        },
+        ',' => if action == '|' { t.assign_color(params) },
+        '&' => if action == 'u' { t.report_supplemental_set() },
+        '\'' => match action {
+            'z' => t.enable_locator(params),
+            '{' => t.select_locator_events(params),
+            'w' => t.set_locator_filter(params),
+            '|' => t.request_locator(),
+            '}' => t.edit_columns(csi_arg(params, 0, 1), true),
+            '~' => t.edit_columns(csi_arg(params, 0, 1), false),
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+/// `CSI ? ...`.
+priv fn Terminal.csi_private(mut t: Terminal, params: engine.parser.Params, raw: u16, action: u8) {
+    match action {
+        'J' => t.erase_display(raw, true),
+        'K' => t.erase_line(raw, true),
+        'h' | 'l' => {
+            let modes = params.iter()
+            while modes.next() is .Some(p) { t.set_dec_mode(p[0].to_u16(), action == 'h') }
+        }
+        'n' => t.dec_device_status(raw, params),
+        'S' => t.graphics_attributes(params),
+        'u' => {
+            let flags = t.kitty[t.screen_index()].current()
+            t.reply("\u{1b}[?${flags}u")
+        }
+        'W' => if raw == 5 { t.reset_tab_stops() },
+        // XTMARGINS: no options (PROTOCOLS.md says why).
+        'e' => t.reply("\u{1b}[>0e"),
+        's' => t.save_dec_modes(params),
+        'r' => t.restore_dec_modes(params),
+        'm' => t.report_modify_keys(raw),
+        _ => {}
+    }
+}
+
+/// `CSI > ...`.
+priv fn Terminal.csi_greater(mut t: Terminal, params: engine.parser.Params, raw: u16, action: u8) {
+    match action {
+        'c' => if raw == 0 { t.reply("\u{1b}[>1;10;0c") },
+        'q' => if raw == 0 { t.reply("\u{1b}P>|termy(${engine.VERSION})\u{1b}\\") },
+        't' => t.title_modes(params, true),
+        'T' => t.title_modes(params, false),
+        'p' => t.set_pointer_mode(params.get(0) ?? 1),
+        'g' => t.report_format_keys(raw),
+        's' => t.modes.mouse_shift = raw == 1,
+        'm' => t.set_modify_keys(raw, params.get(1)),
+        'n' => t.set_modify_keys(raw, .None),
+        'f' => if raw == 4 || params.is_empty() { t.modes.format_other_keys = params.get(1) == .Some(1) },
+        'u' => {
+            let screen = t.screen_index()
+            t.kitty[screen].push(raw.to_u8())
+        }
+        _ => {}
+    }
+}
+
+priv fn Terminal.device_status(mut t: Terminal, request: u16) {
+    match request {
+        5 => t.reply("\u{1b}[0n"),
+        6 => {
+            let at = t.report_position()
+            t.reply("\u{1b}[${at.0};${at.1}R")
+        }
+        _ => {}
+    }
+}
+
+priv fn Terminal.dec_device_status(mut t: Terminal, request: u16, params: engine.parser.Params) {
+    match request {
+        996 => t.report_color_scheme(),
+        6 => {
+            let at = t.report_position()
+            t.reply("\u{1b}[?${at.0};${at.1};1R")
+        }
+        15 => t.reply("\u{1b}[?13n"),
+        25 => t.report_udk_status(),
+        // A locator is there, and it is a mouse.
+        55 => t.reply("\u{1b}[?50n"),
+        56 => t.reply("\u{1b}[?57;1n"),
+        // DECMSR: no macro space; DECCKSR: a memory checksum of nothing.
+        62 => t.reply("\u{1b}[0*{"),
+        63 => t.reply("\u{1b}P${params.get(1) ?? 0}!~0000\u{1b}\\"),
+        26 => t.reply("\u{1b}[?27;1;0;0n"),
+        _ => {}
+    }
+}
+
+/// One-based cursor position (row, column), relative to the margins in origin mode.
+priv fn Terminal.report_position(t: Terminal) -> (u16, u16) {
+    let row = t.cursor.y
+    let col = t.cursor.x
+    if t.modes.origin {
+        row = sub_u16(row, t.margins.top)
+        col = sub_u16(col, t.margins.left)
+    }
+    (row + 1, col + 1)
+}
+
+priv fn Terminal.set_top_bottom_margins(mut t: Terminal, top: u16, bottom: u16) {
+    let bottom = std.num.min(bottom, t.rows())
+    if top < bottom {
+        t.margins.top = top - 1
+        t.margins.bottom = bottom - 1
+        t.goto(0, 0)
+    }
+}
+
+priv fn Terminal.set_left_right_margins(mut t: Terminal, left: u16, right: u16) {
+    let right = std.num.min(right, t.cols())
+    if left < right {
+        t.margins.left = left - 1
+        t.margins.right = right - 1
+        t.goto(0, 0)
+    }
+}
+
+/// DECSCL `CSI Pl ; Pc " p`: a soft reset, then 7-bit replies for level 61 (VT100) or
+/// Pc 1, 8-bit for levels 62-65 with Pc 0 or 2.
+priv fn Terminal.set_conformance_level(mut t: Terminal, level: u16, controls: u16) {
+    if level < 61 || level > 65 { return }
+    t.soft_reset()
+    t.modes.level = level.to_u8()
+    t.modes.c1_8bit = level > 61 && controls != 1
+}
+
+/// DECSTR.
+pub fn Terminal.soft_reset(mut t: Terminal) {
+    t.modes.soft_reset()
+    t.margins = Margins.full(t.cols(), t.rows())
+    t.cursor.pen = Pen {}
+    t.cursor.pending_wrap = false
+    t.charsets = Charsets {}
+    t.saved[t.screen_index()] = SavedCursor {}
+    t.cursor_shape = t.default_cursor_shape
+    t.cursor_blink = t.default_cursor_blink
+}
+
+/// DECSCUSR.
+priv fn Terminal.set_cursor_style(mut t: Terminal, style: u16) {
+    if style > 6 { return }
+    if style == 0 {
+        t.cursor_shape = t.default_cursor_shape
+        t.cursor_blink = t.default_cursor_blink
+        return
+    }
+    t.cursor_shape = if style <= 2 { .Block } else if style <= 4 { .Underline } else { .Bar }
+    t.cursor_blink = style % 2 == 1
+}

@@ -231,3 +231,144 @@ pub fn opt_view(s: Option<str>) -> Option<view str> {
         .None => .None,
     }
 }
+
+/// A parsed report, applied only when every pair passed.
+priv enum StatusReport {
+    Set(StatusRecord),
+    Clear(str),
+}
+
+/// OSC 7501 ; pairs | ?: `rest` is the payload after `7501;`.
+pub fn Terminal.osc_program_status(mut t: Terminal, rest: [u8], st: str) {
+    if rest == b"?" {
+        t.reply("\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth$st")
+        return
+    }
+    // `ESC ] 7501 ;` and the terminator count toward the sequence limit.
+    if rest.len() + 7 + st.len() > MAX_SEQUENCE { return }
+    let .Some(report) = parse_report(rest) else { return }
+    t.status.go_native()
+    match move report {
+        .Set(record) => t.status.set(record),
+        .Clear(id) => t.status.clear(id),
+    }
+    t.events.push(.ProgramStatus)
+}
+
+/// The records programs reported with OSC 7501.
+pub fn Terminal.program_status(t: Terminal) -> view ProgramStatus { t.status }
+
+/// Tells the terminal its program exited: working and blocked records are dropped, as
+/// at a new shell prompt (OSC 133;A). An `engine.session.Session` calls this itself.
+pub fn Terminal.program_exited(mut t: Terminal) {
+    t.flush_sync()
+    t.drop_running_status()
+}
+
+pub fn Terminal.drop_running_status(mut t: Terminal) {
+    if t.status.drop_running() { t.events.push(.ProgramStatus) }
+}
+
+priv fn status_value_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == ',' || b == '+' || b == '/' || b == '=' || b == '-'
+}
+
+priv fn all_bytes(s: [u8], ok: fn(u8) -> bool) -> bool {
+    for b in s { if !ok(b) { return false } }
+    true
+}
+
+/// The report in `body`, or `.None` when it must be ignored whole.
+priv fn parse_report(body: [u8]) -> Option<StatusReport> {
+    let none = body[..0]
+    let state: Option<[u8]> = .None
+    let id: Option<[u8]> = .None
+    let kind = none
+    let progress = none
+    let app = none
+    let title: Option<[u8]> = .None
+    let msg: Option<[u8]> = .None
+    let from: u64 = 0
+    while from <= body.len() {
+        let end = std.bytes.find_byte(body, from, body.len(), ':')
+        let pair = body[from..end]
+        from = end + 1
+        let .Some(eq) = std.bytes.find_byte_opt(pair, '=') else { continue }
+        let key = trim_ascii(pair[..eq])
+        let value = trim_ascii(pair[eq + 1..])
+        if key.is_empty() || !all_bytes(key, std.text.is_ascii_lower) { continue }
+        if key.len() > STATUS_MAX_KEY { return .None }
+        if !all_bytes(value, status_value_byte) { continue }
+        match utf8(key) ?? "" {
+            "state" => state = .Some(value),
+            "id" => id = .Some(value),
+            "kind" => kind = value,
+            "progress" => progress = value,
+            "app" => app = value,
+            "title" => title = .Some(value),
+            "msg" => msg = .Some(value),
+            _ => {}
+        }
+    }
+    let .Some(state) = state else { return .None }
+    let parsed: Option<StatusState> = match utf8(state) ?? "" {
+        "idle" => .Some(.Idle),
+        "working" => .Some(.Working),
+        "done" => .Some(.Done),
+        "blocked" => .Some(.Blocked),
+        "error" => .Some(.Error),
+        "clear" => .None,
+        _ => return .None,
+    }
+    let id: Option<str> = if id is .Some(id) { valid_id(id) } else { .Some("") }
+    let .Some(id) = id else { return .None }
+    let .Some(state) = parsed else { return .Some(.Clear(id)) }
+    if app.len() > MAX_APP { return .None }
+    let record = StatusRecord { id, state }
+    if !app.is_empty() && all_bytes(app, id_byte) { record.app = utf8(app) }
+    if state is .Blocked {
+        record.kind = if kind == b"permission" { .Some(.Permission) }
+            else if kind == b"question" { .Some(.Question) }
+            else if kind == b"auth" { .Some(.Auth) }
+            else { .None }
+    }
+    if state is .Working | .Blocked { record.progress = percentage(progress) }
+    if title is .Some(encoded) {
+        record.title = status_text(encoded, MAX_TITLE_ENCODED, STATUS_MAX_TITLE)
+        if record.title.is_none() { return .None }
+    }
+    if msg is .Some(encoded) {
+        record.msg = status_text(encoded, MAX_MSG_ENCODED, MAX_MSG)
+        if record.msg.is_none() { return .None }
+    }
+    .Some(.Set(record))
+}
+
+/// Up to three digits, 0-100.
+priv fn percentage(digits: [u8]) -> Option<u8> {
+    if digits.len() > 3 { return .None }
+    let .Some(n) = number(digits) else { return .None }
+    if n <= 100 { .Some(n.to_u8()) } else { .None }
+}
+
+priv fn id_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '+' || b == '-' }
+
+/// An id matching the grammar and limits, or `.None` (the report is ignored).
+priv fn valid_id(id: [u8]) -> Option<str> {
+    if id.len() > STATUS_MAX_ID { return .None }
+    let depth: u64 = 0
+    let segments = Fields.new(id, '/')
+    while segments.next() is .Some(segment) {
+        depth += 1
+        if segment.is_empty() || segment.len() > MAX_SEGMENT || depth > MAX_DEPTH || !all_bytes(segment, id_byte) { return .None }
+    }
+    utf8(id)
+}
+
+/// Base64 UTF-8 text within the limits and free of control characters; `.None` discards
+/// the report.
+priv fn status_text(encoded: [u8], max_encoded: u64, max: u64) -> Option<str> {
+    if encoded.len() > max_encoded { return .None }
+    let .Some(data) = engine.base64.decode(encoded) else { return .None }
+    plain_text(data, max)
+}

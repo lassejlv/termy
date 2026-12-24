@@ -1,0 +1,432 @@
+/// Printing: placing characters on the grid and autowrap. Runs of ASCII and of
+/// UTF-8 text are written in one pass per row; grapheme cluster rules live in
+/// `cluster`.
+namespace engine.terminal
+
+/// Outcome of offering a code point to the cluster before it in a batched run.
+@derive(Copy)
+pub enum Join {
+    /// Appended to the cluster (or dropped as an unused variation selector).
+    Consumed,
+    /// Appended to the cluster, which now needs a spacer cell after it.
+    Widened,
+    /// Needs `print`: a width change that does not fit here.
+    Stop,
+    /// Starts a new cluster.
+    Place,
+}
+
+/// A decoded character: its code point, length in bytes and properties.
+@derive(Copy)
+pub struct NextChar { cp: u32, len: u64, props: engine.width.Props }
+
+/// The printable character at `at` in `bytes`; `.None` at the end, a control or malformed input.
+@inline
+pub fn next_char(bytes: [u8], at: u64) -> Option<NextChar> {
+    if at >= bytes.len() { return .None }
+    let b = bytes[at]
+    if b < 0x80 {
+        if b < 0x20 || b == 0x7f { return .None }
+        return .Some(NextChar { cp: b.to_u32(), len: 1, props: engine.width.Props.ASCII })
+    }
+    let .Some(decoded) = engine.parser.decode_utf8(bytes[at..]) else { return .None }
+    .Some(NextChar { cp: decoded.0, len: decoded.1, props: engine.width.props(decoded.0) })
+}
+
+/// The last character a batched run wrote: its column and where it starts in
+/// the input.
+@derive(Copy)
+pub struct LastWritten { x: u64 = 0, pos: u64 = 0 }
+
+/// Its code point and properties, decoded again from the input.
+priv fn LastWritten.char(last: LastWritten, bytes: [u8]) -> NextChar {
+    next_char(bytes, last.pos) ?? NextChar { cp: 0xfffd, len: 1, props: engine.width.Props.ASCII }
+}
+
+/// Writes characters that start new clusters into `cells` before column `limit` from column `x`,
+/// advancing `x`, `used` (bytes consumed) and `last`. The first character was
+/// already offered to the cluster before it. Returns the character that may join the
+/// cluster before it (it was not written); `.None` at the end of text, a control, malformed
+/// input, a character that does not fit, or a full row.
+/// Kept free of calls so its few live values stay in registers.
+priv fn write_run(
+    mut cells: [engine.cell.Cell], limit: u64, bytes: [u8], mut x: u64, mut used: u64,
+    mut last: LastWritten, pen: engine.cell.Cell,
+) -> Option<NextChar> {
+    let col = x
+    let pos = used
+    let prev = last
+    let next = next_char(bytes, pos)
+    let check: Option<NextChar> = .None
+    loop {
+        let .Some(c) = next else { break }
+        let w = c.props.width().to_u64()
+        if col + w > limit { break }
+        if w == 1 {
+            cells[col] = pen.with(c.cp, engine.cell.CellFlags.EMPTY)
+        } else {
+            cells[col] = pen.with(c.cp, engine.cell.CellFlags.WIDE)
+            cells[col + 1] = pen.with(0, engine.cell.CellFlags.WIDE_SPACER)
+        }
+        prev = LastWritten { x: col, pos }
+        col += w
+        pos += c.len
+        if col == limit { break }
+        next = next_char(bytes, pos)
+        // A regional indicator joins only another one; anything else with
+        // cluster bits may join or lead a cluster.
+        if next is .Some(n) && n.props.needs_cluster_check() && (!n.props.regional() || c.props.regional()) {
+            check = next
+            break
+        }
+    }
+    x = col
+    used = pos
+    last = prev
+    check
+}
+
+/// Writes a memoized cluster into its base cell at `last`, widening it into
+/// the cell at `x` when it grew wide; false when that does not fit or the
+/// cluster would narrow (only `print` handles either).
+priv fn place(
+    mut cells: [engine.cell.Cell], limit: u64, mut x: u64, last: LastWritten, pen: engine.cell.Cell, placed: Placed,
+) -> bool {
+    let base_wide = cells[last.x].flags().contains(engine.cell.CellFlags.WIDE)
+    if base_wide != placed.wide {
+        if base_wide || x >= limit { return false }
+        cells[x] = pen.with(0, engine.cell.CellFlags.WIDE_SPACER)
+        x += 1
+    }
+    let flags = engine.cell.CellFlags.GRAPHEME
+    if placed.wide { flags = flags.union(engine.cell.CellFlags.WIDE) }
+    cells[last.x] = pen.with(placed.id, flags)
+    true
+}
+
+/// The cluster of a batched run is built and describes the last written character.
+const RUN_OPEN: u8 = 1
+/// After an emoji ZWJ: a pictograph without join bits may still join.
+const RUN_WATCH: u8 = 2
+
+/// Offers `next` to the cluster of the last written character, building that
+/// cluster on first use; `room` says a spacer cell fits after it. `x0` and `y` are where the
+/// run starts, `bytes` is its input. Returns what to do with `next` and the new state bits.
+@cold
+priv fn offer(
+    mut cluster: Cluster, mut text: ClusterText, state: u8, bytes: [u8], x0: u64, y: u16,
+    last: LastWritten, next: NextChar, room: bool,
+) -> (Join, u8) {
+    if state & RUN_OPEN == 0 {
+        let base = last.char(bytes)
+        cluster = Cluster.start((x0 + last.x).to_u16(), y, base.cp, base.props)
+    }
+    if !cluster.joins(next.cp, next.props) {
+        // Without a cell of its own, or a stray emoji modifier: left to `print`.
+        return (if next.props.joins() { .Stop } else { .Place }, RUN_OPEN)
+    }
+    let join: Join = .Consumed
+    let effect = cluster.effect(next.cp)
+    if effect == .Ignore {
+        cluster.skip(next.cp, next.props)
+    } else {
+        if effect == .Wide && !cluster.wide() {
+            if !room { return (.Stop, RUN_OPEN) }
+            cluster.set_wide(true)
+            join = .Widened
+        }
+        cluster.append(next.cp, next.props, mut text)
+    }
+    (join, if cluster.after_joiner() { RUN_OPEN | RUN_WATCH } else { RUN_OPEN })
+}
+
+/// Right edge for printing at the cursor: the right margin when inside it.
+@inline
+pub fn Terminal.right_edge(t: Terminal) -> u16 {
+    let edge = if t.cursor.x <= t.margins.right { t.margins.right } else { t.cols() - 1 }
+    if t.double_rows { std.num.min(edge, t.line_end(t.cursor.y)) } else { edge }
+}
+
+/// Characters go through `print` one by one: insert mode, a mapped charset or VT52 addressing.
+@inline
+priv fn Terminal.prints_singly(t: Terminal) -> bool {
+    t.modes.insert || t.charsets.active() || t.modes.vt52_address is .Some(_)
+}
+
+pub fn Terminal.print_ascii(mut t: Terminal, bytes: [u8]) {
+    if t.prints_singly() {
+        for b in bytes { t.print(b.to_u32()) }
+        return
+    }
+    if t.cluster.extended() { t.flush_cluster() }
+    if bytes.is_empty() { return }
+    let pen = t.pen_cell()
+    let last = bytes[bytes.len() - 1].to_u32()
+    // Most runs end on the cursor row before its right edge.
+    let x = t.cursor.x.to_u64()
+    let y = t.cursor.y
+    let end = x + bytes.len()
+    if !t.cursor.pending_wrap && end <= t.right_edge().to_u64() {
+        let row = t.grid.row_mut(y)
+        row.split_wide(x)
+        row.split_wide(end)
+        let dst = row.cells_for_write(x, end)
+        engine.cell.fill_ascii(mut dst, bytes, pen)
+        t.cursor.x = end.to_u16()
+        t.mark_cells(y, x, end)
+        t.images_covered(y, x, end)
+        t.cluster = Cluster.ascii((end - 1).to_u16(), y, last)
+        return
+    }
+    t.print_ascii_wrapping(bytes, pen, last)
+}
+
+/// The rest of `print_ascii`: text that reaches the right edge.
+priv fn Terminal.print_ascii_wrapping(mut t: Terminal, bytes: [u8], pen: engine.cell.Cell, last: u32) {
+    let from: u64 = 0
+    loop {
+        if t.cursor.pending_wrap { t.wrap() }
+        let x = t.cursor.x.to_u64()
+        let y = t.cursor.y
+        let right = t.right_edge().to_u64()
+        let n = std.num.min(bytes.len() - from, right + 1 - x)
+        let end = x + n
+        let row = t.grid.row_mut(y)
+        row.split_wide(x)
+        row.split_wide(end)
+        let dst = row.cells_for_write(x, end)
+        engine.cell.fill_ascii(mut dst, bytes[from..from + n], pen)
+        from += n
+        if end > right {
+            t.cursor.x = right.to_u16()
+            if t.modes.autowrap {
+                t.cursor.pending_wrap = true
+            } else if from < bytes.len() {
+                // Without autowrap the rest overwrites the last column.
+                let cells = row.cells_mut(right + 1)
+                cells[right] = pen.with(last, engine.cell.CellFlags.EMPTY)
+                from = bytes.len()
+            }
+        } else {
+            t.cursor.x = end.to_u16()
+        }
+        t.mark_cells(y, x, end)
+        t.images_covered(y, x, end)
+        if from == bytes.len() {
+            t.cluster = Cluster.ascii((end - 1).to_u16(), y, last)
+            return
+        }
+    }
+}
+
+/// Prints the valid UTF-8 text at the start of `bytes` (see `Perform.print_utf8`).
+pub fn Terminal.print_utf8(mut t: Terminal, bytes: [u8]) -> u64 {
+    let fast = !t.prints_singly()
+    let i: u64 = 0
+    while engine.parser.decode_utf8(bytes[i..]) is .Some(decoded) {
+        if fast {
+            let used = t.print_segment(bytes[i..], decoded.0)
+            if used > 0 {
+                i += used
+                continue
+            }
+        }
+        t.print(decoded.0)
+        i += decoded.1
+    }
+    i
+}
+
+/// Decodes and writes characters from the start of `bytes` onto the cursor
+/// row in one pass, joining clusters as it goes, until a character needs
+/// `print`: it does not fit, needs a width change, or a cluster it ends is
+/// not interned yet. `first` is the character at the start of `bytes`,
+/// already decoded. Returns the bytes consumed.
+priv fn Terminal.print_segment(mut t: Terminal, bytes: [u8], first: u32) -> u64 {
+    let ascii = first >= 0x20 && first < 0x7f
+    let props = if ascii { engine.width.Props.ASCII } else { engine.width.props(first) }
+    if (props.needs_cluster_check() || t.cluster.after_joiner()) && t.cluster.joins(first, props) { return 0 }
+    if props.width() == 0 { return 0 }
+    t.finish_cluster()
+    if t.cursor.pending_wrap { t.wrap() }
+    let right = t.right_edge().to_u64()
+    let x0 = t.cursor.x.to_u64()
+    let y = t.cursor.y
+    if x0 + props.width().to_u64() > right + 1 { return 0 }
+    let pen = t.pen_cell()
+    let limit = right + 1 - x0
+    let row = t.grid.row_mut(y)
+    row.split_wide(x0)
+    let cells = row.tail_from(x0)
+    let x: u64 = 0
+    let used: u64 = 0
+    let last = LastWritten {}
+    let open = Cluster {}
+    let state: u8 = 0
+    // A cluster placed from the memo, and the input offset of its base; none at `~0`.
+    let settled = Cluster {}
+    let settled_at = std.u64.MAX
+    loop {
+        let candidate: Option<NextChar> = .None
+        if state == 0 {
+            candidate = write_run(mut cells, limit, bytes, mut x, mut used, mut last, pen)
+            let .Some(c) = candidate else { break }
+            let memo = t.cluster_memo.find(bytes, last.pos, used + c.len, c.props.arms())
+            if memo is .Some(placed) && place(mut cells, limit, mut x, last, pen, placed) {
+                // The character after it never joins it (that is where
+                // its first run ended it), so the next run starts there.
+                used = last.pos + placed.len.to_u64()
+                settled = placed.cluster.stored_at((x0 + last.x).to_u16(), y)
+                settled_at = last.pos
+                continue
+            }
+        } else {
+            // A cluster is open: the next character joins it or ends it.
+            candidate = next_char(bytes, used)
+        }
+        let .Some(c) = candidate else { break }
+        // Without join bits only a pending ZWJ could make it join an open cluster.
+        let join: Join = .Place
+        let was = state
+        if state == 0 || c.props.needs_cluster_check() || state & RUN_WATCH != 0 {
+            let answer = offer(mut open, mut t.cluster_text, state, bytes, x0, y, last, c, x < limit)
+            join = answer.0
+            state = answer.1
+        }
+        match join {
+            .Consumed => used += c.len,
+            .Widened => {
+                cells[last.x] = pen.with(open.base, engine.cell.CellFlags.WIDE)
+                cells[x] = pen.with(0, engine.cell.CellFlags.WIDE_SPACER)
+                x += 1
+                used += c.len
+            }
+            .Stop => break,
+            .Place => {
+                if was != 0 {
+                    // An open cluster ends here: store it, unless `print` has to.
+                    state = was
+                    if x + c.props.width().to_u64() > limit { break }
+                    if open.extended() {
+                        // Only when its text is already interned; `print` can grow the table.
+                        let found = t.cluster_cache.find(t.graphemes, t.cluster_text)
+                        let .Some(id) = found else { break }
+                        cells[last.x].set_content(id)
+                        cells[last.x].set_flags(cells[last.x].flags().union(engine.cell.CellFlags.GRAPHEME))
+                        let len = std.num.min(used - last.pos, 255).to_u8()
+                        t.cluster_memo.put(bytes, last.pos, Placed { len, id, wide: open.wide(), cluster: open })
+                    }
+                }
+                state = 0
+            }
+        }
+    }
+    let end = x0 + x
+    row.wrote(end)
+    if x == 0 { return 0 }
+    row.clear_orphan_spacer(end)
+    t.mark_cells(y, x0, end)
+    t.images_covered(y, x0, end)
+    if end > right {
+        t.cursor.x = right.to_u16()
+        t.cursor.pending_wrap = t.modes.autowrap
+    } else {
+        t.cursor.x = end.to_u16()
+    }
+    if state & RUN_OPEN != 0 {
+        t.cluster = open
+    } else if settled_at == last.pos {
+        t.cluster = settled
+    } else {
+        let base = last.char(bytes)
+        t.cluster = Cluster.start((x0 + last.x).to_u16(), y, base.cp, base.props)
+    }
+    used
+}
+
+pub fn Terminal.print(mut t: Terminal, c: u32) {
+    if t.modes.vt52_address is .Some(_) {
+        t.vt52_address(c)
+        return
+    }
+    let c = c
+    if t.charsets.active() { c = t.charsets.map_next(c) }
+    let props = engine.width.props(c)
+    if t.cluster.joins(c, props) {
+        t.extend_cluster(c, props)
+        return
+    }
+    t.finish_cluster()
+    if props.width() > 0 { t.put_char(c, props) }
+}
+
+/// Wraps to the start of the next line, marking the row soft-wrapped.
+pub fn Terminal.wrap(mut t: Terminal) {
+    t.cursor.pending_wrap = false
+    if !t.modes.autowrap { return }
+    if t.margins.left == 0 && t.right_edge() == t.cols() - 1 {
+        let y = t.cursor.y
+        let cols = t.cols().to_u64()
+        let row = t.grid.row_mut(y)
+        row.set_wrapped(true)
+        t.mark_cells(y, cols - 1, cols)
+    }
+    t.index()
+    t.cursor.x = t.margins.left
+    t.fit_cursor()
+}
+
+pub fn Terminal.put_char(mut t: Terminal, c: u32, props: engine.width.Props) {
+    let width = props.width()
+    if t.cursor.pending_wrap { t.wrap() }
+    let right = t.right_edge()
+    if width == 2 && t.cursor.x == right {
+        let left = if t.cursor.x >= t.margins.left { t.margins.left } else { 0 }
+        if !t.modes.autowrap || right == left { return }
+        if right == t.cols() - 1 {
+            let x = t.cursor.x.to_u64()
+            let y = t.cursor.y
+            let row = t.grid.row_mut(y)
+            row.split_wide(x)
+            let cells = row.cells_mut(x + 1)
+            cells[x] = engine.cell.Cell.new(0, engine.style.StyleId.DEFAULT, engine.cell.CellFlags.WRAP_SPACER)
+            if t.margins.left != 0 { t.mark_cells(y, x, x + 1) }
+        }
+        t.cursor.pending_wrap = true
+        t.wrap()
+        right = t.right_edge()
+    }
+    let pen = t.pen_cell()
+    let insert = t.modes.insert
+    let blank = if insert { t.blank() } else { engine.cell.Cell.BLANK }
+    let x = t.cursor.x.to_u64()
+    let y = t.cursor.y
+    let w = width.to_u64()
+    let row = t.grid.row_mut(y)
+    if insert { row.insert_blanks(x, w, right.to_u64() + 1, blank) }
+    row.split_wide(x)
+    row.split_wide(x + w)
+    let cells = row.cells_mut(x + w)
+    if w == 1 {
+        cells[x] = pen.with(c, engine.cell.CellFlags.EMPTY)
+    } else {
+        cells[x] = pen.with(c, engine.cell.CellFlags.WIDE)
+        cells[x + 1] = pen.with(0, engine.cell.CellFlags.WIDE_SPACER)
+    }
+    t.mark_cells(y, x, if insert { right.to_u64() + 1 } else { x + w })
+    t.images_covered(y, x, x + w)
+    t.cluster = Cluster.start(x.to_u16(), y, c, props)
+    if x + w > right.to_u64() {
+        t.cursor.x = right
+        t.cursor.pending_wrap = t.modes.autowrap
+    } else {
+        t.cursor.x = (x + w).to_u16()
+    }
+}
+
+/// REP: prints the last printed character `n` more times.
+pub fn Terminal.repeat_last(mut t: Terminal, n: u16) {
+    let c = t.cluster.base
+    if c == 0 { return }
+    for _ in 0..std.num.min(n, t.cols().saturating_mul(t.rows())) { t.print(c) }
+}

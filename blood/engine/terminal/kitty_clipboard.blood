@@ -166,3 +166,291 @@ impl engine.snapshot.Wire for Writing {
         }
     }
 }
+
+/// OSC 5522 ; metadata ; payload.
+pub fn Terminal.osc_kitty_clipboard(mut t: Terminal, rest: [u8]) {
+    let (meta, payload) = split_once(rest, ';')
+    let primary = field_value(meta, ':', b"loc") is .Some(loc) && loc == b"primary"
+    let location: engine.input.ClipboardLocation = if primary { .Primary } else { .Clipboard }
+    let id: Option<str> = if field_value(meta, ':', b"id") is .Some(id) { .Some(sanitize_id(id)) } else { .None }
+    let credential = credential(field_value(meta, ':', b"pw"), field_value(meta, ':', b"name"))
+    let .Some(kind) = field_value(meta, ':', b"type") else { return }
+    match utf8(kind) ?? "" {
+        "write" => t.start_write(location, move id, move credential),
+        "wdata" => t.write_data(field_value(meta, ':', b"mime"), payload),
+        "walias" => t.write_alias(field_value(meta, ':', b"mime"), payload),
+        "read" => t.start_read(location, move id, move credential, payload),
+        _ => {}
+    }
+}
+
+priv fn Terminal.start_write(
+    mut t: Terminal,
+    location: engine.input.ClipboardLocation,
+    move id: Option<str>,
+    move credential: Option<ClipboardCredential>,
+) {
+    t.kitty_clipboard.write = .None
+    if !t.clipboard.write {
+        t.clipboard_status("write", id, "EPERM")
+        return
+    }
+    t.kitty_clipboard.write = .Some(Writing { id, write: ClipboardWrite { location, credential }, encoded: [], size: 0 })
+}
+
+priv fn Terminal.write_data(mut t: Terminal, mime: Option<[u8]>, payload: [u8]) {
+    if t.kitty_clipboard.write.is_none() { return }
+    let .Some(mime) = mime else {
+        if payload.is_empty() { t.finish_write() } else { t.abort_write("EINVAL") }
+        return
+    }
+    let .Some(mime) = decode_text(mime, MAX_MIME) else { return t.abort_write("EINVAL") }
+    for b in payload { if !is_base64(b) { return t.abort_write("EINVAL") } }
+    if !t.kitty_clipboard.add_data(move mime, payload) { t.abort_write("EFBIG") }
+}
+
+/// Appends a chunk to the write in progress; false past a limit.
+priv fn KittyClipboard.add_data(mut k: KittyClipboard, move mime: str, payload: [u8]) -> bool {
+    let .Some(w) = k.write.take() else { return true }
+    w.size += payload.len()
+    let fits = w.size <= MAX_WRITE / 3 * 4 + 4
+    let last = w.encoded.len()
+    if fits && last > 0 && w.encoded[last - 1].0 == mime {
+        w.encoded[last - 1].1.push_bytes(payload)
+    } else if last == MAX_MIMES {
+        fits = false
+    } else if fits {
+        let data: Vec<u8> = []
+        data.push_bytes(payload)
+        w.encoded.push((mime, data))
+    }
+    k.write = .Some(w)
+    fits
+}
+
+priv fn Terminal.write_alias(mut t: Terminal, mime: Option<[u8]>, payload: [u8]) {
+    if t.kitty_clipboard.write.is_none() { return }
+    let .Some(mime) = mime else { return t.abort_write("EINVAL") }
+    let .Some(target) = decode_text(mime, MAX_MIME) else { return t.abort_write("EINVAL") }
+    let .Some(aliases) = decode_text(payload, MAX_MIME * MAX_MIMES) else { return t.abort_write("EINVAL") }
+    let .Some(w) = t.kitty_clipboard.write.take() else { return }
+    let full = w.write.aliases.len() == MAX_MIMES
+    if !full { w.write.aliases.push((target, ascii_words(aliases))) }
+    t.kitty_clipboard.write = .Some(w)
+    if full { t.abort_write("EFBIG") }
+}
+
+priv fn Terminal.finish_write(mut t: Terminal) {
+    let .Some(w) = t.kitty_clipboard.write.take() else { return }
+    let Writing { id, write, encoded, .. } = move w
+    for item in move encoded {
+        let (mime, data) = move item
+        let .Some(data) = decode_padded(data) else { return t.clipboard_status("write", id, "EINVAL") }
+        write.items.push((mime, data))
+    }
+    t.kitty_clipboard.finished = .Some(write)
+    t.events.push(.ClipboardWrite)
+    t.clipboard_status("write", id, "DONE")
+}
+
+priv fn Terminal.abort_write(mut t: Terminal, status: str) {
+    if t.kitty_clipboard.write.take() is .Some(w) { t.clipboard_status("write", w.id, status) }
+}
+
+/// The last finished OSC 5522 write, after `Event.ClipboardWrite`: put its items on the
+/// clipboard (all its types, aliases included).
+pub fn Terminal.take_clipboard_write(mut t: Terminal) -> Option<ClipboardWrite> { t.kitty_clipboard.finished.take() }
+
+priv fn Terminal.start_read(
+    mut t: Terminal,
+    location: engine.input.ClipboardLocation,
+    move id: Option<str>,
+    move credential: Option<ClipboardCredential>,
+    payload: [u8],
+) {
+    let .Some(list) = decode_text(payload, MAX_MIME * MAX_MIMES) else { return }
+    let mimes: Option<Vec<str>> = .None
+    if list != "." {
+        let words = ascii_words(list)
+        words.truncate(MAX_MIMES)
+        if words.is_empty() { return }
+        mimes = .Some(words)
+    }
+    let vouched = if credential is .Some(c) { t.take_paste_token(c, location) } else { false }
+    let ask = false
+    if mimes.is_some() && !vouched {
+        match t.clipboard.read {
+            .Allow => {}
+            .Ask => ask = true,
+            .Deny => return t.clipboard_status("read", id, "EPERM"),
+        }
+    }
+    if t.kitty_clipboard.read.take() is .Some(old) { t.clipboard_status("read", old.id, "EBUSY") }
+    t.kitty_clipboard.read = .Some(ClipboardMimeRead { location, mimes, credential, ask, id })
+    t.events.push(.ClipboardMimeRead)
+}
+
+/// The OSC 5522 read waiting for an answer, after `Event.ClipboardMimeRead`.
+pub fn Terminal.pending_clipboard_mime_read(t: Terminal) -> Option<view ClipboardMimeRead> {
+    match t.kitty_clipboard.read {
+        .Some(read) => .Some(read),
+        .None => .None,
+    }
+}
+
+/// Answers a read for the list of types (`mimes` is `.None`) with the types on the
+/// clipboard. Returns whether such a read was waiting.
+pub fn Terminal.answer_clipboard_types(mut t: Terminal, types: [str]) -> bool {
+    let .Some(read) = t.kitty_clipboard.read.take() else { return false }
+    if read.mimes.is_some() {
+        t.kitty_clipboard.read = .Some(read)
+        return false
+    }
+    let list: Vec<u8> = []
+    for i in 0..types.len() {
+        if i > 0 { list.push(' ') }
+        list.push_str(types[i])
+    }
+    t.answer_read(read.id, [(".", list)])
+    true
+}
+
+/// Answers a read for data with the requested types the clipboard has (missing ones are
+/// left out; none at all is an error the program sees as `ENOSYS`). The data goes out
+/// in 4096-byte chunks however large it is: it is the embedder's, not the program's.
+pub fn Terminal.answer_clipboard_data(mut t: Terminal, items: [(view str, [u8])]) -> bool {
+    let .Some(read) = t.kitty_clipboard.read.take() else { return false }
+    if read.mimes.is_none() {
+        t.kitty_clipboard.read = .Some(read)
+        return false
+    }
+    if items.is_empty() { t.clipboard_status("read", read.id, "ENOSYS") } else { t.answer_read(read.id, items) }
+    true
+}
+
+/// Refuses the waiting read (the user said no, no primary selection, ...).
+pub fn Terminal.refuse_clipboard_mime_read(mut t: Terminal, error: ClipboardError) -> bool {
+    let .Some(read) = t.kitty_clipboard.read.take() else { return false }
+    t.clipboard_status("read", read.id, error.status())
+    true
+}
+
+priv fn Terminal.answer_read(mut t: Terminal, id: Option<str>, items: [(view str, [u8])]) {
+    let id = id_field(id)
+    let out: Vec<u8> = []
+    out.push_str("\x1b]5522;type=read:status=OK$id\x1b\\")
+    for i in 0..items.len() {
+        let mime64: Vec<u8> = []
+        engine.base64.encode(items[i].0, mut mime64)
+        let data = items[i].1
+        let from: u64 = 0
+        loop {
+            let to = std.num.min(from + CHUNK, data.len())
+            out.push_bytes(b"\x1b]5522;type=read:status=DATA:mime=")
+            out.push_bytes(mime64)
+            out.push_str(id)
+            out.push(';')
+            engine.base64.encode(data[from..to], mut out)
+            out.push_bytes(b"\x1b\\")
+            from = to
+            if from == data.len() { break }
+        }
+    }
+    out.push_str("\x1b]5522;type=read:status=DONE$id\x1b\\")
+    t.reply_host_bytes(out)
+}
+
+priv fn id_field(id: Option<str>) -> str { if id is .Some(id) { ":id=$id" } else { "" } }
+
+priv fn Terminal.clipboard_status(mut t: Terminal, kind: str, id: Option<str>, status: str) {
+    let id = id_field(id)
+    t.reply("\x1b]5522;type=$kind:status=$status$id\x1b\\")
+}
+
+/// The user pasted while the program has DEC mode 5522 on: instead of the text (never
+/// both), the program gets the list of types on `location` and a single-use password it
+/// can read them with, without a prompt, for 30 seconds. Returns false when the mode is
+/// off: paste as usual then.
+pub fn Terminal.paste_event(mut t: Terminal, location: engine.input.ClipboardLocation, types: [str]) -> bool {
+    if !t.modes.paste_events { return false }
+    let now = engine.time.Instant.now()
+    let token = one_time_password(t.sip, now)
+    let out: Vec<u8> = []
+    engine.input.encode_paste_event(location, types, token, mut out)
+    t.kitty_clipboard.paste_token = .Some((token, location, now))
+    t.reply_host_bytes(out)
+    true
+}
+
+/// Whether `credential` is the current paste event's password for `location`; a match
+/// uses it up.
+priv fn Terminal.take_paste_token(mut t: Terminal, credential: ClipboardCredential, location: engine.input.ClipboardLocation) -> bool {
+    let ok = t.kitty_clipboard.paste_token is .Some(token) && token.0 == credential.password && token.1 == location
+        && engine.time.Instant.now().since(token.2) < PASTE_TOKEN_LIFETIME
+    if ok { t.kitty_clipboard.paste_token = .None }
+    ok
+}
+
+/// A password and a name, both base64 UTF-8; a password without a name counts as none.
+priv fn credential(pw: Option<[u8]>, name: Option<[u8]>) -> Option<ClipboardCredential> {
+    let .Some(pw) = pw else { return .None }
+    let .Some(name) = name else { return .None }
+    let .Some(password) = decode_text(pw, MAX_CREDENTIAL) else { return .None }
+    let .Some(name) = decode_text(name, MAX_CREDENTIAL) else { return .None }
+    .Some(ClipboardCredential { password, name })
+}
+
+priv fn is_base64(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '+' || b == '/' || b == '=' }
+
+/// Strict base64: the standard alphabet, padded to whole quads.
+priv fn decode_padded(encoded: [u8]) -> Option<Vec<u8>> {
+    let body = encoded.len()
+    while body > 0 && encoded[body - 1] == '=' { body -= 1 }
+    if encoded.len() % 4 != 0 || encoded.len() - body > 2 { return .None }
+    if std.bytes.find_byte_opt(encoded[..body], '=').is_some() { return .None }
+    engine.base64.decode(encoded)
+}
+
+/// Strict base64 of UTF-8 text without control characters (whitespace allowed for lists).
+priv fn decode_text(encoded: [u8], max: u64) -> Option<str> {
+    if encoded.len() > max / 3 * 4 + 4 { return .None }
+    let .Some(data) = decode_padded(encoded) else { return .None }
+    for i in 0..data.len() {
+        let b = data[i]
+        if (b < 0x20 || b == 0x7f) && !is_ascii_space(b) { return .None }
+        if b == 0xc2 && i + 1 < data.len() && data[i + 1] < 0xa0 { return .None }
+    }
+    utf8(data)
+}
+
+/// `split_ascii_whitespace`.
+priv fn ascii_words(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..text.len() + 1 {
+        if i == text.len() || is_ascii_space(text.byte(i)) {
+            if i > from { words.push(text[from..i].clone()) }
+            from = i + 1
+        }
+    }
+    words
+}
+
+/// An id reduced to `[a-zA-Z0-9-_+.]`, as the spec requires before sending it back.
+priv fn sanitize_id(id: [u8]) -> str {
+    let out: Vec<u8> = []
+    for b in id {
+        if out.len() == KITTY_CLIPBOARD_MAX_ID { break }
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '+' || b == '.' { out.push(b) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// 128 bits nobody can guess, as hex: SipHash of the time under the terminal's random key, where
+/// Rust takes a fresh `RandomState` for each half.
+priv fn one_time_password(sip: std.crypto.SipKey, now: engine.time.Instant) -> str {
+    let out = ""
+    out.push_hex_u64(std.SipHash.sip_hash("paste password a ${now.ns}", sip), 16)
+    out.push_hex_u64(std.SipHash.sip_hash("paste password b ${now.ns}", sip), 16)
+    out
+}

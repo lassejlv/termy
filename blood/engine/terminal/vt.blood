@@ -42,3 +42,143 @@ const FEATURES: [(str, str); 7] = [
     ("allowTitleOps", ""),
     ("allowWindowOps", "RestoreWin,MinimizeWin,SetWinPosition,SetWinSizePixels,RaiseWin,LowerWin,RefreshWin,SetWinSizeChars,MaximizeWin,FullscreenWin,GetWinState,GetWinPosition,GetWinSizePixels,GetScreenSizePixels,GetCharSizePixels,GetWinSizeChars,GetScreenSizeChars,GetIconTitle,GetWinTitle,PushTitle,PopTitle,SetWinLines,SetXprop,GetSelection,SetSelection"),
 ]
+
+/// XTSMTITLE CSI > Pm t (on) / XTRMTITLE CSI > Pm T: 0 titles are set in hex, 1 queried in
+/// hex; 2 and 3 (UTF-8) always hold. No parameters restore the defaults.
+pub fn Terminal.title_modes(mut t: Terminal, params: engine.parser.Params, on: bool) {
+    if params.is_empty() {
+        t.modes.title_set_hex = false
+        t.modes.title_query_hex = false
+    }
+    for i in 0..params.len() {
+        match params.get(i) ?? 0 {
+            0 => t.modes.title_set_hex = on,
+            1 => t.modes.title_query_hex = on,
+            _ => {}
+        }
+    }
+}
+
+/// A title as a program sent it: decoded from hex after XTSMTITLE 0, up to the first byte that
+/// isn't a hex pair.
+pub fn Terminal.title_text(t: Terminal, raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if !t.modes.title_set_hex {
+        out.push_bytes(raw)
+        return out
+    }
+    for i in 0..raw.len() / 2 {
+        let .Some(high) = hex_digit(raw[2 * i]) else { break }
+        let .Some(low) = hex_digit(raw[2 * i + 1]) else { break }
+        out.push(high << 4 | low)
+    }
+    out
+}
+
+/// A title for XTWINOPS 20/21: hex after XTSMTITLE 1.
+pub fn Terminal.title_report(t: Terminal, text: str) -> str {
+    if !t.modes.title_query_hex { return text.clone() }
+    let out = ""
+    for i in 0..text.len() { out.push_hex_u64_upper(text.byte(i).to_u64(), 2) }
+    out
+}
+
+/// XTSMPOINTER CSI > Ps p.
+pub fn Terminal.set_pointer_mode(mut t: Terminal, ps: u16) {
+    t.pointer_mode = match ps {
+        0 => .Never,
+        2 => .Always,
+        3 => .Hidden,
+        _ => .UnlessTracking,
+    }
+}
+
+/// When to hide the mouse pointer while the user types (XTSMPOINTER).
+pub fn Terminal.pointer_mode(t: Terminal) -> PointerMode { t.pointer_mode }
+
+/// DECSWBV CSI Ps SP t (margin false) and DECSMBV CSI Ps SP u: 1 is off, 2-4 low, 5-8 high; 0
+/// is off for the warning bell and high for the margin bell.
+pub fn Terminal.set_bell_volume(mut t: Terminal, ps: u16, margin: bool) {
+    let volume: u8 = if ps == 0 && margin { 8 } else { std.num.min(ps, 8).to_u8() }
+    if margin { t.margin_bell_volume = volume } else { t.bell_volume = volume }
+}
+
+/// The bell's volume the program chose with DECSWBV: 0 or 1 off, 2-4 low, 5-8 high (8 by
+/// default). Ring quieter, or not at all.
+pub fn Terminal.bell_volume(t: Terminal) -> u8 { t.bell_volume }
+
+/// DECSMBV's volume for the margin bell (none rings here; kept for DECRQSS-like queries).
+pub fn Terminal.margin_bell_volume(t: Terminal) -> u8 { t.margin_bell_volume }
+
+/// DECAC CSI Ps ; Pf ; Pb , |: item 1 (normal text) takes palette entries Pf and Pb as its
+/// foreground and background; item 2 (the window frame) is the embedder's.
+pub fn Terminal.assign_color(mut t: Terminal, params: engine.parser.Params) {
+    if (params.get(0) ?? 0) != 1 { return }
+    let .Some(fg) = params.get(1) else { return }
+    let .Some(bg) = params.get(2) else { return }
+    if fg > 15 || bg > 15 { return }
+    t.assigned_colors = (fg.to_u8(), bg.to_u8())
+    t.palette.foreground = t.palette.colors[fg.to_u64()]
+    t.palette.background = t.palette.colors[bg.to_u64()]
+    t.damage.mark_all()
+    t.color_scheme_changed()
+}
+
+/// DECSNLS CSI Ps * |: lines per screen, under mode 40 like DECSLPP.
+pub fn Terminal.set_lines_per_screen(mut t: Terminal, rows: u16) {
+    if rows > 0 { t.request_size(t.cols(), std.num.min(rows, MAX_REQUESTED)) }
+}
+
+/// DECRQDE CSI " v: DECRPDE CSI Ph ; Pw ; Pml ; Pmt ; Pmp " w, the whole page.
+pub fn Terminal.report_displayed_extent(mut t: Terminal) {
+    t.reply("\x1b[${t.rows()};${t.cols()};1;1;1\"w")
+}
+
+/// DECRQUPSS CSI & u: the user-preferred supplemental set is ISO Latin-1.
+pub fn Terminal.report_supplemental_set(mut t: Terminal) { t.reply("\x1bP1!uA\x1b\\") }
+
+/// XTQFMTKEYS CSI > Pp g: CSI > Pp ; Pv f; only formatOtherKeys (4) is settable.
+pub fn Terminal.report_format_keys(mut t: Terminal, pp: u16) {
+    if t.format_keys(pp) is .Some(value) { t.reply("\x1b[>$pp;${value}f") }
+}
+
+pub fn Terminal.format_keys(t: Terminal, r: u16) -> Option<u8> {
+    if r == 4 { return .Some(if t.modes.format_other_keys { 1 } else { 0 }) }
+    if r <= 3 || r == 6 || r == 7 { .Some(0) } else { .None }
+}
+
+/// XTTITLEPOS CSI # S: CSI Pn ; Pm # S, the title stack's depth and its capacity.
+pub fn Terminal.report_title_position(mut t: Terminal) {
+    t.reply("\x1b[${t.title_stack.len()};${MAX_TITLE_STACK}#S")
+}
+
+/// XTQALLOWED OSC 60 ST, XTQDISALLOWED OSC 61 ; Pt ST and XTQALLOWABLE OSC 62 ; Pt ST: the
+/// allowed categories, and the disallowed or all subcategories of category Pt.
+pub fn Terminal.report_allowed(mut t: Terminal, command: u16, rest: [u8], st: str) {
+    let list: Vec<str> = []
+    let category = utf8(rest) ?? ""
+    for (name, subs) in FEATURES {
+        if command == 60 {
+            if !t.disallowed(name, "") { list.push(name.clone()) }
+        } else if name == category {
+            for sub in subs.split(",") {
+                if !sub.is_empty() && (command == 62 || t.disallowed(name, sub)) { list.push(sub.clone()) }
+            }
+        }
+    }
+    t.reply("\x1b]$command;${std.text.join(list, ",")}$st")
+}
+
+/// Whether a feature (sub empty) or one of its subcategories is off: font changes per
+/// [security], pasted controls (the app filters them), XTSETTCAP (there is no terminfo to
+/// load), X properties, and title reports per [security].
+priv fn Terminal.disallowed(t: Terminal, feature: str, sub: str) -> bool {
+    if feature == "allowFontOps" { return !t.security.allow_font_change }
+    if feature == "allowPasteControls" { return true }
+    if feature == "allowTcapOps" { return sub == "SetTcap" }
+    if feature == "allowWindowOps" {
+        if sub == "SetXprop" { return true }
+        if sub == "GetIconTitle" || sub == "GetWinTitle" { return !t.security.allow_title_report }
+    }
+    false
+}

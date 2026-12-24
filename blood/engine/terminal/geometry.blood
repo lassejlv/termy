@@ -1,0 +1,127 @@
+/// Grid limits, resize, and the inactive primary screen's live position.
+namespace engine.terminal
+
+const ORIGIN: (u16, u16) = (0, 0)
+
+@derive(Copy)
+pub struct Parked {
+    position: (u16, u16) = ORIGIN,
+    wrap: bool = false,
+    resized: bool = false,
+    saved_on_entry: bool = false,
+}
+
+impl engine.snapshot.Wire for Parked {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.position, mut w)
+        engine.snapshot.Wire.write(x.wrap, mut w)
+        engine.snapshot.Wire.write(x.resized, mut w)
+        engine.snapshot.Wire.write(x.saved_on_entry, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Parked {
+            position: engine.snapshot.Wire.read(mut r)?,
+            wrap: engine.snapshot.Wire.read(mut r)?,
+            resized: engine.snapshot.Wire.read(mut r)?,
+            saved_on_entry: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+/// Charge a dense row plus its slot, row metadata and cold header. Compaction
+/// timing and feed fragmentation must not change which lines survive.
+pub fn history_limit(cols: u16, lines: u64, bytes: u64) -> u64 {
+    std.num.min(lines, bytes / (cols.to_u64() * std.mem.size_of<engine.cell.Cell>() + 64))
+}
+
+/// Maximum extent on either axis.
+pub const Terminal.MAX_SIZE: u16 = 4096
+/// Maximum cells in each screen slab, excluding history.
+pub const Terminal.MAX_CELLS: u64 = 1 << 20
+
+/// Clamp width first and cap height at the remaining cell budget.
+pub fn Terminal.bounded_size(cols: u16, rows: u16) -> (u16, u16) {
+    let cols = std.num.clamp(cols, 1, Terminal.MAX_SIZE)
+    let limit = std.num.min(Terminal.MAX_CELLS / cols.to_u64(), Terminal.MAX_SIZE.to_u64())
+    (cols, std.num.clamp(rows, 1, limit.to_u16()))
+}
+
+/// Retain the newest lines within both configured limits.
+pub fn Terminal.set_scrollback_lines(mut t: Terminal, lines: u64) {
+    t.history_lines = lines
+    t.update_history_limit()
+}
+
+/// Charge history by uncompressed size, even while packed.
+pub fn Terminal.set_scrollback_bytes(mut t: Terminal, bytes: u64) {
+    t.history_bytes = bytes
+    t.update_history_limit()
+}
+
+priv fn Terminal.update_history_limit(mut t: Terminal) {
+    let limit = history_limit(t.cols(), t.history_lines, t.history_bytes)
+    let dropped = if t.alt_active { t.inactive.set_max_history(limit) } else { t.grid.set_max_history(limit) }
+    if !dropped { return }
+    let first = if t.alt_active { t.inactive.first_line() } else { t.grid.first_line() }
+    t.graphics.drop_lines_before(0, first.to_i64())
+    t.invalidate_content()
+    if !t.alt_active {
+        t.display_offset = std.num.min(t.display_offset, t.grid.history_len())
+        t.damage.mark_all()
+    }
+}
+
+/// Resizes the screen. The primary screen reflows soft-wrapped lines.
+pub fn Terminal.resize(mut t: Terminal, cols: u16, rows: u16) {
+    let size = Terminal.bounded_size(cols, rows)
+    let cols = size.0
+    let rows = size.1
+    if cols == t.cols() && rows == t.rows() { return }
+    t.invalidate_content()
+    if cols != t.cols() { t.selection.clear() }
+    // The primary screen reflows around its cursor; while the alternate
+    // screen is up, use the primary screen's own parked position.
+    let active = (t.cursor.x, t.cursor.y)
+    let saved = t.parked.position
+    let alt_saved = (t.saved[1].x, t.saved[1].y)
+    let at_prompt = t.at_prompt()
+    if at_prompt { t.clear_prompt_for_redraw(cols, mut active) }
+    let primary_anchors = t.graphics.anchors(0)
+    let alt_anchors = t.graphics.anchors(1)
+    let limit = history_limit(cols, t.history_lines, t.history_bytes)
+    if t.alt_active {
+        t.inactive.prepare_resize(cols, limit)
+        t.inactive.resize(cols, rows, mut saved, true, mut primary_anchors)
+        t.grid.resize(cols, rows, mut active, false, mut alt_anchors)
+    } else {
+        t.grid.prepare_resize(cols, limit)
+        t.grid.resize(cols, rows, mut active, true, mut primary_anchors)
+        if t.inactive.rows() != 0 { t.inactive.resize(cols, rows, mut alt_saved, false, mut alt_anchors) }
+    }
+    t.graphics.set_anchors(0, primary_anchors)
+    t.graphics.set_anchors(1, alt_anchors)
+    let landed = resume_wrap(active.0, t.cursor.pending_wrap, cols)
+    t.cursor.x = landed.0
+    t.cursor.pending_wrap = landed.1
+    t.cursor.y = active.1
+    if t.alt_active {
+        if t.parked.saved_on_entry {
+            t.saved[0].x = saved.0
+            t.saved[0].y = saved.1
+        }
+        let landed = resume_wrap(saved.0, t.parked.wrap, cols)
+        t.parked.wrap = landed.1
+        t.parked.position = (landed.0, saved.1)
+        t.parked.resized = true
+    }
+    t.saved[0].clamp(cols, rows)
+    t.saved[1].clamp(cols, rows)
+    t.margins = Margins.full(cols, rows)
+    t.tabs.resize(cols)
+    t.damage.resize(cols, rows)
+    t.display_offset = std.num.min(t.display_offset, t.grid.history_len())
+    t.cluster = Cluster {}
+    t.fit_cursor()
+    t.prompt_resized(at_prompt)
+    t.size_changed()
+}

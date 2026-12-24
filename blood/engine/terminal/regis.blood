@@ -1,0 +1,55 @@
+/// ReGIS strings (DCS Pm p ... ST, see engine.regis): their bitmap is laid over the text area,
+/// from the screen's top-left cell across every column and row, as a VT340 lays its 800 x 480
+/// graphics over its 80 x 24 text. Text and erasures don't paint over it; the next string
+/// redraws it in place.
+namespace engine.terminal
+
+/// Enables legacy CR-terminated reports for a trusted graphics consumer. Leave disabled for
+/// shells: CR can submit the current input line.
+pub fn Terminal.set_regis_reports(mut t: Terminal, enabled: bool) {
+    t.regis_reports = enabled
+    if std.mem.take(mut t.regis) is .Some(regis) {
+        regis.reports = enabled
+        t.regis = .Some(move regis)
+    }
+}
+
+pub fn Terminal.regis_start(mut t: Terminal, params: engine.parser.Params) {
+    let regis = std.mem.take(mut t.regis) ?? engine.regis.Regis.new()
+    let pm = params.get(0) ?? 0
+    regis.start(pm == 1 || pm == 3)
+    regis.reports = t.regis_reports
+    t.regis = .Some(move regis)
+}
+
+pub fn Terminal.regis_put(mut t: Terminal, bytes: [u8]) {
+    let .Some(regis) = std.mem.take(mut t.regis) else { return }
+    let reply: Vec<u8> = []
+    regis.put(bytes, mut reply)
+    t.regis = .Some(move regis)
+    if !reply.is_empty() { t.reply_bytes(reply) }
+}
+
+pub fn Terminal.regis_finish(mut t: Terminal) {
+    let .Some(regis) = std.mem.take(mut t.regis) else { return }
+    let reply: Vec<u8> = []
+    regis.finish(mut reply)
+    let rgba: Option<Vec<u8>> = if regis.take_dirty() { .Some(regis.rgba()) } else { .None }
+    t.regis = .Some(move regis)
+    if !reply.is_empty() { t.reply_bytes(reply) }
+    if move rgba is .Some(pixels) { t.show_regis(move pixels) }
+}
+
+/// Places the bitmap, or redraws the one placed before if it is still there.
+priv fn Terminal.show_regis(mut t: Terminal, move rgba: Vec<u8>) {
+    let screen = t.screen_index()
+    let replaced = false
+    if t.regis_image is .Some(id) { replaced = t.graphics.replace_pixels(screen, id, rgba) }
+    if !replaced {
+        let cells = (t.cols().to_u32(), t.rows().to_u32())
+        let size = (engine.regis.REGIS_WIDTH.to_u32(), engine.regis.REGIS_HEIGHT.to_u32())
+        let id = t.graphics.place_pixels(screen, (t.screen_top(), 0), size, move rgba, cells, false, t.cell_size())
+        t.regis_image = .Some(id)
+    }
+    t.damage.mark_all()
+}

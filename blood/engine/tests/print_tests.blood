@@ -1,0 +1,6 @@
+namespace engine.tests.print
+
+test "smoke" {
+    let t = engine.tests.common.run(10, 3, "hello\r\nworld 中文x\u{1b}[31mred")
+    assert t.text() == "hello\nworld 中文\nxred"
+}

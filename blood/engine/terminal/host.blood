@@ -17,3 +17,124 @@ pub enum FontRequest {
     /// xterm's `#0`: back to the configured font.
     Reset,
 }
+
+/// OSC 50 ; spec | ?: a change needs `SecurityPolicy.allow_font_change`; a query is
+/// answered with the font the embedder set ([`Terminal.set_font`]).
+pub fn Terminal.osc_font(mut t: Terminal, rest: [u8], st: str) {
+    if !rest.is_empty() && rest[0] == '?' {
+        let answer = "\x1b]50;"
+        if t.font is .Some(font) {
+            answer.push(without_controls(font.0))
+            answer.push(":size=")
+            answer.push(display_f32(font.1))
+            answer.push(st)
+        } else {
+            return
+        }
+        t.reply(answer)
+        return
+    }
+    if !t.security.allow_font_change { return }
+    if font_request(rest) is .Some(request) { t.events.push(.FontChange(request)) }
+}
+
+/// The window's font, for OSC 50 queries: the family and the size in points.
+pub fn Terminal.set_font(mut t: Terminal, family: str, size: f32) { t.font = .Some((family.clone(), size)) }
+
+/// OSC 46 ; path: where DEC mode 46 logs output; empty for the default.
+pub fn Terminal.osc_log_file(mut t: Terminal, rest: [u8]) {
+    if !t.security.allow_log_file { return }
+    if plain_text(rest, HOST_MAX_PATH) is .Some(path) {
+        t.events.push(.LogFile(if path.is_empty() { .None } else { .Some(path) }))
+    }
+}
+
+/// DEC mode 46: start or stop logging the program's output.
+pub fn Terminal.set_logging(mut t: Terminal, on: bool) {
+    if t.security.allow_log_file && t.modes.logging != on {
+        t.modes.logging = on
+        t.events.push(.Logging(on))
+    }
+}
+
+/// OSC 176 ; app-id (foot): the Wayland app_id / X11 class to use; empty for the default.
+pub fn Terminal.osc_app_id(mut t: Terminal, rest: [u8]) {
+    if plain_text(rest, MAX_APP_ID) is .Some(id) { t.events.push(.AppId(id)) }
+}
+
+/// `{}` of an `f32`: no `.0` after a whole number.
+priv fn display_f32(x: f32) -> str {
+    let s = ""
+    std.text.push_f32_shortest(mut s, x)
+    if s.ends_with(".0") { s[..s.len() - 2].clone() } else { s }
+}
+
+priv fn font_size(digits: str) -> Option<f32> { (try std.num.parse_f32(digits)).ok() }
+
+/// `#+n` and `#-n`: `n` steps (none is one, at most 100).
+priv fn font_steps(n: str) -> Option<i32> {
+    if n.is_empty() { return .Some(1) }
+    let steps: Option<i32> = try std.num.parse_i32(n)
+    if steps is .Some(n) && n >= 0 && n <= 100 { steps } else { .None }
+}
+
+/// `[xft:]family[:size=N]`, `family-N`, `#[+|-][n] [spec]`. X11 core font names (XLFD,
+/// starting with `-` or `*`) can't be used and are ignored.
+priv fn font_request(spec: [u8]) -> Option<FontRequest> {
+    if spec.is_empty() || spec[0] != '#' { return font_family(spec) }
+    if utf8(spec).is_none() { return .None }
+    let (index, font) = split_once(spec[1..], ' ')
+    if !font.is_empty() { return font_request(font) }
+    if index.is_empty() || index == b"0" { return .Some(.Reset) }
+    if index[0] != '+' && index[0] != '-' { return .None }
+    let .Some(n) = font_steps(utf8(index[1..]) ?? "") else { return .None }
+    .Some(.Step(if index[0] == '-' { -n } else { n }))
+}
+
+priv fn font_family(spec: [u8]) -> Option<FontRequest> {
+    let bytes = if spec.starts_with(b"xft:") { spec[4..] } else { spec }
+    if bytes.starts_with(b"-") || bytes.starts_with(b"*") || has_control(bytes, NO_BYTE) { return .None }
+    let .Some(spec) = utf8(bytes) else { return .None }
+    let colon = std.text.find_byte_in(spec, 0, spec.len(), ':')
+    let end = colon
+    let size: Option<f32> = .None
+    if std.text.find_sub_in(spec, 0, spec.len(), ":size=") is .Some(at) {
+        let digits = at + 6
+        size = font_size(spec[digits..std.text.find_byte_in(spec, digits, spec.len(), ':')])
+        if size.is_none() { return .None }
+        end = at
+    } else if std.bytes.rfind_byte(spec, '-') is .Some(dash) {
+        size = font_size(spec[dash + 1..])
+        if size.is_some() { end = dash }
+    }
+    if size is .Some(points) && !(points >= 1.0 && points <= 200.0) { size = .None }
+    let family = trim_whitespace(spec[..end])
+    if family.is_empty() || family.len() > MAX_FAMILY { return .None }
+    .Some(.Set { family, size })
+}
+
+/// `str::trim`: Unicode whitespace, where `std.text.trim` stops at ASCII.
+priv fn trim_whitespace(s: str) -> str {
+    let from = s.len()
+    let to: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.decode_char(i)
+        if !std.text.is_whitespace(c.c) {
+            from = std.num.min(from, i)
+            to = i + c.len
+        }
+        i += c.len
+    }
+    if from < to { s[from..to].clone() } else { "" }
+}
+
+test "font requests" {
+    assert font_request(b"xft:DejaVu Sans Mono:size=12:style=Bold") == .Some(.Set { family: "DejaVu Sans Mono", size: .Some(12.0) })
+    assert font_request(b"Fira Code-14.5") == .Some(.Set { family: "Fira Code", size: .Some(14.5) })
+    assert font_request(b"JetBrains-Mono:style=Bold") == .Some(.Set { family: "JetBrains-Mono", size: .None })
+    assert font_request(b"Menlo:size=x") is .None && font_request(b"-misc-fixed") is .None && font_request(b"#7") is .None
+    assert font_request(b"#+") == .Some(.Step(1)) && font_request(b"#-3") == .Some(.Step(-3)) && font_request(b"#") == .Some(.Reset)
+    assert font_request(b" \xe2\x80\xa8Hack\xc2\xa0 -9") == .Some(.Set { family: "Hack", size: .Some(9.0) })
+    assert display_f32(13.0) == "13" && display_f32(14.5) == "14.5"
+}

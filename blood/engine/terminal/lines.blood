@@ -1,0 +1,123 @@
+/// The active screen's lines: the scrollback viewport, absolute line
+/// numbers, and search over them.
+namespace engine.terminal
+
+/// Row `y` of the viewport, which is scrolled `display_offset` lines into
+/// history. Traps when `y >= rows()`; see [`Terminal.try_viewport_row`].
+pub fn Terminal.viewport_row(t: Terminal, y: u16) -> engine.grid.RowView {
+    assert y < t.rows()
+    t.grid.line(t.grid.history_len() - t.display_offset + y.to_u64())
+}
+
+/// Row `y` of the viewport, or `.None` when `y >= rows()`.
+pub fn Terminal.try_viewport_row(t: Terminal, y: u16) -> Option<engine.grid.RowView> {
+    if y < t.rows() { .Some(t.viewport_row(y)) } else { .None }
+}
+
+/// Scrolls the viewport through history; positive `delta` moves up (back in time).
+pub fn Terminal.scroll_display(mut t: Terminal, delta: i64) {
+    let max = t.grid.history_len().to_i64()
+    let offset = std.num.clamp(t.display_offset.to_i64().saturating_add(delta), 0, max).to_u64()
+    if offset == t.display_offset { return }
+    // Scrolling back moves what is shown down.
+    let moved = offset.to_i32().wrapping_sub(t.display_offset.to_i32())
+    t.display_offset = offset
+    let bottom = t.rows() - 1
+    t.damage.scroll_rows(0, bottom, 0i32.wrapping_sub(moved))
+}
+
+/// Lines the viewport is scrolled back into history.
+pub fn Terminal.display_offset(t: Terminal) -> u64 { t.display_offset }
+
+/// Lines of scrollback on the active screen.
+pub fn Terminal.history_len(t: Terminal) -> u64 { t.grid.history_len() }
+
+/// Absolute numbers of the active screen's lines, from the oldest scrollback
+/// line to one past the bottom row (see `engine.search.Point`).
+pub fn Terminal.lines(t: Terminal) -> (u64, u64) {
+    let first = t.grid.first_line()
+    (first, first + t.grid.total_lines())
+}
+
+/// Absolute line number of viewport row `y`.
+pub fn Terminal.viewport_line(t: Terminal, y: u16) -> u64 {
+    t.lines().1 - t.rows().to_u64() - t.display_offset + y.to_u64()
+}
+
+/// The row of absolute `line` on the active screen, scrollback included; `.None` for a line
+/// that has left the scrollback or doesn't exist yet. Reads history without scrolling the
+/// viewport (selections, copying).
+pub fn Terminal.line_row(t: Terminal, line: u64) -> Option<engine.grid.RowView> {
+    let all = t.lines()
+    if line >= all.0 && line < all.1 { .Some(t.grid.line(line - all.0)) } else { .None }
+}
+
+/// The viewport row showing absolute `line`, if it is visible.
+pub fn Terminal.line_viewport_row(t: Terminal, line: u64) -> Option<u16> {
+    let top = t.viewport_line(0)
+    if line >= top && line < top + t.rows().to_u64() { .Some((line - top).to_u16()) } else { .None }
+}
+
+/// Scrolls the viewport as little as needed to show absolute `line`.
+pub fn Terminal.scroll_to_line(mut t: Terminal, line: u64) {
+    let top = t.viewport_line(0)
+    let end = top + t.rows().to_u64()
+    if line < top {
+        t.scroll_display((top - line).to_i64())
+    } else if line >= end {
+        let below = line - (end - 1)
+        t.scroll_display(if below > std.i64.MAX.to_u64() { std.i64.MIN } else { -below.to_i64() })
+    }
+}
+
+/// Packs up to `max_lines` lines of old scrollback into their compact form (a byte or two
+/// a character). Run it off
+/// the feed path, while output is quiet, until it returns `false` (no work left). A
+/// `Session` does this on its IO thread.
+pub fn Terminal.compact(mut t: Terminal, max_lines: u64) -> bool {
+    let active = t.grid.compact(max_lines)
+    t.inactive.compact(max_lines) || active
+}
+
+/// [`Terminal.compact`] has work.
+pub fn Terminal.needs_compaction(t: Terminal) -> bool { t.grid.needs_compaction() || t.inactive.needs_compaction() }
+
+/// Packed lines of both screens, for tests.
+pub fn Terminal.cold_lines(t: Terminal) -> u64 { t.grid.cold_lines() + t.inactive.cold_lines() }
+
+/// The first match of `query` after `from` toward newer lines, or the last
+/// one before it toward older lines, on the active screen; without `from`,
+/// from the oldest or the newest line. Scans line by line from `from`.
+pub fn Terminal.search(
+    t: Terminal, query: engine.search.Query, from: Option<engine.search.Point>, direction: engine.search.Direction,
+) -> Option<engine.search.Match> { t.haystack().find(query, from, direction) }
+
+/// Every match of `query` on the active screen, oldest first.
+pub fn Terminal.search_all(t: Terminal, query: engine.search.Query) -> Vec<engine.search.Match> {
+    t.haystack().find_all(query)
+}
+
+/// One-based rank from newest (zero if no longer present), and total
+/// capped at `limit`, without allocating a list of scrollback matches.
+pub fn Terminal.search_rank(t: Terminal, query: engine.search.Query, current: engine.search.Match, limit: u64) -> (u64, u64) {
+    t.haystack().rank(query, current, limit)
+}
+
+/// Up to `limit` matches intersecting the viewport, oldest first.
+pub fn Terminal.search_visible(t: Terminal, query: engine.search.Query, limit: u64, mut out: Vec<engine.search.Match>) {
+    out.clear()
+    if limit == 0 { return }
+    let top = t.viewport_line(0)
+    let index = t.history_len() - t.display_offset
+    let end = index + t.rows().to_u64()
+    let haystack = t.haystack()
+    let first = haystack.first_candidate(query, index)
+    haystack.visit(query, first, end) { m =>
+        if m.end.line >= top { out.push(m) }
+        out.len() < limit
+    }
+}
+
+pub fn Terminal.haystack(t: Terminal) -> engine.search.Haystack {
+    engine.search.Haystack { grid: t.grid, graphemes: t.graphemes }
+}

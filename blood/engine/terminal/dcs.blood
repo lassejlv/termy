@@ -103,6 +103,179 @@ pub fn Dcs.put(mut d: Dcs, byte: u8) {
     if d.data.len() < MAX_REQUEST { d.data.push(byte) } else { d.request = .None }
 }
 
+pub fn Dcs.hook(mut d: Dcs, intermediates: [u8], ignore: bool, action: u8) {
+    d.data.clear()
+    d.request = if ignore || intermediates.len() != 1 {
+        .None
+    } else if intermediates[0] == '$' && action == 'q' {
+        .Decrqss
+    } else if intermediates[0] == '+' && action == 'q' {
+        .Xtgettcap
+    } else if intermediates[0] == '+' && action == 'Q' {
+        .Xtgetxres
+    } else {
+        .None
+    }
+}
+
+pub fn Terminal.dcs_hook(mut t: Terminal, params: engine.parser.Params, intermediates: [u8], ignore: bool, action: u8) {
+    let plain = !ignore && intermediates.is_empty()
+    let first = params.get(0) ?? 0
+    if plain && action == 'q' {
+        t.dcs.request = .Sixel
+        t.sixel_start(params.get(1) ?? 0)
+    } else if plain && action == '|' {
+        t.dcs.request = .Udk
+        t.udk_start(params)
+    } else if plain && action == 'p' {
+        t.dcs.request = .Regis
+        t.regis_start(params)
+    } else if !ignore && action == 't' && intermediates == b"$" && (first == 1 || first == 2) {
+        t.dcs.data.clear()
+        t.dcs.request = .Restore { tabs: first == 2 }
+    } else {
+        t.dcs.hook(intermediates, ignore, action)
+    }
+}
+
+pub fn Terminal.dcs_put(mut t: Terminal, bytes: [u8]) {
+    match t.dcs.request {
+        .Sixel => t.graphics.sixel_data(bytes),
+        .Udk => t.udk_put(bytes),
+        .Regis => t.regis_put(bytes),
+        _ => { for b in bytes { t.dcs.put(b) } }
+    }
+}
+
+pub fn Terminal.dcs_unhook(mut t: Terminal) {
+    let request = t.dcs.request
+    t.dcs.request = .None
+    match request {
+        .Decrqss => t.decrqss(),
+        .Xtgettcap => t.xtgettcap(),
+        .Xtgetxres => t.xtgetxres(),
+        .Sixel => t.sixel_finish(),
+        .Udk => t.udk_finish(),
+        .Regis => t.regis_finish(),
+        .Restore { tabs } => {
+            let data = std.mem.take(mut t.dcs.data)
+            t.restore_presentation(tabs, data)
+        }
+        .None => {}
+    }
+}
+
+/// One reply per requested name: DCS 1 + r name[=value] ST for a known capability (hex encoded),
+/// DCS 0 + r name ST otherwise. A name that is not hex is not echoed: its bytes would be typed
+/// into the program's input, so a file shown with cat could send CR, ^C or a command line.
+priv fn Terminal.xtgettcap(mut t: Terminal) {
+    let data = std.mem.take(mut t.dcs.data)
+    let names = Fields.new(data, ';')
+    while names.next() is .Some(hex_name) {
+        let reply: Vec<u8> = []
+        let known = false
+        let name = hex_decode(hex_name)
+        if name is .Some(n) && utf8(n) is .Some(text) {
+            for (cap, value) in CAPABILITIES {
+                if cap != text { continue }
+                known = true
+                reply.push_bytes(b"\x1bP1+r")
+                reply.push_bytes(hex_name)
+                if value is .Some(v) {
+                    reply.push('=')
+                    hex_encode(v, mut reply)
+                }
+                break
+            }
+        }
+        if !known {
+            reply.push_bytes(b"\x1bP0+r")
+            if name is .Some(_) { reply.push_bytes(hex_name) }
+        }
+        reply.push_bytes(b"\x1b\\")
+        t.reply_bytes(reply)
+    }
+    t.dcs.data = move data
+}
+
+/// XTGETXRES: there are no X resources; each name (hex) is answered as unknown, and a name that
+/// isn't hex isn't echoed (see xtgettcap).
+priv fn Terminal.xtgetxres(mut t: Terminal) {
+    let data = std.mem.take(mut t.dcs.data)
+    let names = Fields.new(data, ';')
+    while names.next() is .Some(hex_name) {
+        let reply: Vec<u8> = b"\x1bP0+R"
+        if hex_decode(hex_name) is .Some(_) { reply.push_bytes(hex_name) }
+        reply.push_bytes(b"\x1b\\")
+        t.reply_bytes(reply)
+    }
+    t.dcs.data = move data
+}
+
+priv fn Terminal.decrqss(mut t: Terminal) {
+    let data = std.mem.take(mut t.dcs.data)
+    let setting = t.setting(data)
+    t.dcs.data = move data
+    if setting is .Some(v) { t.reply("\x1bP1$$r$v\x1b\\") } else { t.reply("\x1bP0$$r\x1b\\") }
+}
+
+/// The DECRQSS answer for one setting, none for an unknown one.
+priv fn Terminal.setting(t: Terminal, request: [u8]) -> Option<str> {
+    let m = t.margins
+    let .Some(name) = utf8(request) else { return .None }
+    match name {
+        "m" => .Some("${describe(t.cursor.pen.style)}m"),
+        "r" => .Some("${m.top + 1};${m.bottom + 1}r"),
+        "s" => .Some("${m.left + 1};${m.right + 1}s"),
+        " q" => {
+            let base: u8 = match t.cursor_shape { .Block => 1, .Underline => 3, .Bar => 5 }
+            .Some("${if t.cursor_blink { base } else { base + 1 }} q")
+        }
+        "\"q" => .Some("${if t.cursor.pen.protected { 1u8 } else { 0 }}\"q"),
+        "\"p" => .Some("${t.modes.level};${if t.modes.c1_8bit { 0u8 } else { 1 }}\"p"),
+        "t" => .Some("${t.rows()}t"),
+        "$|" => .Some("${t.cols()}$|"),
+        "*|" => .Some("${t.rows()}*|"),
+        "*x" => .Some("${if t.modes.rect_extent { 2u8 } else { 1 }}*x"),
+        " t" => .Some("${t.bell_volume} t"),
+        " u" => .Some("${t.margin_bell_volume} u"),
+        // The main display, no status line (DECSASD / DECSSDT).
+        "$}" => .Some("0$}"),
+        "$~" => .Some("0$~"),
+        "1,|" => .Some("${t.assigned_colors.0},${t.assigned_colors.1},|"),
+        _ => if request.len() > 1 && request[0] == '>' { t.xterm_setting(request[1..]) } else { .None },
+    }
+}
+
+priv fn Terminal.xterm_setting(t: Terminal, request: [u8]) -> Option<str> {
+    let digits = request[..request.len() - 1]
+    match request[request.len() - 1] {
+        'f' => {
+            let .Some(pp) = number(digits) else { return .None }
+            let .Some(v) = t.format_keys(pp) else { return .None }
+            .Some(if v == 0 { ">${pp}f" } else { ">$pp;${v}f" })
+        }
+        'm' => {
+            let .Some(pp) = number(digits) else { return .None }
+            let .Some(v) = t.modify_keys(pp) else { return .None }
+            .Some(">$pp;${v}m")
+        }
+        't' => {
+            let set: u8 = if t.modes.title_set_hex { 1 } else { 0 }
+            let query: u8 = if t.modes.title_query_hex { 1 } else { 0 }
+            if digits.is_empty() { return .Some(">$set;$query;1;1t") }
+            match number(digits) {
+                .Some(0) => .Some(">${set}t"),
+                .Some(1) => .Some(">${query}t"),
+                .Some(2) => .Some(">1t"),
+                .Some(3) => .Some(">1t"),
+                _ => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
 /// The value of a hex digit, char::to_digit(16) in Rust.
 priv fn hex_digit(b: u8) -> Option<u8> {
     if b >= '0' && b <= '9' { return .Some(b - '0') }
