@@ -90,6 +90,78 @@ priv fn first_ending(matches: [engine.search.Match], line: u64) -> u64 {
     lo
 }
 
+priv fn Search.set_text(mut s: Search, move text: str, t: engine.terminal.Terminal) {
+    let case: engine.search.Case = if s.case_sensitive { .Sensitive } else { .Smart }
+    s.query = .None
+    s.error = .None
+    if !text.is_empty() {
+        if s.regex {
+            let read = try engine.search.Query.regex(text, case)
+            match read {
+                .Ok(q) => s.query = .Some(q.clone()),
+                .Err(e) => s.error = .Some(e.clone()),
+            }
+        } else {
+            s.query = engine.search.Query.new(text, case)
+        }
+    }
+    s.text = move text
+    s.current = s.find(t, .None, .Backward)
+    s.recount(t)
+}
+
+priv fn Search.find(s: Search, t: engine.terminal.Terminal, from: Option<engine.search.Point>, direction: engine.search.Direction) -> Option<engine.search.Match> {
+    if s.query is .Some(q) { t.search(q, from, direction) } else { .None }
+}
+
+/// Moves to the next match in `direction`, wrapping around at the end of the scrollback.
+priv fn Search.step(mut s: Search, direction: engine.search.Direction, t: engine.terminal.Terminal) {
+    s.refresh_count(t)
+    if s.query is .None { return }
+    let from: Option<engine.search.Point> = if s.current is .Some(m) { .Some(m.start) } else { .None }
+    if s.find(t, from, direction) is .Some(next) {
+        s.current = .Some(next)
+        if direction is .Backward { s.count.0 += 1 }
+        else if s.count.0 > 1 { s.count.0 -= 1 }
+        else { s.recount(t) }
+    } else {
+        s.current = s.find(t, .None, direction)
+        if direction is .Backward && s.current is .Some(_) { s.count.0 = 1 }
+        else { s.recount(t) }
+    }
+}
+
+priv fn Search.refresh_count(mut s: Search, t: engine.terminal.Terminal) {
+    if s.generation == t.content_generation() { return }
+    s.recount(t)
+    if s.count.0 == 0 && s.query is .Some(_) {
+        s.current = s.find(t, .None, .Backward)
+        s.recount(t)
+    }
+}
+
+priv fn Search.recount(mut s: Search, t: engine.terminal.Terminal) {
+    s.generation = t.content_generation()
+    s.visible_top = .None
+    s.count = s.rank(t)
+}
+
+priv fn Search.rank(s: Search, t: engine.terminal.Terminal) -> (u64, u64) {
+    if s.query is .Some(q) && s.current is .Some(m) { t.search_rank(q, m, COUNT_CAP) } else { NO_MATCHES }
+}
+
+/// Finds the matches on screen.
+pub fn Search.find_visible(mut s: Search, t: engine.terminal.Terminal) {
+    s.refresh_count(t)
+    let top = t.viewport_line(0)
+    if s.visible_top == .Some(top) { return }
+    s.visible_top = .Some(top)
+    let found = std.mem.take(mut s.visible)
+    found.clear()
+    if s.query is .Some(q) { t.search_visible(q, VISIBLE_CAP, mut found) }
+    s.visible = move found
+}
+
 priv fn hit(line: u64, a: u16, b: u16) -> engine.search.Match {
     engine.search.Match { start: engine.search.Point { line, col: a }, end: engine.search.Point { line, col: b } }
 }
@@ -110,4 +182,45 @@ test "adjacent hits merge and the current one stays its own" {
     let long = engine.search.Match { start: engine.search.Point { line: 1, col: 7 }, end: engine.search.Point { line: 3, col: 2 } }
     assert hits_on([long], .None, 1) == [(7, 9, false)] && hits_on([long], .None, 2) == [(0, 9, false)]
     assert hits_on([long], .Some(long), 3) == [(0, 2, true)]
+}
+
+priv fn terminal(cols: u16, rows: u16, output: [u8]) -> engine.terminal.Terminal {
+    let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions { cols, rows, sip: engine.intern.fixed_key() })
+    t.feed(output)
+    t
+}
+
+test "dense search keeps the current highlight past the visible cap" {
+    let t = terminal(200, 50, std.bytes.of_str("x".repeat(10_000)))
+    let s = Search {}
+    s.case_sensitive = true
+    s.set_text("xx", t)
+    s.find_visible(t)
+    let ink = engine.terminal.Rgb {}
+    let found = Found { matches: s.visible.clone(), current: s.current, bg: ink, current_bg: ink, fg: ink }
+    let hits: Vec<(u16, u16, bool)> = []
+    found.hits(0, 200, mut hits)
+    assert hits == [(0, 199, false)]
+    found.hits(49, 200, mut hits)
+    assert hits == [(198, 199, true)]
+}
+
+test "output updates the count, and stepping wraps around" {
+    let t = terminal(80, 24, b"")
+    let s = Search {}
+    s.set_text("x", t)
+    assert s.count == (0, 0)
+    t.feed(b"x")
+    s.find_visible(t)
+    assert s.count == (1, 1) && s.visible.len() == 1
+    t.feed(b"xx")
+    s.find_visible(t)
+    assert s.count == (3, 3)
+    s.step(.Forward, t)
+    assert s.count == (2, 3)
+    s.step(.Forward, t)
+    s.step(.Forward, t)
+    assert s.count.0 == 3
+    s.step(.Backward, t)
+    assert s.count == (1, 3)
 }
