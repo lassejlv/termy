@@ -628,8 +628,9 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
         if (ch >= 32u && ch < 0xF700u) push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = (int32_t)ch, .b = hw, .t_ns = ts });
     } else {
         // Typed text: the character with Shift and Alt applied; a key that types nothing is not text.
+        // Termy: the Linefeed key is, as in Rune: what types for a person (`xdotool type`) sends it.
         uint32_t ch = text_ch;
-        if (ch >= 32u && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu) && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu) {
+        if ((ch >= 32u || ch == '\n') && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu) && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu) {
             s->down[(s->cur_kc >> 3u) & 31u] |= (uint8_t)(1u << (s->cur_kc & 7u));
             push(s, (HostEvent){ .kind = EV_TEXT, .mods = ev_mods, .a = hw, .b = (int32_t)ch, .t_ns = ts });
         }
