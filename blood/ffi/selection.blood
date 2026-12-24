@@ -45,7 +45,7 @@ priv fn selection_start(t: u64, line: u64, col: u16, selection_mode: u32) needs 
     let mode = mode(selection_mode)?
     let t = attached(t)?
     std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.rows.clear()
+        h.end_loans()
         h.terminal.select(engine.search.Point { line, col }, mode)
     }
 }
@@ -58,7 +58,7 @@ pub fn termy_selection_update(t: u64, line: u64, col: u16) -> u32 {
 priv fn selection_update(t: u64, line: u64, col: u16) needs { Shim } fails { Error } {
     let t = attached(t)?
     std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.rows.clear()
+        h.end_loans()
         h.terminal.select_to(engine.search.Point { line, col })
     }
 }
@@ -71,7 +71,7 @@ pub fn termy_selection_clear(t: u64) -> u32 {
 priv fn selection_clear(t: u64) needs { Shim } fails { Error } {
     let t = attached(t)?
     std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.rows.clear()
+        h.end_loans()
         h.terminal.clear_selection()
     }
 }
@@ -139,7 +139,7 @@ priv fn selection_set_word_separators(t: u64, separators: Option<std.ffi.Ptr<u8>
     let separators = utf8(separators, len)?
     let t = attached(t)?
     std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.rows.clear()
+        h.end_loans()
         h.terminal.set_word_separators(separators)
     }
 }

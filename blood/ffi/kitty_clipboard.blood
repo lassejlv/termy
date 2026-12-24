@@ -34,11 +34,14 @@ pub struct TermyClipboardMimeRead {
     name: TermyStr,
 }
 
-/// What C borrows from: the write taken last and the joined lists.
+/// What C borrows from: the write taken last, its joined aliases and its strings, until the next
+/// one is taken; and the strings of the read that waits, which a caller may ask for again.
 pub struct Held {
     write: Option<engine.terminal.ClipboardWrite> = .None,
     aliases: Vec<str> = [],
+    write_lent: Lent = Lent {},
     mimes: str = "",
+    read_lent: Lent = Lent {},
 }
 
 priv fn location(l: engine.input.ClipboardLocation) -> u32 {
@@ -49,9 +52,9 @@ priv fn location(l: engine.input.ClipboardLocation) -> u32 {
 }
 
 /// The password and name of a request, or two NULLs.
-priv fn credential_of(c: Option<engine.terminal.ClipboardCredential>) -> (TermyStr, TermyStr) needs { Shim, std.Unsafe } {
+priv fn credential_of(c: Option<engine.terminal.ClipboardCredential>, mut lent: Lent) -> (TermyStr, TermyStr) needs { Shim, std.Unsafe } {
     match c {
-        .Some(c) => (TermyStr.of(.Some(c.password)), TermyStr.of(.Some(c.name))),
+        .Some(c) => (lent.text(c.password), lent.text(c.name)),
         .None => (NO_STR, NO_STR),
     }
 }
@@ -80,12 +83,13 @@ priv fn terminal_take_clipboard_write(t: u64, out: Option<std.ffi.MutPtr<TermyCl
 }
 
 priv fn TermyTerminal.take_write(mut h: TermyTerminal) -> Option<TermyClipboardWrite> needs { Shim, std.Unsafe } {
-    h.rows.clear()
+    h.end_loans()
     let .Some(taken) = h.terminal.take_clipboard_write() else { return .None }
     h.clipboard.aliases = [std.text.join(a.1, " ") for a in taken.aliases]
+    h.clipboard.write_lent.clear()
     h.clipboard.write = .Some(move taken)
     let .Some(w) = h.clipboard.write else { return .None }
-    let (password, name) = credential_of(w.credential)
+    let (password, name) = credential_of(w.credential, mut h.clipboard.write_lent)
     .Some(TermyClipboardWrite {
         location: location(w.location),
         item_count: w.items.len(),
@@ -102,15 +106,15 @@ pub fn termy_terminal_clipboard_write_item(t: u64, index: u64, out: Option<std.f
 
 priv fn terminal_clipboard_write_item(t: u64, index: u64, out: Option<std.ffi.MutPtr<TermyClipboardItem>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = handle(t)?
-    let item = std.hot.with_box<TermyTerminal, Option<TermyClipboardItem>>(t) { h => write_item(h.clipboard, index) }
+    let item = std.hot.with_box_mut<TermyTerminal, Option<TermyClipboardItem>>(t) { mut h => h.clipboard.item(index) }
     write(out, item ?? fail Error.not_found())?
 }
 
-priv fn write_item(held: Held, index: u64) -> Option<TermyClipboardItem> needs { Shim, std.Unsafe } {
+priv fn Held.item(mut held: Held, index: u64) -> Option<TermyClipboardItem> needs { Shim, std.Unsafe } {
     let .Some(w) = held.write else { return .None }
     if index >= w.items.len() { return .None }
     .Some(TermyClipboardItem {
-        mime: TermyStr.of(.Some(w.items[index].0)),
+        mime: held.write_lent.text(w.items[index].0),
         data: bytes_ptr(w.items[index].1),
         len: w.items[index].1.len(),
     })
@@ -123,16 +127,16 @@ pub fn termy_terminal_clipboard_write_alias(t: u64, index: u64, target: Option<s
 
 priv fn terminal_clipboard_write_alias(t: u64, index: u64, target: Option<std.ffi.MutPtr<TermyStr>>, aliases: Option<std.ffi.MutPtr<TermyStr>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = handle(t)?
-    let alias = std.hot.with_box<TermyTerminal, Option<(TermyStr, TermyStr)>>(t) { h => write_alias(h.clipboard, index) }
+    let alias = std.hot.with_box_mut<TermyTerminal, Option<(TermyStr, TermyStr)>>(t) { mut h => h.clipboard.alias(index) }
     let (mime, joined) = alias ?? fail Error.not_found()
     write(target, mime)?
     write(aliases, joined)?
 }
 
-priv fn write_alias(held: Held, index: u64) -> Option<(TermyStr, TermyStr)> needs { Shim, std.Unsafe } {
+priv fn Held.alias(mut held: Held, index: u64) -> Option<(TermyStr, TermyStr)> needs { Shim, std.Unsafe } {
     let .Some(w) = held.write else { return .None }
     if index >= w.aliases.len() { return .None }
-    .Some((TermyStr.of(.Some(w.aliases[index].0)), TermyStr.of(.Some(held.aliases[index]))))
+    .Some((held.write_lent.text(w.aliases[index].0), held.write_lent.text(held.aliases[index])))
 }
 
 @export("termy_terminal_pending_clipboard_mime_read")
@@ -149,16 +153,19 @@ priv fn terminal_pending_clipboard_mime_read(t: u64, out: Option<std.ffi.MutPtr<
 priv fn TermyTerminal.pending_mime_read(mut h: TermyTerminal) -> Option<TermyClipboardMimeRead> needs { Shim, std.Unsafe } {
     let .Some(joined) = pending_mimes(h.terminal) else { return .None }
     // A caller can query the same pending read again while borrowing its MIME list.
-    if h.clipboard.mimes != joined { h.clipboard.mimes = move joined }
+    if h.clipboard.mimes != joined {
+        h.clipboard.mimes = move joined
+        h.clipboard.read_lent.clear()
+    }
     let .Some(read) = h.terminal.pending_clipboard_mime_read() else { return .None }
     // These point into the engine's pending read, which lives until it is answered.
-    let (password, name) = credential_of(read.credential)
+    let (password, name) = credential_of(read.credential, mut h.clipboard.read_lent)
     let list_types = read.mimes is .None
     .Some(TermyClipboardMimeRead {
         location: location(read.location),
         list_types,
         ask: read.ask,
-        mimes: if list_types { NO_STR } else { TermyStr.of(.Some(h.clipboard.mimes)) },
+        mimes: if list_types { NO_STR } else { h.clipboard.read_lent.text(h.clipboard.mimes) },
         password,
         name,
     })
@@ -180,7 +187,8 @@ priv fn terminal_answer_clipboard_types(t: u64, types: Option<std.ffi.Ptr<TermyS
     let types = strs(types, count)?
     let t = attached(t)?
     std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
-        h.rows.clear()
+        h.end_loans()
+        h.clipboard.read_lent.clear()
         h.terminal.answer_clipboard_types(types)
     }
 }
@@ -205,7 +213,8 @@ priv fn terminal_answer_clipboard_data(t: u64, items: Option<std.ffi.Ptr<TermyCl
     for i in 0..copies.len() { pairs.push(borrowed(copies[i])) }
     let t = attached(t)?
     std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
-        h.rows.clear()
+        h.end_loans()
+        h.clipboard.read_lent.clear()
         h.terminal.answer_clipboard_data(pairs)
     }
 }
@@ -227,7 +236,8 @@ priv fn terminal_refuse_clipboard_mime_read(t: u64, error: u32) -> bool needs { 
         else { return false }
     let t = attached(t)?
     std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
-        h.rows.clear()
+        h.end_loans()
+        h.clipboard.read_lent.clear()
         h.terminal.refuse_clipboard_mime_read(error)
     }
 }
@@ -246,7 +256,7 @@ priv fn terminal_paste_event(t: u64, loc: u32, types: Option<std.ffi.Ptr<TermySt
     let types = strs(types, count)?
     let t = attached(t)?
     std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
-        h.rows.clear()
+        h.end_loans()
         h.terminal.paste_event(loc, types)
     }
 }

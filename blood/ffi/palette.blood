@@ -61,7 +61,7 @@ priv fn terminal_set_palette(t: u64, palette: Option<std.ffi.Ptr<TermyPalette>>)
     let palette = read(palette)?.to_engine()
     let t = attached(t)?
     std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.rows.clear()
+        h.end_loans()
         h.terminal.set_palette(palette)
     }
 }

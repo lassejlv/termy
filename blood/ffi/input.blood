@@ -480,7 +480,7 @@ pub fn termy_terminal_unlock_user_defined_keys(t: u64, clear: bool) -> u32 {
 priv fn terminal_unlock_user_defined_keys(t: u64, clear: bool) needs { Shim } fails { Error } {
     let t = attached(t)?
     std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.rows.clear()
+        h.end_loans()
         h.terminal.unlock_user_defined_keys(clear)
     }
 }
@@ -508,7 +508,7 @@ priv fn terminal_mouse_highlight(t: u64, ev: Option<std.ffi.Ptr<TermyMouseEvent>
     let ev = read(ev)?.to_engine()?
     let t = attached(t)?
     std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
-        h.rows.clear()
+        h.end_loans()
         h.terminal.mouse_highlight(ev)
     }
 }
@@ -524,7 +524,7 @@ priv fn terminal_locator_event(t: u64, ev: Option<std.ffi.Ptr<TermyMouseEvent>>)
     let ev = read(ev)?.to_engine()?
     let t = attached(t)?
     std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
-        h.rows.clear()
+        h.end_loans()
         h.terminal.locator_event(ev)
     }
 }

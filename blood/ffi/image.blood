@@ -10,7 +10,7 @@ pub fn termy_terminal_set_regis_reports(t: u64, enabled: bool) -> u32 {
 priv fn terminal_set_regis_reports(t: u64, enabled: bool) needs { Shim } fails { Error } {
     let t = attached(t)?
     std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.rows.clear()
+        h.end_loans()
         h.terminal.set_regis_reports(enabled)
     }
 }
@@ -116,7 +116,7 @@ pub fn termy_image_animate(t: u64, now_ms: u64, wake_after_ms: Option<std.ffi.Mu
 priv fn image_animate(t: u64, now_ms: u64, wake_after_ms: Option<std.ffi.MutPtr<u64>>) -> bool needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
     let next = std.hot.with_box_mut<TermyTerminal, Option<u64>>(t) { mut h =>
-        h.rows.clear()
+        h.end_loans()
         h.terminal.animate_images(now_ms)
     }
     let .Some(ms) = next else { return false }

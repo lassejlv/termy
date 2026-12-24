@@ -94,7 +94,7 @@ priv fn TermyTerminal.lend_row(mut h: TermyTerminal, y: u16) -> Option<TermyRow>
         }
         if out.len == 0 { return .Some(out) }
         if row.own.is_empty() {
-            out.cells = Shim.cells(row.cells()) ?? out.cells
+            out.cells = std.ffi.Ptr.from_raw(Shim.cells(row.cells()))
             return .Some(out)
         }
         unpacked = row.own.clone()
@@ -103,11 +103,11 @@ priv fn TermyTerminal.lend_row(mut h: TermyTerminal, y: u16) -> Option<TermyRow>
     }
     for held in h.rows {
         if held.0 == y {
-            out.cells = Shim.cells(held.1) ?? out.cells
+            out.cells = std.ffi.Ptr.from_raw(Shim.cells(held.1))
             return .Some(out)
         }
     }
-    out.cells = Shim.cells(unpacked) ?? out.cells
+    out.cells = std.ffi.Ptr.from_raw(Shim.cells(unpacked))
     h.rows.push((y, move unpacked))
     .Some(out)
 }
@@ -161,13 +161,13 @@ pub fn termy_terminal_grapheme(t: u64, cell: u64, ptr: Option<std.ffi.MutPtr<std
 
 priv fn terminal_grapheme(t: u64, cell: u64, ptr: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let r = std.hot.with_box<TermyTerminal, Result<(), Error>>(t, { h => try grapheme_out(h.terminal, engine.cell.Cell.from_bits(cell), ptr, len) })
+    let r = std.hot.with_box_mut<TermyTerminal, Result<(), Error>>(t) { mut h => try grapheme_out(h.terminal, mut h.lent, engine.cell.Cell.from_bits(cell), ptr, len) }
     r?
 }
 
-priv fn grapheme_out(t: engine.terminal.Terminal, cell: engine.cell.Cell, ptr: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+priv fn grapheme_out(t: engine.terminal.Terminal, mut lent: Lent, cell: engine.cell.Cell, ptr: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
     let .Some(cluster) = t.grapheme(cell) else { fail Error.not_found() }
-    write_str(.Some(cluster), ptr, len)?
+    write_str(lent.text(cluster), ptr, len)?
 }
 
 @export("termy_terminal_hyperlink")
@@ -177,14 +177,14 @@ pub fn termy_terminal_hyperlink(t: u64, cell: u64, uri: Option<std.ffi.MutPtr<st
 
 priv fn terminal_hyperlink(t: u64, cell: u64, uri: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, uri_len: Option<std.ffi.MutPtr<u64>>, id: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, id_len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let r = std.hot.with_box<TermyTerminal, Result<(), Error>>(t, { h => try hyperlink_out(h.terminal, engine.cell.Cell.from_bits(cell), uri, uri_len, id, id_len) })
+    let r = std.hot.with_box_mut<TermyTerminal, Result<(), Error>>(t) { mut h => try hyperlink_out(h.terminal, mut h.lent, engine.cell.Cell.from_bits(cell), uri, uri_len, id, id_len) }
     r?
 }
 
-priv fn hyperlink_out(t: engine.terminal.Terminal, cell: engine.cell.Cell, uri: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, uri_len: Option<std.ffi.MutPtr<u64>>, id: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, id_len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+priv fn hyperlink_out(t: engine.terminal.Terminal, mut lent: Lent, cell: engine.cell.Cell, uri: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, uri_len: Option<std.ffi.MutPtr<u64>>, id: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, id_len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
     let .Some(link) = t.hyperlink(cell) else { fail Error.not_found() }
-    write_str(.Some(link.uri()), uri, uri_len)?
-    write_str(link.id(), id, id_len)?
+    write_str(lent.text(link.uri()), uri, uri_len)?
+    write_str(lent.opt(link.id()), id, id_len)?
 }
 
 /// Collects a row as style runs, writing what fits and counting what is needed.
@@ -312,7 +312,7 @@ pub fn termy_terminal_clear_damage(t: u64) -> u32 {
 priv fn terminal_clear_damage(t: u64) needs { Shim } fails { Error } {
     let t = attached(t)?
     std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.rows.clear()
+        h.end_loans()
         h.terminal.clear_damage()
     }
 }

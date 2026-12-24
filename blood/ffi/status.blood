@@ -61,20 +61,20 @@ pub fn termy_terminal_status_record(t: u64, index: u64, out: Option<std.ffi.MutP
 
 priv fn terminal_status_record(t: u64, index: u64, out: Option<std.ffi.MutPtr<TermyStatusRecord>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let record = std.hot.with_box<TermyTerminal, Option<TermyStatusRecord>>(t, { h => record_at(h.terminal.program_status(), index) })
+    let record = std.hot.with_box_mut<TermyTerminal, Option<TermyStatusRecord>>(t) { mut h => record_at(h.terminal.program_status(), mut h.lent, index) }
     write(out, record ?? fail Error.not_found())?
 }
 
-priv fn record_at(status: engine.terminal.ProgramStatus, index: u64) -> Option<TermyStatusRecord> needs { Shim, std.Unsafe } {
+priv fn record_at(status: engine.terminal.ProgramStatus, mut lent: Lent, index: u64) -> Option<TermyStatusRecord> needs { Shim, std.Unsafe } {
     if index >= status.records().len() { return .None }
-    .Some(record_of(status, status.records()[index]))
+    .Some(record_of(status, status.records()[index], mut lent))
 }
 
-priv fn record_of(status: engine.terminal.ProgramStatus, record: engine.terminal.StatusRecord) -> TermyStatusRecord needs { Shim, std.Unsafe } {
-    let id = TermyStr.of(.Some(record.id()))
-    let app = TermyStr.of(status.app(record))
-    let title = TermyStr.of(record.title())
-    let msg = TermyStr.of(record.msg())
+priv fn record_of(status: engine.terminal.ProgramStatus, record: engine.terminal.StatusRecord, mut lent: Lent) -> TermyStatusRecord needs { Shim, std.Unsafe } {
+    let id = lent.text(record.id())
+    let app = lent.opt(status.app(record))
+    let title = lent.opt(record.title())
+    let msg = lent.opt(record.msg())
     TermyStatusRecord {
         id: id.ptr,
         id_len: id.len,
@@ -111,7 +111,7 @@ pub fn termy_terminal_program_exited(t: u64) -> u32 {
 priv fn terminal_program_exited(t: u64) needs { Shim } fails { Error } {
     let t = attached(t)?
     std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.rows.clear()
+        h.end_loans()
         h.terminal.program_exited()
     }
 }
@@ -142,7 +142,10 @@ pub fn termy_terminal_pointer_shape(t: u64, name: Option<std.ffi.MutPtr<std.ffi.
 priv fn terminal_pointer_shape(t: u64, name: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
     let shape = std.hot.with_box<TermyTerminal, Option<engine.terminal.PointerShape>>(t, { h => h.terminal.pointer_shape() })
-    if shape is .Some(shape) { write_str(.Some(shape.name()), name, len)? } else { write_str(.None, name, len)? }
+    let r = std.hot.with_box_mut<TermyTerminal, Result<(), Error>>(t) { mut h =>
+        try write_str(if shape is .Some(shape) { h.lent.text(shape.name()) } else { NO_STR }, name, len)
+    }
+    r?
 }
 
 @export("termy_terminal_pointer_hide")

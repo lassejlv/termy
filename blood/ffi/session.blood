@@ -188,7 +188,7 @@ priv fn lend(lent: u64, mut terminal: engine.terminal.Terminal, f: std.ffi.CFn<f
 
 priv fn trade(lent: u64, mut terminal: engine.terminal.Terminal, backing: Backing) {
     std.hot.with_box_mut<TermyTerminal, ()>(lent) { mut h =>
-        h.rows.clear()
+        h.end_loans()
         h.backing = backing
         std.mem.swap(mut h.terminal, mut terminal)
     }

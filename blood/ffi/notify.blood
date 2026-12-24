@@ -16,16 +16,6 @@ pub struct TermyStr { ptr: std.ffi.Ptr<u8>, len: u64 }
 
 pub const NO_STR: TermyStr = TermyStr { ptr: std.ffi.Ptr.null(), len: 0 }
 
-pub fn TermyStr.of(s: Option<view str>) -> TermyStr needs { Shim, std.Unsafe } {
-    match s {
-        .Some(s) => TermyStr { ptr: str_ptr(s), len: s.len() },
-        .None => NO_STR,
-    }
-}
-
-/// `.None` for an empty string.
-pub fn TermyStr.some(s: str) -> TermyStr needs { Shim, std.Unsafe } { if s.is_empty() { NO_STR } else { TermyStr.of(.Some(s)) } }
-
 @repr(C)
 @derive(Copy)
 pub struct TermyDesktopNotification {
@@ -60,24 +50,24 @@ pub fn termy_terminal_event_notification(t: u64, out: Option<std.ffi.MutPtr<Term
 
 priv fn terminal_event_notification(t: u64, out: Option<std.ffi.MutPtr<TermyDesktopNotification>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = handle(t)?
-    let found = std.hot.with_box<TermyTerminal, Option<TermyDesktopNotification>>(t) { h => notification_of(h) }
+    let found = std.hot.with_box_mut<TermyTerminal, Option<TermyDesktopNotification>>(t) { mut h => h.notification() }
     write(out, found ?? fail Error.not_found())?
 }
 
-priv fn notification_of(h: TermyTerminal) -> Option<TermyDesktopNotification> needs { Shim, std.Unsafe } {
+priv fn TermyTerminal.notification(mut h: TermyTerminal) -> Option<TermyDesktopNotification> needs { Shim, std.Unsafe } {
     let .Some(.DesktopNotification(boxed)) = h.event else { return .None }
     let n = boxed.view()
     let .Some(joined) = h.joined else { return .None }
     .Some(TermyDesktopNotification {
-        id: TermyStr.of(engine.terminal.opt_view(n.id)),
-        title: TermyStr.of(.Some(n.title)),
-        body: TermyStr.of(.Some(n.body)),
-        app_name: TermyStr.of(engine.terminal.opt_view(n.app_name)),
-        types: TermyStr.some(joined.types),
-        icon_names: TermyStr.some(joined.icon_names),
-        icon_id: TermyStr.of(engine.terminal.opt_view(n.icon_id)),
-        buttons: TermyStr.some(joined.buttons),
-        sound: TermyStr.of(engine.terminal.opt_view(n.sound)),
+        id: h.event_lent.opt(engine.terminal.opt_view(n.id)),
+        title: h.event_lent.text(n.title),
+        body: h.event_lent.text(n.body),
+        app_name: h.event_lent.opt(engine.terminal.opt_view(n.app_name)),
+        types: h.event_lent.some(joined.types),
+        icon_names: h.event_lent.some(joined.icon_names),
+        icon_id: h.event_lent.opt(engine.terminal.opt_view(n.icon_id)),
+        buttons: h.event_lent.some(joined.buttons),
+        sound: h.event_lent.opt(engine.terminal.opt_view(n.sound)),
         urgency: match n.urgency {
             .Low => TERMY_URGENCY_LOW,
             .Normal => TERMY_URGENCY_NORMAL,
@@ -105,7 +95,7 @@ priv fn terminal_notification_activated(t: u64, id: Option<std.ffi.Ptr<u8>>, id_
     let button: Option<u16> = if button > 0 && button <= 0xffff { .Some(button.to_u16()) } else { .None }
     let t = attached(t)?
     std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.rows.clear()
+        h.end_loans()
         h.terminal.notification_activated(id, button)
     }
 }
@@ -119,7 +109,7 @@ priv fn terminal_notification_closed(t: u64, id: Option<std.ffi.Ptr<u8>>, id_len
     let id = utf8(id, id_len)?
     let t = attached(t)?
     std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.rows.clear()
+        h.end_loans()
         h.terminal.notification_closed(id, untracked)
     }
 }
@@ -136,7 +126,7 @@ priv fn terminal_answer_notifications_alive(t: u64, query_id: Option<std.ffi.Ptr
     for id in move alive.split(",") { if !id.is_empty() { ids.push(move id) } }
     let t = attached(t)?
     std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
-        h.rows.clear()
+        h.end_loans()
         h.terminal.answer_notifications_alive(query_id, ids)
     }
 }

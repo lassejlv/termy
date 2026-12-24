@@ -24,8 +24,8 @@ pub extern service Shim {
     fn strlen(s: std.ffi.Ptr<u8>) -> u64 = "termy_ffi_strlen";
     fn copy_in(mut dst: [u8], src: std.ffi.Ptr<u8>) = "termy_ffi_copy_in";
     fn copy_out(dst: std.ffi.MutPtr<u8>, src: [u8]) = "termy_ffi_copy_out";
-    fn ptr(bytes: [u8]) -> Option<std.ffi.Ptr<u8>> = "termy_ffi_ptr";
-    fn cells(cells: [engine.cell.Cell]) -> Option<std.ffi.Ptr<TermyCell>> = "termy_ffi_cells_ptr";
+    fn ptr(bytes: [u8]) -> u64 = "termy_ffi_ptr";
+    fn cells(cells: [engine.cell.Cell]) -> u64 = "termy_ffi_cells_ptr";
     fn set_error(message: [u8]) = "termy_ffi_set_error";
     fn last_error() -> Option<std.ffi.Ptr<u8>> = "termy_ffi_last_error";
     fn lock() = "termy_ffi_lock";
@@ -117,20 +117,61 @@ pub fn copy_out(src: [u8], buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Optio
     Shim.copy_out(buf, src)
 }
 
-/// The address of a string the engine owns, never null: an empty string gives a pointer that may
-/// dangle, as an empty `str`'s does in Rust.
-pub fn str_ptr(s: str) -> std.ffi.Ptr<u8> needs { Shim, std.Unsafe } { bytes_ptr(s) }
+/// The address of bytes on the heap, never null: an empty slice gives a pointer that dangles, as
+/// an empty slice's does in Rust. For a `Vec` the engine owns; a `str` goes through [`Lent`].
+pub fn bytes_ptr(b: [u8]) -> std.ffi.Ptr<u8> needs { Shim, std.Unsafe } {
+    if b.is_empty() { std.ffi.Ptr.from_raw(1) } else { std.ffi.Ptr.from_raw(Shim.ptr(b)) }
+}
 
-pub fn bytes_ptr(b: [u8]) -> std.ffi.Ptr<u8> needs { Shim, std.Unsafe } { Shim.ptr(b) ?? std.ffi.Ptr.from_raw(1) }
+/// Longest `str` that is stored inside its 24 bytes instead of on the heap.
+const INLINE_STR: u64 = 23
 
-/// Borrowed string out-params: `*ptr` and `*len`, or NULL and 0 for `.None`.
-pub fn write_str(s: Option<view str>, ptr: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+/// Strings lent to C. A short `str` has no address of its own: its bytes travel with the value, so
+/// a pointer to them can point into a stack frame. Those are kept on the heap here, one for each
+/// text, so asking twice gives the same pointer; a longer one is lent where it is. `clear` ends the
+/// loans.
+@derive(Default)
+pub struct Lent { texts: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new() }
+
+pub fn Lent.clear(mut l: Lent) { if !l.texts.is_empty() { l.texts.clear() } }
+
+/// Makes `s` ready for [`Lent.find`].
+pub fn Lent.add(mut l: Lent, s: view str) {
+    if s.is_empty() || s.len() > INLINE_STR || l.texts.contains(s) { return }
+    let copy: Vec<u8> = Vec.with_capacity(s.len())
+    copy.push_str(s)
+    l.texts.insert(s.to_owned(), move copy)
+}
+
+/// A string [`Lent.add`] has seen, never NULL. An empty one gives a pointer that dangles.
+pub fn Lent.find(l: Lent, s: view str) -> TermyStr needs { Shim, std.Unsafe } {
+    if l.texts.get_view(s) is .Some(copy) { return TermyStr { ptr: bytes_ptr(copy.view_of()), len: s.len() } }
+    assert s.is_empty() || s.len() > INLINE_STR
+    TermyStr { ptr: bytes_ptr(s), len: s.len() }
+}
+
+pub fn Lent.text(mut l: Lent, s: view str) -> TermyStr needs { Shim, std.Unsafe } {
+    l.add(s)
+    l.find(s)
+}
+
+/// NULL for `.None`.
+pub fn Lent.opt(mut l: Lent, s: Option<view str>) -> TermyStr needs { Shim, std.Unsafe } {
+    match s {
+        .Some(s) => l.text(s),
+        .None => NO_STR,
+    }
+}
+
+/// NULL for an empty string.
+pub fn Lent.some(mut l: Lent, s: view str) -> TermyStr needs { Shim, std.Unsafe } { if s.is_empty() { NO_STR } else { l.text(s) } }
+
+/// Borrowed string out-params: `*ptr` and `*len`.
+pub fn write_str(s: TermyStr, ptr: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { std.Unsafe } fails { Error } {
     let .Some(ptr) = ptr else { fail Error.null() }
     let .Some(len) = len else { fail Error.null() }
-    match s {
-        .Some(s) => { ptr.write(str_ptr(s)); len.write(s.len()) }
-        .None => { ptr.write(std.ffi.Ptr.null()); len.write(0) }
-    }
+    ptr.write(s.ptr)
+    len.write(s.len)
 }
 
 /// A handle several threads may use: a second owner of what its box holds, so the box is open only

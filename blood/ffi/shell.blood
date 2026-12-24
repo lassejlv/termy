@@ -90,7 +90,7 @@ pub fn termy_terminal_command_line(t: u64, text: Option<std.ffi.MutPtr<std.ffi.P
 
 priv fn terminal_command_line(t: u64, text: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let r = std.hot.with_box<TermyTerminal, Result<(), Error>>(t, { h => try write_str(h.terminal.command_line(), text, len) })
+    let r = std.hot.with_box_mut<TermyTerminal, Result<(), Error>>(t) { mut h => try write_str(h.lent.opt(h.terminal.command_line()), text, len) }
     r?
 }
 
@@ -104,7 +104,7 @@ pub fn termy_terminal_click_prompt(t: u64, line: u64, col: u16) -> bool {
 priv fn terminal_click_prompt(t: u64, line: u64, col: u16) -> bool needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
     std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
-        h.rows.clear()
+        h.end_loans()
         h.terminal.click_prompt(line, col)
     }
 }
@@ -117,13 +117,13 @@ pub fn termy_terminal_user_var(t: u64, name: Option<std.ffi.Ptr<u8>>, name_len: 
 priv fn terminal_user_var(t: u64, name: Option<std.ffi.Ptr<u8>>, name_len: u64, value: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
     let name = utf8(name, name_len)?
     let t = attached(t)?
-    let r = std.hot.with_box<TermyTerminal, Result<(), Error>>(t, { h => try user_var_out(h.terminal, name, value, len) })
+    let r = std.hot.with_box_mut<TermyTerminal, Result<(), Error>>(t) { mut h => try user_var_out(h.terminal, mut h.lent, name, value, len) }
     r?
 }
 
-priv fn user_var_out(t: engine.terminal.Terminal, name: str, value: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+priv fn user_var_out(t: engine.terminal.Terminal, mut lent: Lent, name: str, value: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
     let .Some(found) = t.user_var(name) else { fail Error.not_found() }
-    write_str(.Some(found), value, len)?
+    write_str(lent.text(found), value, len)?
 }
 
 @export("termy_terminal_badge")
@@ -133,12 +133,8 @@ pub fn termy_terminal_badge(t: u64, text: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>
 
 priv fn terminal_badge(t: u64, text: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let r = std.hot.with_box<TermyTerminal, Result<(), Error>>(t, { h => try badge_out(h.terminal.badge(), text, len) })
+    let r = std.hot.with_box_mut<TermyTerminal, Result<(), Error>>(t) { mut h => try write_str(h.lent.some(h.terminal.badge()), text, len) }
     r?
-}
-
-priv fn badge_out(badge: str, text: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
-    if badge.is_empty() { write_str(.None, text, len)? } else { write_str(.Some(badge), text, len)? }
 }
 
 /// The order of `engine.terminal.ContextKind`.
@@ -184,25 +180,25 @@ pub fn termy_terminal_context(t: u64, index: u64, out: Option<std.ffi.MutPtr<Ter
 
 priv fn terminal_context(t: u64, index: u64, out: Option<std.ffi.MutPtr<TermyContext>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let context = std.hot.with_box<TermyTerminal, Option<TermyContext>>(t, { h => context_of(h.terminal, index) })
+    let context = std.hot.with_box_mut<TermyTerminal, Option<TermyContext>>(t) { mut h => context_of(h.terminal, mut h.lent, index) }
     write(out, context ?? fail Error.not_found())?
 }
 
-priv fn context_of(t: engine.terminal.Terminal, index: u64) -> Option<TermyContext> needs { Shim, std.Unsafe } {
+priv fn context_of(t: engine.terminal.Terminal, mut lent: Lent, index: u64) -> Option<TermyContext> needs { Shim, std.Unsafe } {
     if index >= t.contexts().len() { return .None }
-    .Some(lend_context(t.contexts()[index]))
+    .Some(lend_context(t.contexts()[index], mut lent))
 }
 
-priv fn lend_context(c: engine.terminal.Context) -> TermyContext needs { Shim, std.Unsafe } {
+priv fn lend_context(c: engine.terminal.Context, mut lent: Lent) -> TermyContext needs { Shim, std.Unsafe } {
     TermyContext {
-        id: TermyStr.some(c.id),
+        id: lent.some(c.id),
         kind: std.arena.Ordinal.index(c.kind).to_u32(),
-        user: TermyStr.some(c.user),
-        hostname: TermyStr.some(c.hostname),
-        cwd: TermyStr.some(c.cwd),
-        cmdline: TermyStr.some(c.cmdline),
-        target_user: TermyStr.some(c.target_user),
-        target_host: TermyStr.some(c.target_host),
-        name: TermyStr.some(c.name),
+        user: lent.some(c.user),
+        hostname: lent.some(c.hostname),
+        cwd: lent.some(c.cwd),
+        cmdline: lent.some(c.cmdline),
+        target_user: lent.some(c.target_user),
+        target_host: lent.some(c.target_host),
+        name: lent.some(c.name),
     }
 }

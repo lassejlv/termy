@@ -74,6 +74,6 @@ pub fn termy_terminal_cwd(t: u64, ptr: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, 
 
 priv fn terminal_cwd(t: u64, ptr: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
-    let r = std.hot.with_box<TermyTerminal, Result<(), Error>>(t, { h => try write_str(h.terminal.cwd(), ptr, len) })
+    let r = std.hot.with_box_mut<TermyTerminal, Result<(), Error>>(t) { mut h => try write_str(h.lent.opt(h.terminal.cwd()), ptr, len) }
     r?
 }

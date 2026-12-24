@@ -520,3 +520,32 @@ test "special color modes and tab color" {
         C.terminal_free(t)
     }
 }
+
+/// Not in the Rust tests: a short `str` is stored inside its value, so lending it as it is would
+/// give C the address of a stack frame.
+test "short strings stay readable until the next change" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let t = new(20, 3)
+        feed(t, b"\x1b]2;hi\x07\x1b]1;ic\x07\x1b]7;file://h/d\x07\x1b]7501;state=working:id=a:app=x\x1b\\")
+        let len = out<u64>()
+        let .Some(title) = C.terminal_title(t, .Some(len)) else { assert false; return }
+        let .Some(icon) = C.terminal_icon_name(t, .Some(len)) else { assert false; return }
+        let cwd = out<std.ffi.Ptr<u8>>()
+        assert C.terminal_cwd(t, .Some(cwd), .Some(len)) == ffi.TERMY_OK
+        let record = out<ffi.TermyStatusRecord>()
+        assert C.terminal_status_record(t, 0, .Some(record)) == ffi.TERMY_OK
+        assert screen(t) == ""
+        let .Some(again) = C.terminal_title(t, .Some(len)) else { assert false; return }
+        assert title.raw() == again.raw()
+        assert (text(title, 2), text(icon, 2), text(cwd.read(), 2)) == ("hi", "ic", "/d")
+        assert (text(record.read().id, 1), text(record.read().app, 1)) == ("a", "x")
+
+        // An event's strings outlive changes of the screen, until the next event.
+        let first = next(t)
+        feed(t, b"\x1b]2;other\x07\x1b]7;file://h/other\x07")
+        assert screen(t) == ""
+        assert (first.kind, data(first)) == (ffi.TERMY_EVENT_TITLE, "hi")
+        C.terminal_free(t)
+    }
+}

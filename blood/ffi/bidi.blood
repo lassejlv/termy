@@ -12,7 +12,7 @@ pub fn termy_terminal_visual_row(t: u64, y: u16, logical: Option<std.ffi.MutPtr<
 priv fn terminal_visual_row(t: u64, y: u16, logical: Option<std.ffi.MutPtr<u16>>, flags: Option<std.ffi.MutPtr<u8>>, cap: u64, rtl_paragraph: Option<std.ffi.MutPtr<bool>>) needs { Shim, std.Unsafe } fails { Error } {
     let t = attached(t)?
     let r = std.hot.with_box_mut<TermyTerminal, Result<(), Error>>(t) { mut h =>
-        h.rows.clear()
+        h.end_loans()
         try visual_row(mut h.terminal, y, logical, flags, cap, rtl_paragraph)
     }
     r?

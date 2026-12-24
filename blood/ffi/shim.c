@@ -27,9 +27,10 @@ void termy_ffi_copy_out(uint8_t *dst, const uint8_t *src, size_t len) {
   if (len) memcpy(dst, src, len);
 }
 
-/* The address of a slice the engine owns, for a borrowed pointer. */
-const void *termy_ffi_ptr(const uint8_t *p, size_t len) { return len ? p : NULL; }
-const void *termy_ffi_cells_ptr(const uint64_t *p, size_t len) { return len ? p : NULL; }
+/* The address of a slice the engine owns, for a borrowed pointer. As a number: the compiler takes
+ * a pointer it returned for a view of the slice. */
+uint64_t termy_ffi_ptr(const uint8_t *p, size_t len) { return len ? (uintptr_t)p : 0; }
+uint64_t termy_ffi_cells_ptr(const uint64_t *p, size_t len) { return len ? (uintptr_t)p : 0; }
 
 static _Thread_local char *last_error;
 
