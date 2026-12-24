@@ -138,6 +138,9 @@ priv fn Grid.rewrapped(g: Grid, cols: u16, mut cursor: (u16, u16), mut anchors: 
     // The cursor's line is below `end`, so the loop has placed it.
     let (new_line, new_col) = new_cursor
     let rows = g.rows.to_u64()
+    // On the padding before a wide character that is gone, it lands after a full last line. Rust
+    // leaves the cursor below the screen there, and the next character panics.
+    if new_line == out.total { out.new_line() }
     let top = std.num.min(std.num.max(old_top, out.total.saturating_sub(rows)), new_line)
     let first = top.saturating_sub(g.max_history)
     while out.total < top + rows { out.new_line() }

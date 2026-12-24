@@ -24,6 +24,16 @@ test "narrow reflow retains the cursor window and maps discarded anchors" {
     assert anchors == [(-1, 1), (2, 1), (6, 0)]
 }
 
+test "a cursor after a full last line keeps a row of its own" {
+    let t = terminal(5, 2, 10, engine.terminal.DEFAULT_LINK_BUDGET)
+    // The wide character wraps and leaves padding behind; then its row goes and the cursor is on the padding.
+    t.feed("abcd中\x1b[2K\x1b[1;5H")
+    t.resize(2, 2)
+    assert t.cursor().x == 0 && t.cursor().y == 1
+    t.feed("x")
+    assert (line_text(t, 0), line_text(t, 1), line_text(t, 2)) == ("ab", "cd", "x")
+}
+
 struct TestRng { state: u64 }
 
 priv fn TestRng.next(mut r: TestRng) -> u64 {
