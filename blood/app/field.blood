@@ -130,7 +130,7 @@ pub fn view(mut v: ui.View<app.app.Msg>, f: ui.TextField, which: Which, key: str
     let from = left + (if lo == hi { 0.0 } else { v.measure_text(f.value[..lo], font) })
     let to = left + (if lo == hi { 0.0 } else { v.measure_text(f.value[..hi], font) })
     let stops = stops(mut v, f.value, font)
-    let clip = v.style(ui.Style { clip_children: true })
+    let clip = v.style(ui.Style { clip_children: true, cursor: .Some(ui.PointerCursor.Text) })
     v.stack(key, ui.Box { w: ui.Sizing.fixed(look.width), h: ui.Sizing.fixed(h), style: clip }) { mut v =>
         if v.is_read() {
             v.access_text(key, "", ui.AccessText {

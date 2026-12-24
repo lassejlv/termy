@@ -1676,7 +1676,9 @@ static void push_drag_event(MacShell *s, NSEvent *e);
     [super cursorUpdate:event];
 }
 
+// Termy: the first question an assistive client has starts the tree, which comes with the next frame.
 - (NSArray *)accessibilityChildren {
+    if (ui_mac_a11y_asked()) post_wakeup_event();
     BORROW_SHELL(s, self.shellHandle);
     if (!s || !s->a11y) return @[];
     NSArray *kids = (__bridge NSArray *)ui_mac_a11y_root_children(s->a11y);
@@ -1684,6 +1686,7 @@ static void push_drag_event(MacShell *s, NSEvent *e);
 }
 
 - (id)accessibilityFocusedUIElement {
+    if (ui_mac_a11y_asked()) post_wakeup_event();
     {
         BORROW_SHELL(s, self.shellHandle);
         if (s && s->a11y) {
@@ -1695,6 +1698,7 @@ static void push_drag_event(MacShell *s, NSEvent *e);
 }
 
 - (id)accessibilityHitTest:(NSPoint)point {
+    if (ui_mac_a11y_asked()) post_wakeup_event();
     {
         BORROW_SHELL(s, self.shellHandle);
         if (s && s->a11y) {
@@ -2274,6 +2278,7 @@ static void print_percentiles(const char *label, uint64_t *arr, uint32_t n) {
 #include "termy_window.inc"
 #include "termy_menu.inc"
 #include "termy_app.inc"
+#include "termy_a11y.inc"
 
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
     MacShell *s = calloc(1, sizeof(MacShell));
@@ -2359,7 +2364,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
                 return 0;
             }
             s->metal_trace = ui_metal_trace_enabled(s->metal);
-            s->a11y = ui_mac_a11y_create(NULL, on_a11y_action, s);
+            s->a11y = a11y_for(s, nil);
             ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);
             return handle;
         }
@@ -2521,7 +2526,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         }
 
         s->metal_trace = ui_metal_trace_enabled(s->metal);
-        s->a11y = ui_mac_a11y_create((__bridge void *)mv, on_a11y_action, s);
+        s->a11y = a11y_for(s, mv);
         ui_metal_set_icon_ready_cb(s->metal, on_icon_ready, s);
         ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);
 
@@ -4510,6 +4515,8 @@ uint64_t blood_ui_a11y_update(
 ) {
     BORROW_SHELL(s, host);
     if (!s) return 0u;
+    // Termy: the last change of a tree that nobody reads any more is taken and dropped.
+    if (!s->headless && !ui_mac_a11y_is_wanted()) return 1u;
     pthread_mutex_lock(&s->a11y_mu);
     UiMacA11y *a = s->a11y;
     uint64_t ok = 0u;
@@ -4523,8 +4530,6 @@ uint64_t blood_ui_a11y_update(
     return ok;
 }
 
-// Termy: the tree always, as upstream builds it. The text on screen is not in it yet.
-uint64_t blood_ui_a11y_wanted(void) { return UI_A11Y_WANTED_TREE; }
 uint64_t blood_ui_a11y_announce(uint64_t host, const uint8_t *text, uint64_t text_len, uint64_t polite) {
     BORROW_SHELL(s, host);
     if (!s || !text || text_len == 0u) return 0u;
@@ -5091,7 +5096,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
 
     UiMacA11y *old_a11y = NULL;
     pthread_mutex_lock(&s->a11y_mu);
-    UiMacA11y *fresh_a11y = ui_mac_a11y_create(s->headless ? NULL : (__bridge void *)s->metal_view, on_a11y_action, s);
+    UiMacA11y *fresh_a11y = a11y_for(s, s->headless ? nil : s->metal_view);
     if (fresh_a11y) ui_mac_a11y_set_ui_scale(fresh_a11y, s->ui_scale);
     pthread_mutex_lock(&s->mu);
     if (ui_shell_core_is_closing(&s->core) || ui_shell_core_live_active(&s->core)) {

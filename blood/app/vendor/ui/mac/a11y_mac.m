@@ -25,6 +25,8 @@ _Static_assert(sizeof(UiCursorRect) == 16, "UiCursorRect must have no padding");
 
 @class UiA11yStore;
 
+static void a11y_read_on(void);
+
 static NSAccessibilityRole ns_role_for(uint8_t role) {
     switch (role) {
         case UI_A11Y_ROLE_GROUP:       return NSAccessibilityGroupRole;
@@ -39,6 +41,7 @@ static NSAccessibilityRole ns_role_for(uint8_t role) {
         case UI_A11Y_ROLE_SWITCH:      return NSAccessibilityCheckBoxRole;
         case UI_A11Y_ROLE_DIALOG:      return NSAccessibilityGroupRole;
         case UI_A11Y_ROLE_EMBED:       return NSAccessibilityGroupRole;
+        case UI_A11Y_ROLE_TERMINAL:    return NSAccessibilityTextAreaRole; // Termy: as AccessKit's
         default:                       return NSAccessibilityGroupRole;
     }
 }
@@ -83,7 +86,34 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 @property (nonatomic, assign) uint64_t     addedSeq;
 @property (nonatomic, assign) uint8_t      visitState;
 @property (nonatomic, strong) NSMutableArray<UiA11yElement *> *childList;
+// Termy: View.access and its text (termy_a11y_text.inc), and that text as the reader was last told it.
+@property (nonatomic, copy)   NSString    *keyText;
+@property (nonatomic, copy)   NSString    *hintText;
+@property (nonatomic, strong) NSData      *places;
+@property (nonatomic, strong) NSMutableData *starts;
+@property (nonatomic, assign) float        lineH;
+@property (nonatomic, assign) int32_t      caret;
+@property (nonatomic, assign) int32_t      anchor;
+@property (nonatomic, copy)   NSString    *toldText;
+@property (nonatomic, assign) uint32_t     toldLen;
+@property (nonatomic, assign) int32_t      toldCaret;
+@property (nonatomic, assign) int32_t      toldAnchor;
+@property (nonatomic, assign) BOOL         toldFocused;
 - (void)invalidateElement;
+@end
+
+@interface UiA11yElement (TermyText)
+- (BOOL)hasText;
+- (BOOL)isField;
+- (BOOL)isPressable;
+- (void)takeNode:(const UiA11yNode *)n bytes:(const uint8_t *)bytes total:(uint64_t)total value:(NSString *)value;
+- (void)rememberText;
+- (BOOL)textIsUntold;
+- (void)tellText;
+- (NSRange)rangeAtViewPoint:(NSPoint)at;
+- (NSRect)boxForRange:(NSRange)range;
+- (void)focusField;
+- (BOOL)isEditable;
 @end
 
 @interface UiA11yStore : NSObject
@@ -97,10 +127,28 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 @property (nonatomic, strong) NSMutableArray<UiA11yElement *> *order;
 @property (nonatomic, strong) NSMutableArray<UiA11yElement *> *roots;
 @property (nonatomic, strong) NSMutableSet<UiA11yElement *> *textFields;
+// Termy: the field the app gave the keyboard (UI_A11Y_FLAG_FOCUSED), which outranks focusId; the
+// texts that changed since the reader was told, and when that was.
+@property (nonatomic, assign) uint64_t appFocusId;
+@property (nonatomic, assign) UiA11yEditCb editCb;
+@property (nonatomic, assign) UiA11yClickCb clickCb;
+@property (nonatomic, strong) NSMutableSet<UiA11yElement *> *untold;
+@property (nonatomic, assign) uint64_t textToldNs;
+@property (nonatomic, assign) BOOL textDue;
 - (NSRect)viewFrameForElement:(UiA11yElement *)el;
 - (NSRect)screenFrameForElement:(UiA11yElement *)el;
 - (void)emitAction:(uint32_t)action nodeId:(uint64_t)nodeId;
 - (void)rebuildLinks;
+- (NSRect)screenRect:(NSRect)rect;
+- (uint64_t)focusedId;
+@end
+
+@interface UiA11yStore (TermyText)
+- (void)emitEdit:(NSString *)key text:(NSString *)text from:(int32_t)from to:(int32_t)to;
+- (void)clickElement:(UiA11yElement *)el;
+- (void)tellTexts;
+- (void)tellUntold;
+- (void)forgetAll;
 @end
 
 @implementation UiA11yElement
@@ -112,6 +160,10 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
         _store = store;
         _labelText = @"";
         _valueText = @"";
+        _keyText = @"";
+        _hintText = @"";
+        _caret = -1;
+        _anchor = -1;
         _childList = [NSMutableArray array];
     }
     return self;
@@ -122,6 +174,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 }
 
 - (NSAccessibilityRole)accessibilityRole {
+    a11y_read_on(); // Termy
     return ns_role_for(self.roleRaw);
 }
 
@@ -171,6 +224,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
         if ([self.valueText isEqualToString:@"mixed"]) return @2;
         return @0;
     }
+    if (self.hasText) return self.valueText; // Termy: an empty text too
     if (self.valueText.length > 0) {
         if (self.roleRaw == UI_A11Y_ROLE_BUTTON && [self.valueText isEqualToString:self.labelText]) {
             return (self.flagsRaw & UI_A11Y_FLAG_CHECKED) != 0u ? @1 : nil;
@@ -188,6 +242,10 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 - (void)invalidateElement {
     self.store = nil;
     self.flagsRaw = UI_A11Y_FLAG_DISABLED;
+    self.lineH = 0.0f; // Termy: no text either
+    self.places = nil;
+    self.starts = nil;
+    self.toldText = nil;
     [self.childList removeAllObjects];
 }
 
@@ -205,30 +263,12 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 
 - (BOOL)isAccessibilityFocused {
     UiA11yStore *st = self.store;
-    return st != nil && st.focusId == self.nodeId && self.nodeId != 0uLL;
-}
-
-- (NSInteger)accessibilityNumberOfCharacters {
-    return (NSInteger)self.valueText.length;
-}
-
-- (NSRange)accessibilitySelectedTextRange {
-    NSView *view = self.store.hostView;
-    if (self.roleRaw != UI_A11Y_ROLE_TEXT_FIELD || !self.isAccessibilityFocused ||
-        ![view conformsToProtocol:@protocol(NSTextInputClient)]) return NSMakeRange(NSNotFound, 0);
-    NSRange r = [(id<NSTextInputClient>)view selectedRange];
-    // The host value excludes a marked, provisional replacement.
-    if (r.location > self.valueText.length) return NSMakeRange(NSNotFound, 0);
-    return NSMakeRange(r.location, MIN(r.length, self.valueText.length - r.location));
-}
-
-- (NSString *)accessibilitySelectedText {
-    NSRange r = [self accessibilitySelectedTextRange];
-    return r.location == NSNotFound ? nil : [self.valueText substringWithRange:r];
+    return st != nil && st.focusedId == self.nodeId && self.nodeId != 0uLL;
 }
 
 - (void)setAccessibilityFocused:(BOOL)focused {
     if (!focused) return;
+    if (self.isField) { [self focusField]; return; } // Termy
     UiA11yStore *st = self.store;
     if (st) [st emitAction:UI_A11Y_ACT_FOCUS nodeId:self.nodeId];
 }
@@ -267,9 +307,11 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 }
 
 - (BOOL)accessibilityPerformPress {
-    if ((self.flagsRaw & UI_A11Y_FLAG_DISABLED) != 0u) return NO;
     UiA11yStore *st = self.store;
-    if (!st) return NO;
+    if (!st || !self.isPressable) return NO;
+    // Termy: the keyboard for a field, and a click for a button that takes the pointer itself.
+    if (self.isField) { [self focusField]; return YES; }
+    if ((self.flagsRaw & UI_A11Y_FLAG_BY_POINTER) != 0u) { [st clickElement:self]; return YES; }
     [st emitAction:UI_A11Y_ACT_PRESS nodeId:self.nodeId];
     return YES;
 }
@@ -313,6 +355,7 @@ static uint64_t next_update_seq(UiA11yStore *st) {
         _order = [NSMutableArray array];
         _roots = [NSMutableArray array];
         _textFields = [NSMutableSet set];
+        _untold = [NSMutableSet set];
     }
     return self;
 }
@@ -337,7 +380,12 @@ static uint64_t next_update_seq(UiA11yStore *st) {
 }
 
 - (NSRect)screenFrameForElement:(UiA11yElement *)el {
-    NSRect vr = [self viewFrameForElement:el];
+    return [self screenRect:[self viewFrameForElement:el]];
+}
+
+- (uint64_t)focusedId { return self.appFocusId != 0uLL ? self.appFocusId : self.focusId; }
+
+- (NSRect)screenRect:(NSRect)vr {
     NSView *view = self.hostView;
     if (!view || !view.window) return vr;
     NSRect wr = [view convertRect:vr toView:nil];
@@ -414,6 +462,8 @@ static uint64_t next_update_seq(UiA11yStore *st) {
 }
 
 @end
+
+#include "termy_a11y_text.inc"
 
 struct UiMacA11y {
     // Retained UiA11yStore via CFBridgingRetain so no ARC strong pointers sit inside calloc memory.
@@ -539,6 +589,25 @@ UiMacA11y *ui_mac_a11y_create(void *ns_view_or_null, UiA11yActionCb cb, void *ct
     return a;
 }
 
+// Termy: what a reader does to a field, and to a button that takes the pointer itself.
+void ui_mac_a11y_set_hooks(UiMacA11y *a, UiA11yEditCb edit, UiA11yClickCb click) {
+    UiA11yStore *st = store_of(a);
+    st.editCb = edit;
+    st.clickCb = click;
+}
+
+// Termy: nobody reads any more.
+void ui_mac_a11y_clear(UiMacA11y *a) {
+    UiA11yStore *st = store_of(a);
+    if (!st) return;
+    @autoreleasepool {
+        [st forgetAll];
+        NSView *view = st.hostView;
+        if (a->cursor_rect_count > 0u && view.window) [view.window invalidateCursorRectsForView:view];
+        a->cursor_rect_count = 0u;
+    }
+}
+
 void ui_mac_a11y_set_ui_scale(UiMacA11y *a, float ui_scale) {
     UiA11yStore *st = store_of(a);
     if (!st || !isfinite(ui_scale) || !(ui_scale > 0.0f)) return;
@@ -560,7 +629,7 @@ bool ui_mac_a11y_update(
     if (node_count > 0 && !nodes) return false;
     if (removed_count > 0 && !removed) return false;
     @autoreleasepool {
-        uint64_t prev_focus = st.focusId;
+        uint64_t prev_focus = st.focusedId;
         UiA11yElement *prev_focus_el = (prev_focus != 0uLL) ? st.byId[@(prev_focus)] : nil;
         bool structure_changed = false;
         bool bounds_changed = false;
@@ -584,6 +653,8 @@ bool ui_mac_a11y_update(
                 structure_changed = true;
             }
             if (st.focusId == removed[i]) st.focusId = 0uLL;
+            if (st.appFocusId == removed[i]) st.appFocusId = 0uLL;
+            if (el) [st.untold removeObject:el];
         }
         if (deleted) {
             NSMutableArray<UiA11yElement *> *order = st.order;
@@ -651,7 +722,8 @@ bool ui_mac_a11y_update(
                     }
                     bool static_text_diff = (n->role == UI_A11Y_ROLE_LABEL || n->role == UI_A11Y_ROLE_HEADING) &&
                                             label_diff && next_value.length == 0;
-                    if (value_diff || checked_diff || static_text_diff) {
+                    // Termy: a text with a caret is told by tellTexts.
+                    if (!el.hasText && (value_diff || checked_diff || static_text_diff)) {
                         if (!value_changed_els) value_changed_els = [NSMutableArray array];
                         [value_changed_els addObject:el];
                     }
@@ -681,7 +753,13 @@ bool ui_mac_a11y_update(
             el.posInSet = n->pos_in_set;
             el.setSize = n->set_size;
             el.labelText = next_label;
+            // Termy
+            [el takeNode:n bytes:text_bytes total:text_len value:next_value];
             el.valueText = next_value;
+            if ((n->flags & UI_A11Y_FLAG_FOCUSED) != 0u) st.appFocusId = n->id;
+            else if (st.appFocusId == n->id) st.appFocusId = 0uLL;
+            if (el.textIsUntold) [st.untold addObject:el];
+            else if (el.hasText || el.toldText) [el rememberText];
         }
 
         if (distinct_count == st.order.count && full_reordered) {
@@ -767,27 +845,25 @@ bool ui_mac_a11y_update(
             }
         }
 
-        uint64_t next_focus = st.focusId;
-        if (focus_changed) {
-            next_focus = (focus_id != 0uLL && st.byId[@(focus_id)] != nil) ? focus_id : 0uLL;
-        }
-        st.focusId = next_focus;
+        if (focus_changed) st.focusId = (focus_id != 0uLL && st.byId[@(focus_id)] != nil) ? focus_id : 0uLL;
+        uint64_t next_focus = st.focusedId;
         UiA11yElement *next_focus_el = (next_focus != 0uLL) ? st.byId[@(next_focus)] : nil;
         bool did_focus_change = (next_focus != prev_focus) || (next_focus_el != prev_focus_el);
 
         if (view) {
             if (structure_changed || bounds_changed) {
-                NSAccessibilityPostNotification(view, NSAccessibilityLayoutChangedNotification);
+                a11y_post(view, NSAccessibilityLayoutChangedNotification, nil);
             }
             for (UiA11yElement *tel in title_changed_els) {
-                NSAccessibilityPostNotification(tel, NSAccessibilityTitleChangedNotification);
+                a11y_post(tel, NSAccessibilityTitleChangedNotification, nil);
             }
             for (UiA11yElement *vel in value_changed_els) {
-                NSAccessibilityPostNotification(vel, NSAccessibilityValueChangedNotification);
+                a11y_post(vel, NSAccessibilityValueChangedNotification, nil);
             }
+            [st tellTexts];
             if (did_focus_change) {
                 id target = next_focus_el ? (id)next_focus_el : (id)view;
-                NSAccessibilityPostNotification(target, NSAccessibilityFocusedUIElementChangedNotification);
+                a11y_post(target, NSAccessibilityFocusedUIElementChangedNotification, nil);
             }
         }
     }
@@ -811,11 +887,7 @@ bool ui_mac_a11y_announce(UiMacA11y *a, const uint8_t *text, uint64_t text_len, 
                 NSAccessibilityAnnouncementKey: msg,
                 NSAccessibilityPriorityKey: @(prio),
             };
-            NSAccessibilityPostNotificationWithUserInfo(
-                view.window,
-                NSAccessibilityAnnouncementRequestedNotification,
-                info
-            );
+            a11y_post(view.window, NSAccessibilityAnnouncementRequestedNotification, info);
             posted = true;
         }
     }
@@ -855,8 +927,8 @@ void *ui_mac_a11y_root_children(UiMacA11y *a) {
 
 void *ui_mac_a11y_focused_element(UiMacA11y *a) {
     UiA11yStore *st = store_of(a);
-    if (!st || st.focusId == 0uLL) return NULL;
-    UiA11yElement *el = st.byId[@(st.focusId)];
+    if (!st || st.focusedId == 0uLL) return NULL;
+    UiA11yElement *el = st.byId[@(st.focusedId)];
     return el ? (__bridge void *)el : NULL;
 }
 
@@ -884,6 +956,8 @@ void ui_mac_a11y_detach(UiMacA11y *a) {
     st.hostView = nil;
     st.actionCb = NULL;
     st.actionCtx = NULL;
+    st.editCb = NULL;
+    st.clickCb = NULL;
     a->cursor_rect_count = 0u;
 }
 
@@ -896,13 +970,9 @@ void ui_mac_a11y_destroy(UiMacA11y *a) {
             st.hostView = nil;
             st.actionCb = NULL;
             st.actionCtx = NULL;
-            for (UiA11yElement *el in st.order) {
-                [el invalidateElement];
-            }
-            [st.textFields removeAllObjects];
-            [st.roots removeAllObjects];
-            [st.order removeAllObjects];
-            [st.byId removeAllObjects];
+            st.editCb = NULL;
+            st.clickCb = NULL;
+            [st forgetAll];
         }
     }
     free(a->cursor_rects);

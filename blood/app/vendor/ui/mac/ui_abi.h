@@ -55,6 +55,17 @@ uint32_t blood_mac_register_material(uint64_t host, uint32_t slot, const char *m
 typedef struct UiMacA11y UiMacA11y;
 typedef void (*UiA11yActionCb)(void *ctx, uint32_t action, uint64_t node_id);
 UiMacA11y *ui_mac_a11y_create(void *ns_view_or_null, UiA11yActionCb cb, void *ctx);
+// Termy: a field's text to set (an NSString, NULL to select the characters from..to), named by its
+// element key, an NSString; and a click in points before the window's zoom. The strings live through
+// the call.
+typedef void (*UiA11yEditCb)(void *ctx, void *key, void *text_or_null, int32_t from, int32_t to);
+typedef void (*UiA11yClickCb)(void *ctx, double x, double y);
+void       ui_mac_a11y_set_hooks(UiMacA11y *a, UiA11yEditCb edit, UiA11yClickCb click);
+// Termy: an assistive client asked for elements. True when it is the first to.
+bool       ui_mac_a11y_asked(void);
+bool       ui_mac_a11y_is_wanted(void);
+bool       ui_mac_a11y_wanted(void); // the same, and whether the last question is long ago
+void       ui_mac_a11y_clear(UiMacA11y *a);
 void       ui_mac_a11y_set_ui_scale(UiMacA11y *a, float ui_scale);
 bool       ui_mac_a11y_update(
     UiMacA11y *a,

@@ -45,3 +45,33 @@ test "nothing is told while nobody reads" {
         assert rt.scene.a11y.diffs > built
     }
 }
+
+test "a reader that comes back gets the whole tree, as an update of nothing" {
+    provide { app.tx.Sys } {
+        let rt = runtime("$$ ")
+        rt.scene.set_reading(ui.engine.READING_TEXT)
+        rt.frame(FRAME)
+        rt.scene.set_reading(ui.engine.READING_NONE)
+        open_search(mut rt)
+        rt.frame(FRAME)
+        rt.scene.set_reading(ui.engine.READING_TEXT)
+        rt.event(ui.engine.EV_TICK, 0u32, 0i32, 0i32)
+        let (nodes, removed, bytes): (Vec<ui.engine.A11yNode>, Vec<u64>, Vec<u8>) = ([], [], [])
+        let _ = rt.scene.a11y.pack_update(mut nodes, mut removed, mut bytes)
+        assert removed.is_empty() && !nodes.is_empty() && nodes.len() == rt.scene.a11y.curr.nodes.len()
+        let field = false
+        for node in nodes { if node.role == ui.engine.Role.TextField.raw() && node.hint_len == 4u32 && node.flags & ui.FOCUSED != 0u8 { field = true } }
+        assert field
+    }
+}
+
+test "the pointer is an I-beam over a field, whoever reads" {
+    provide { app.tx.Sys } {
+        let rt = runtime("$$ ")
+        open_search(mut rt)
+        rt.frame(FRAME)
+        let .Some(r) = rt.find("search-layer/search/find-query") else { assert false; return }
+        rt.pointer_move(r.x + r.w / 2.0, r.y + r.h / 2.0)
+        assert rt.scene.pointer_cursor() == .Some(ui.PointerCursor.Text)
+    }
+}
