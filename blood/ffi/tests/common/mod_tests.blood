@@ -1,0 +1,39 @@
+/// Calling the entry points the way C does: memory C owns, and strings on both sides. 
+namespace ffi.tests
+
+pub shareable extern service Mem { fn calloc(n: u64, size: u64) -> u64 = "calloc"; }
+
+/// A zeroed `T` in C's memory, for an out parameter. Tests never free it.
+pub fn out<T>() -> std.ffi.MutPtr<T> needs { Mem, std.Unsafe } { array<T>(1) }
+
+/// `n` of them.
+pub fn array<T>(n: u64) -> std.ffi.MutPtr<T> needs { Mem, std.Unsafe } {
+    std.ffi.MutPtr.from_raw(Mem.calloc(n + 1, std.num.max(std.mem.size_of<T>(), 16)))
+}
+
+/// `value` in C's memory, for an in parameter.
+pub fn val<T: std.Copy>(value: T) -> Option<std.ffi.Ptr<T>> needs { Mem, std.Unsafe } {
+    let p = out<T>()
+    p.write(value.clone())
+    .Some(std.ffi.Ptr.as_const(p))
+}
+
+/// `bytes` in C's memory, with a NUL after them.
+pub fn lit(bytes: [u8]) -> Option<std.ffi.Ptr<u8>> needs { Mem, std.Unsafe } {
+    let p = array<u8>(bytes.len() + 1)
+    for i in 0..bytes.len() { p.write_at(i, bytes[i]) }
+    .Some(std.ffi.Ptr.as_const(p))
+}
+
+/// The `len` bytes at `p`.
+pub fn bytes(p: std.ffi.Ptr<u8>, len: u64) -> Vec<u8> needs { std.Unsafe } { [p.read_at(i) for i in 0..len] }
+
+pub fn text(p: std.ffi.Ptr<u8>, len: u64) -> str needs { std.Unsafe } { std.text.from_utf8_lossy(bytes(p, len)) }
+
+/// The last error message on this thread.
+pub fn last_error() -> str needs { C, std.Unsafe } {
+    let .Some(p) = C.last_error_message() else { return "" }
+    let len: u64 = 0
+    while p.read_at(len) != 0 { len += 1 }
+    text(p, len)
+}

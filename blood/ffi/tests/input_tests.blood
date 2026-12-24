@@ -1,0 +1,203 @@
+/// Input encoders, called the way C would call them.
+namespace ffi.tests
+
+priv fn key(key: u32, codepoint: u32, mods: u32) -> ffi.TermyKeyEvent {
+    ffi.TermyKeyEvent {
+        key,
+        codepoint,
+        shifted_codepoint: 0,
+        base_layout_codepoint: 0,
+        mods,
+        action: ffi.TERMY_KEY_PRESS,
+        text: std.ffi.Ptr.null(),
+        text_len: 0,
+    }
+}
+
+/// What the call wrote, or the result code as text.
+priv fn encode_key(ev: ffi.TermyKeyEvent, modes: ffi.TermyInputModes) -> str needs { C, Mem, std.Unsafe } {
+    let buf = array<u8>(64)
+    let len = out<u64>()
+    let rc = C.encode_key(val(ev), val(modes), .Some(buf), 64, .Some(len))
+    if rc == ffi.TERMY_OK { text(std.ffi.Ptr.as_const(buf), len.read()) } else { "rc $rc" }
+}
+
+priv fn encode_mouse(ev: ffi.TermyMouseEvent, modes: ffi.TermyInputModes) -> Vec<u8> needs { C, Mem, std.Unsafe } {
+    let buf = array<u8>(64)
+    let len = out<u64>()
+    let rc = C.encode_mouse(val(ev), val(modes), .Some(buf), 64, .Some(len))
+    if rc == ffi.TERMY_OK { bytes(std.ffi.Ptr.as_const(buf), len.read()) } else { [0xff, rc.to_u8()] }
+}
+
+const INVALID: [u8; 2] = [0xff, 2]
+
+const PLAIN: ffi.TermyInputModes = ffi.TermyInputModes {}
+
+test "legacy keys" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let m = PLAIN
+        assert encode_key(key(ffi.TERMY_KEY_ENTER, 0, 0), m) == "\r"
+        assert encode_key(key(ffi.TERMY_KEY_UP, 0, 0), m) == "\x1b[A"
+        assert encode_key(key(ffi.TERMY_KEY_CHAR, 'c', ffi.TERMY_MOD_CTRL), m) == "\x03"
+        assert encode_key(key(ffi.TERMY_KEY_F1 + 4, 0, 0), m) == "\x1b[15~"
+        assert encode_key(key(ffi.TERMY_KEY_F35, 0, 0), m) == ""
+        assert encode_key(key(ffi.TERMY_KEY_KP_ENTER, 0, 0), m) == "\r"
+        assert encode_key(key(ffi.TERMY_KEY_LEFT_SHIFT, 0, ffi.TERMY_MOD_SHIFT), m) == ""
+        assert encode_key(key(ffi.TERMY_KEY_UP, 0, 0), ffi.TermyInputModes { app_cursor: true, ..m }) == "\x1bOA"
+
+        let ev = key(ffi.TERMY_KEY_CHAR, 'a', ffi.TERMY_MOD_SHIFT)
+        ev.text = lit(b"A") ?? std.ffi.Ptr.null()
+        ev.text_len = 1
+        assert encode_key(ev, m) == "A"
+        ev.action = ffi.TERMY_KEY_RELEASE
+        assert encode_key(ev, m) == ""
+    }
+}
+
+test "kitty keys" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let m = ffi.TermyInputModes { kitty_flags: ffi.TERMY_KITTY_DISAMBIGUATE | ffi.TERMY_KITTY_REPORT_EVENT_TYPES }
+        assert encode_key(key(ffi.TERMY_KEY_ESCAPE, 0, 0), m) == "\x1b[27u"
+        let ev = ffi.TermyKeyEvent { action: ffi.TERMY_KEY_RELEASE, ..key(ffi.TERMY_KEY_CHAR, 'a', ffi.TERMY_MOD_CTRL) }
+        assert encode_key(ev, m) == "\x1b[97;5:3u"
+    }
+}
+
+test "invalid key events" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let enter = key(ffi.TERMY_KEY_ENTER, 0, 0)
+        let bad: Vec<ffi.TermyKeyEvent> = [
+            key(0, 0, 0),
+            key(22, 0, 0),
+            key(ffi.TERMY_KEY_F35 + 1, 0, 0),
+            key(ffi.TERMY_KEY_KP_BEGIN + 1, 0, 0),
+            key(ffi.TERMY_KEY_RIGHT_SUPER + 1, 0, 0),
+            key(ffi.TERMY_KEY_CHAR, 0, 0),
+            key(ffi.TERMY_KEY_CHAR, 0xd800, 0),
+            key(ffi.TERMY_KEY_ENTER, 0, 0x100),
+            ffi.TermyKeyEvent { action: 3, ..enter },
+            ffi.TermyKeyEvent { shifted_codepoint: 0x110000, ..enter },
+            ffi.TermyKeyEvent { text: lit(b"\xff") ?? std.ffi.Ptr.null(), text_len: 1, ..enter },
+            ffi.TermyKeyEvent { text_len: 1, ..enter },
+        ]
+        for i in 0..bad.len() {
+            let got = encode_key(bad[i], PLAIN)
+            assert (i, got) == (i, if i == 11 { "rc 1" } else { "rc 2" })
+        }
+        assert encode_key(enter, ffi.TermyInputModes { mouse: 5 }) == "rc 2"
+    }
+}
+
+test "small buffers report the needed size" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let m = val(PLAIN)
+        let ev = val(key(ffi.TERMY_KEY_F1 + 11, 0, ffi.TERMY_MOD_CTRL))
+        let len = out<u64>()
+        let buf = std.Option.Some(array<u8>(2))
+        assert C.encode_key(ev, m, buf, 2, .Some(len)) == ffi.TERMY_ERR_BUFFER_TOO_SMALL && len.read() == 7
+        assert C.encode_key(ev, m, .None, 0, .Some(len)) == ffi.TERMY_ERR_BUFFER_TOO_SMALL && len.read() == 7
+        assert C.encode_key(ev, m, .None, 8, .Some(len)) == ffi.TERMY_ERR_NULL
+        assert C.encode_key(ev, m, buf, 2, .None) == ffi.TERMY_ERR_NULL
+        assert C.encode_key(.None, m, buf, 2, .Some(len)) == ffi.TERMY_ERR_NULL
+        assert C.encode_key(ev, .None, buf, 2, .Some(len)) == ffi.TERMY_ERR_NULL
+    }
+}
+
+priv fn mouse_event(action: u32, button: u32, col: u16, row: u16) -> ffi.TermyMouseEvent {
+    ffi.TermyMouseEvent { action, button, mods: 0, col, row, has_pixel: false, pixel_x: 0, pixel_y: 0 }
+}
+
+test "mouse" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let sgr = ffi.TermyInputModes { mouse: ffi.TERMY_MOUSE_MODE_NORMAL, mouse_encoding: ffi.TERMY_MOUSE_ENCODING_SGR }
+        let press = mouse_event(ffi.TERMY_MOUSE_PRESS, ffi.TERMY_MOUSE_BUTTON_LEFT, 4, 1)
+        assert encode_mouse(press, PLAIN) == b""
+        assert encode_mouse(press, sgr) == b"\x1b[<0;5;2M"
+        assert encode_mouse(ffi.TermyMouseEvent { action: ffi.TERMY_MOUSE_RELEASE, ..press }, sgr) == b"\x1b[<0;5;2m"
+        assert encode_mouse(ffi.TermyMouseEvent { button: ffi.TERMY_MOUSE_BUTTON_WHEEL_DOWN, ..press }, sgr) == b"\x1b[<65;5;2M"
+        let motion = ffi.TermyMouseEvent { action: ffi.TERMY_MOUSE_MOTION, button: ffi.TERMY_MOUSE_BUTTON_NONE, ..press }
+        assert encode_mouse(motion, sgr) == b""
+        assert encode_mouse(ffi.TermyMouseEvent { action: 3, ..press }, sgr) == INVALID
+        assert encode_mouse(ffi.TermyMouseEvent { button: 12, ..press }, sgr) == INVALID
+        assert encode_mouse(ffi.TermyMouseEvent { mods: 0x1000, ..press }, sgr) == INVALID
+        assert encode_mouse(press, ffi.TermyInputModes { mouse_encoding: 5, ..sgr }) == INVALID
+        assert C.encode_mouse(.None, val(sgr), .None, 0, .Some(out<u64>())) == ffi.TERMY_ERR_NULL
+    }
+}
+
+priv fn tracked(tracker: std.ffi.MutPtr<ffi.TermyMouseTracker>, ev: ffi.TermyMouseEvent, modes: ffi.TermyInputModes) -> Vec<u8> needs { C, Mem, std.Unsafe } {
+    let buf = array<u8>(32)
+    let len = out<u64>()
+    let rc = C.encode_mouse_tracked(.Some(tracker), val(ev), val(modes), .Some(buf), 32, .Some(len))
+    if rc == ffi.TERMY_OK { bytes(std.ffi.Ptr.as_const(buf), len.read()) } else { [0xff, rc.to_u8()] }
+}
+
+test "mouse extensions" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let any = ffi.TermyInputModes { mouse: ffi.TERMY_MOUSE_MODE_ANY_EVENT, mouse_encoding: ffi.TERMY_MOUSE_ENCODING_SGR_PIXELS }
+        let motion = ffi.TermyMouseEvent {
+            action: ffi.TERMY_MOUSE_MOTION, button: ffi.TERMY_MOUSE_BUTTON_NONE, mods: 0,
+            col: 2, row: 1, has_pixel: true, pixel_x: 21, pixel_y: -3,
+        }
+        assert encode_mouse(motion, any) == b"\x1b[<35;21;-3M"
+        let sized = ffi.TermyInputModes { cell_width: 10, cell_height: 20, ..any }
+        assert encode_mouse(ffi.TermyMouseEvent { has_pixel: false, ..motion }, sized) == b"\x1b[<35;20;20M"
+        let utf8 = ffi.TermyInputModes { mouse_encoding: ffi.TERMY_MOUSE_ENCODING_UTF8, ..any }
+        let button10 = ffi.TermyMouseEvent { action: ffi.TERMY_MOUSE_PRESS, button: ffi.TERMY_MOUSE_BUTTON_10, col: 150, ..motion }
+        assert encode_mouse(button10, utf8) == b"\x1b[M\xc2\xa2\xc2\xb7\""
+
+        let tracker = out<ffi.TermyMouseTracker>()
+        let sgr = ffi.TermyInputModes { mouse_encoding: ffi.TERMY_MOUSE_ENCODING_SGR, ..any }
+        assert tracked(tracker, motion, sgr) == b"\x1b[<35;3;2M"
+        let moved = ffi.TermyMouseEvent { pixel_x: 25, ..motion }
+        assert tracked(tracker, moved, sgr) == b""
+        assert tracked(tracker, moved, any) == b"\x1b[<35;25;-3M"
+        assert tracked(tracker, moved, any) == b""
+
+        let alt = ffi.TermyInputModes { alt_screen: true, alternate_scroll: true }
+        let buf = array<u8>(32)
+        let len = out<u64>()
+        assert C.encode_scroll(-2, val(alt), .Some(buf), 32, .Some(len)) == ffi.TERMY_OK
+        assert bytes(std.ffi.Ptr.as_const(buf), len.read()) == b"\x1b[B\x1b[B"
+        assert C.encode_scroll(1, val(any), .Some(buf), 32, .Some(len)) == ffi.TERMY_OK && len.read() == 0
+        assert C.encode_mouse_tracked(.None, val(motion), val(any), .Some(buf), 32, .Some(len)) == ffi.TERMY_ERR_NULL
+    }
+}
+
+test "paste, focus and clipboard reply" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let buf = array<u8>(64)
+        let len = out<u64>()
+        let modes = val(ffi.TermyInputModes { bracketed_paste: true, focus_events: true })
+        assert C.encode_paste(lit(b"a\nb\x1b[201~"), 9, modes, .Some(buf), 64, .Some(len)) == ffi.TERMY_OK
+        assert bytes(std.ffi.Ptr.as_const(buf), len.read()) == b"\x1b[200~a\rb\x1b[201~"
+        assert C.encode_paste(lit(b"\xff"), 1, modes, .Some(buf), 64, .Some(len)) == ffi.TERMY_ERR_INVALID
+        assert C.encode_paste(.None, 0, val(PLAIN), .Some(buf), 64, .Some(len)) == ffi.TERMY_OK && len.read() == 0
+        assert C.encode_paste(.None, 2, val(PLAIN), .Some(buf), 64, .Some(len)) == ffi.TERMY_ERR_NULL
+
+        assert C.encode_focus(true, modes, .Some(buf), 64, .Some(len)) == ffi.TERMY_OK
+        assert bytes(std.ffi.Ptr.as_const(buf), len.read()) == b"\x1b[I"
+        assert C.encode_focus(false, val(PLAIN), .Some(buf), 64, .Some(len)) == ffi.TERMY_OK && len.read() == 0
+        assert C.encode_focus(true, .None, .Some(buf), 64, .Some(len)) == ffi.TERMY_ERR_NULL
+    }
+}
+
+test "key modes" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let alt = key(ffi.TERMY_KEY_CHAR, 'a', ffi.TERMY_MOD_ALT)
+        let ctrl = key(ffi.TERMY_KEY_CHAR, 'a', ffi.TERMY_MOD_CTRL)
+        assert encode_key(alt, PLAIN) == "\x1ba"
+        assert encode_key(alt, ffi.TermyInputModes { alt_no_escape: true }) == "a"
+        assert encode_key(ctrl, ffi.TermyInputModes { modify_other_keys: 2 }) == "\x1b[27;5;97~"
+        assert encode_key(ctrl, ffi.TermyInputModes { modify_other_keys: 2, format_other_keys: true }) == "\x1b[97;5u"
+        assert encode_key(key(ffi.TERMY_KEY_ESCAPE, 0, 0), ffi.TermyInputModes { app_escape: true }) == "\x1bO["
+    }
+}

@@ -1,0 +1,140 @@
+/// Config entry points, called the way C would call them.
+namespace ffi.tests
+
+priv fn parse(src: str) -> u64 needs { C, Mem, std.Unsafe } fails { ffi.Error } {
+    let c = out<u64>()
+    let rc = C.config_parse(lit(src), src.len(), .Some(c))
+    if rc != ffi.TERMY_OK {
+        assert c.read() == 0
+        fail ffi.Error.msg(rc, last_error())
+    }
+    c.read()
+}
+
+test "config defaults" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let handle = out<u64>()
+        assert C.config_new_default(.Some(handle)) == ffi.TERMY_OK
+        let c = handle.read()
+        let font = out<ffi.TermyFontConfig>()
+        assert C.config_font(c, .Some(font)) == ffi.TERMY_OK
+        assert text(font.read().family, font.read().family_len) == engine.config.DEFAULT_FONT_FAMILY
+        assert (font.read().size, font.read().line_height) == (14.0, 1.4)
+        let w = out<ffi.TermyWindowConfig>()
+        assert C.config_window(c, .Some(w)) == ffi.TERMY_OK
+        assert (w.read().padding_x, w.read().padding_y, w.read().opacity) == (12, 8, 1.0)
+        let cur = out<ffi.TermyCursorConfig>()
+        cur.write(ffi.TermyCursorConfig { shape: 9, blink: false })
+        assert C.config_cursor(c, .Some(cur)) == ffi.TERMY_OK
+        assert (cur.read().shape, cur.read().blink) == (ffi.TERMY_CURSOR_BLOCK, true)
+        assert C.config_scrollback_lines(c) == 10_000
+        let sh = out<ffi.TermyShellConfig>()
+        let x = lit(b"x") ?? std.ffi.Ptr.null()
+        sh.write(ffi.TermyShellConfig { program: x, program_len: 1, args_len: 9, env_len: 9 })
+        assert C.config_shell(c, .Some(sh)) == ffi.TERMY_OK
+        assert sh.read().program.is_null()
+        assert (sh.read().program_len, sh.read().args_len, sh.read().env_len) == (0, 0, 0)
+        let links = out<ffi.TermyLinksConfig>()
+        assert C.config_links(c, .Some(links)) == ffi.TERMY_OK
+        assert links.read().detect == ffi.TERMY_DETECT_URLS | ffi.TERMY_DETECT_PATHS
+        assert links.read().open_modifier == (if std.os.macos() { ffi.TERMY_MOD_SUPER } else { ffi.TERMY_MOD_CTRL })
+        assert !links.read().use_editor && links.read().editor_len == 0
+        let theme = out<ffi.TermyTheme>()
+        assert C.config_theme(c, .Some(theme)) == ffi.TERMY_OK
+        assert theme.read().background == ffi.TermyRgb { r: 0x0b, g: 0x10, b: 0x20 }
+        assert theme.read().palette[1] == ffi.TermyRgb { r: 0xf1, g: 0xb8, b: 0xc5 }
+        assert C.config_warning_count(c) == 0
+        C.config_free(c)
+        C.config_free(0)
+    }
+}
+
+test "parse values and warnings" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let src = "[font]\nsize = 16\nbogus = 1\n[cursor]\nstyle = \"bar\"\n[shell]\nprogram = \"/bin/zsh\"\nargs = [\"-l\", \"-i\"]\nenv = { EDITOR = \"nvim\" }\n[links]\ndetect_urls = false\nopen_modifier = \"alt\"\nfile_opener = \"editor\"\neditor = \"hx {path}\"\n"
+        let c = parse(src)?
+        assert C.config_warning_count(c) == 1
+        let w = out<ffi.TermyConfigWarning>()
+        assert C.config_warning(c, 0, .Some(w)) == ffi.TERMY_OK
+        assert (w.read().line, w.read().col) == (3, 1)
+        assert text(w.read().message, w.read().message_len).contains("font.bogus")
+        assert C.config_warning(c, 1, .Some(w)) == ffi.TERMY_ERR_NOT_FOUND
+
+        let cur = out<ffi.TermyCursorConfig>()
+        assert C.config_cursor(c, .Some(cur)) == ffi.TERMY_OK
+        assert cur.read().shape == ffi.TERMY_CURSOR_BAR
+
+        let links = out<ffi.TermyLinksConfig>()
+        assert C.config_links(c, .Some(links)) == ffi.TERMY_OK
+        assert (links.read().detect, links.read().open_modifier, links.read().use_editor) == (ffi.TERMY_DETECT_PATHS, ffi.TERMY_MOD_ALT, true)
+        assert text(links.read().editor, links.read().editor_len) == "hx {path}"
+
+        let sh = out<ffi.TermyShellConfig>()
+        assert C.config_shell(c, .Some(sh)) == ffi.TERMY_OK
+        assert text(sh.read().program, sh.read().program_len) == "/bin/zsh"
+        assert (sh.read().args_len, sh.read().env_len) == (2, 1)
+        let p = out<std.ffi.Ptr<u8>>()
+        let l = out<u64>()
+        assert C.config_shell_arg(c, 1, .Some(p), .Some(l)) == ffi.TERMY_OK
+        assert text(p.read(), l.read()) == "-i"
+        assert C.config_shell_arg(c, 2, .Some(p), .Some(l)) == ffi.TERMY_ERR_NOT_FOUND
+        assert C.config_shell_arg(c, 0, .None, .Some(l)) == ffi.TERMY_ERR_NULL
+        let v = out<std.ffi.Ptr<u8>>()
+        let vl = out<u64>()
+        assert C.config_shell_env(c, 0, .Some(p), .Some(l), .Some(v), .Some(vl)) == ffi.TERMY_OK
+        assert text(p.read(), l.read()) == "EDITOR"
+        assert text(v.read(), vl.read()) == "nvim"
+        assert C.config_shell_env(c, 1, .Some(p), .Some(l), .Some(v), .Some(vl)) == ffi.TERMY_ERR_NOT_FOUND
+        C.config_free(c)
+    }
+}
+
+test "syntax errors and bad input" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe } {
+        let .Err(e) = try parse("[font\n") else { assert false; return }
+        assert e.code == ffi.TERMY_ERR_PARSE
+        assert (e.message ?? "").starts_with("invalid config at 1:")
+        let c = out<u64>()
+        assert C.config_parse(lit(b"\xff"), 1, .Some(c)) == ffi.TERMY_ERR_INVALID
+        assert C.config_parse(.None, 1, .Some(c)) == ffi.TERMY_ERR_NULL
+        assert C.config_parse(lit(b""), 0, .None) == ffi.TERMY_ERR_NULL
+        assert C.config_new_default(.None) == ffi.TERMY_ERR_NULL
+        assert C.config_load_file(.None, .Some(c)) == ffi.TERMY_ERR_NULL
+        assert c.read() == 0
+        assert C.config_font(0, .Some(out<ffi.TermyFontConfig>())) == ffi.TERMY_ERR_NULL
+        assert C.config_scrollback_lines(0) == 0
+        assert C.config_warning_count(0) == 0
+        assert C.config_window(0, .Some(out<ffi.TermyWindowConfig>())) == ffi.TERMY_ERR_NULL
+        assert C.config_theme(0, .Some(out<ffi.TermyTheme>())) == ffi.TERMY_ERR_NULL
+    }
+}
+
+test "load file and default path" {
+    if false { link() }
+    provide { C, Mem, std.Unsafe, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("config.toml")?
+        std.sys.Fs.write(path, b"[scrollback]\nlines = 42\n")?
+        let c = out<u64>()
+        assert C.config_load_file(lit(path), .Some(c)) == ffi.TERMY_OK
+        assert C.config_scrollback_lines(c.read()) == 42
+        C.config_free(c.read())
+        let missing = dir.join("nope.toml")?
+        assert C.config_load_file(lit(missing), .Some(c)) == ffi.TERMY_ERR_IO
+        assert last_error().starts_with("cannot read config")
+
+        let len = out<u64>()
+        let rc = C.config_default_path(.None, 0, .Some(len))
+        if rc != ffi.TERMY_ERR_NOT_FOUND {
+            assert rc == ffi.TERMY_ERR_BUFFER_TOO_SMALL
+            let n = len.read()
+            let buf = array<u8>(n)
+            assert C.config_default_path(.Some(buf), n, .Some(len)) == ffi.TERMY_OK
+            assert text(std.ffi.Ptr.as_const(buf), n).ends_with("termy/config.toml")
+        }
+    }
+}

@@ -1,0 +1,64 @@
+/// `termy.h` as an `extern service`: the tests call the library through its C symbols, as a C
+/// program does.
+namespace ffi.tests
+
+pub shareable extern service C {
+    fn last_error_message() -> Option<std.ffi.Ptr<u8>> = "termy_last_error_message";
+    fn config_new_default(out: Option<std.ffi.MutPtr<u64>>) -> u32 = "termy_config_new_default";
+    fn config_load_file(path: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u64>>) -> u32 = "termy_config_load_file";
+    fn config_parse(src: Option<std.ffi.Ptr<u8>>, len: u64, out: Option<std.ffi.MutPtr<u64>>) -> u32 = "termy_config_parse";
+    fn config_free(config: u64) = "termy_config_free";
+    fn config_default_path(buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 = "termy_config_default_path";
+    fn config_warning_count(config: u64) -> u64 = "termy_config_warning_count";
+    fn config_warning(config: u64, index: u64, out: Option<std.ffi.MutPtr<ffi.TermyConfigWarning>>) -> u32 = "termy_config_warning";
+    fn config_font(c: u64, out: Option<std.ffi.MutPtr<ffi.TermyFontConfig>>) -> u32 = "termy_config_font";
+    fn config_window(c: u64, out: Option<std.ffi.MutPtr<ffi.TermyWindowConfig>>) -> u32 = "termy_config_window";
+    fn config_cursor(c: u64, out: Option<std.ffi.MutPtr<ffi.TermyCursorConfig>>) -> u32 = "termy_config_cursor";
+    fn config_links(c: u64, out: Option<std.ffi.MutPtr<ffi.TermyLinksConfig>>) -> u32 = "termy_config_links";
+    fn config_scrollback_lines(c: u64) -> u64 = "termy_config_scrollback_lines";
+    fn config_clipboard(c: u64, out: Option<std.ffi.MutPtr<ffi.TermyClipboardPolicy>>) -> u32 = "termy_config_clipboard";
+    fn config_shell(c: u64, out: Option<std.ffi.MutPtr<ffi.TermyShellConfig>>) -> u32 = "termy_config_shell";
+    fn config_shell_arg(c: u64, index: u64, ptr: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) -> u32 = "termy_config_shell_arg";
+    fn config_shell_env(c: u64, index: u64, key: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, key_len: Option<std.ffi.MutPtr<u64>>, value: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, value_len: Option<std.ffi.MutPtr<u64>>) -> u32 = "termy_config_shell_env";
+    fn config_theme(c: u64, out: Option<std.ffi.MutPtr<ffi.TermyTheme>>) -> u32 = "termy_config_theme";
+    fn encode_key(event: Option<std.ffi.Ptr<ffi.TermyKeyEvent>>, modes: Option<std.ffi.Ptr<ffi.TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 = "termy_encode_key";
+    fn encode_mouse(event: Option<std.ffi.Ptr<ffi.TermyMouseEvent>>, modes: Option<std.ffi.Ptr<ffi.TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 = "termy_encode_mouse";
+    fn encode_mouse_tracked(tracker: Option<std.ffi.MutPtr<ffi.TermyMouseTracker>>, event: Option<std.ffi.Ptr<ffi.TermyMouseEvent>>, modes: Option<std.ffi.Ptr<ffi.TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 = "termy_encode_mouse_tracked";
+    fn encode_scroll(lines: i32, modes: Option<std.ffi.Ptr<ffi.TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 = "termy_encode_scroll";
+    fn encode_paste(text: Option<std.ffi.Ptr<u8>>, text_len: u64, modes: Option<std.ffi.Ptr<ffi.TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 = "termy_encode_paste";
+    fn encode_focus(focused: bool, modes: Option<std.ffi.Ptr<ffi.TermyInputModes>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 = "termy_encode_focus";
+    fn abi_version() -> u32 = "termy_abi_version";
+    fn version() -> std.ffi.CStr = "termy_version";
+}
+
+/// Never runs. A test links only the entry points it reaches, and calling a C symbol reaches
+/// nothing: `if false { link() }` in a test links them all.
+@c_fn("termy_ffi_tests_link")
+pub fn link() {
+    let _ = ffi.termy_last_error_message()
+    let _ = ffi.termy_config_new_default(.None)
+    let _ = ffi.termy_config_load_file(.None, .None)
+    let _ = ffi.termy_config_parse(.None, 0, .None)
+    ffi.termy_config_free(0)
+    let _ = ffi.termy_config_default_path(.None, 0, .None)
+    let _ = ffi.termy_config_warning_count(0)
+    let _ = ffi.termy_config_warning(0, 0, .None)
+    let _ = ffi.termy_config_font(0, .None)
+    let _ = ffi.termy_config_window(0, .None)
+    let _ = ffi.termy_config_cursor(0, .None)
+    let _ = ffi.termy_config_links(0, .None)
+    let _ = ffi.termy_config_scrollback_lines(0)
+    let _ = ffi.termy_config_clipboard(0, .None)
+    let _ = ffi.termy_config_shell(0, .None)
+    let _ = ffi.termy_config_shell_arg(0, 0, .None, .None)
+    let _ = ffi.termy_config_shell_env(0, 0, .None, .None, .None, .None)
+    let _ = ffi.termy_config_theme(0, .None)
+    let _ = ffi.termy_encode_key(.None, .None, .None, 0, .None)
+    let _ = ffi.termy_encode_mouse(.None, .None, .None, 0, .None)
+    let _ = ffi.termy_encode_mouse_tracked(.None, .None, .None, .None, 0, .None)
+    let _ = ffi.termy_encode_scroll(0, .None, .None, 0, .None)
+    let _ = ffi.termy_encode_paste(.None, 0, .None, .None, 0, .None)
+    let _ = ffi.termy_encode_focus(false, .None, .None, 0, .None)
+    let _ = ffi.termy_abi_version()
+    let _ = ffi.termy_version()
+}
