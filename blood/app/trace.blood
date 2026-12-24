@@ -112,7 +112,7 @@ pub fn Trace.write(mut t: Trace) needs { std.sys.Fs } {
 priv fn append(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Append)?
     defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, line.bytes())?
+    std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
 }
 
 priv fn ms(n: u64) -> engine.time.Instant { engine.time.Instant { ns: n * 1_000_000 } }
