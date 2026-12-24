@@ -1,0 +1,252 @@
+/// kitty's clipboard protocol (OSC 5522) and paste events (DEC mode 5522), called from C.
+namespace ffi
+
+pub const TERMY_CLIPBOARD_LOCATION_CLIPBOARD: u32 = 0
+pub const TERMY_CLIPBOARD_LOCATION_PRIMARY: u32 = 1
+
+pub const TERMY_CLIPBOARD_DENIED: u32 = 1
+pub const TERMY_CLIPBOARD_UNAVAILABLE: u32 = 2
+pub const TERMY_CLIPBOARD_BUSY: u32 = 3
+pub const TERMY_CLIPBOARD_IO: u32 = 4
+
+@repr(C)
+@derive(Copy)
+pub struct TermyClipboardItem { mime: TermyStr, data: std.ffi.Ptr<u8>, len: u64 }
+
+@repr(C)
+@derive(Copy)
+pub struct TermyClipboardWrite {
+    location: u32,
+    item_count: u64,
+    alias_count: u64,
+    password: TermyStr,
+    name: TermyStr,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct TermyClipboardMimeRead {
+    location: u32,
+    list_types: bool,
+    ask: bool,
+    mimes: TermyStr,
+    password: TermyStr,
+    name: TermyStr,
+}
+
+/// What C borrows from: the write taken last and the joined lists.
+pub struct Held {
+    write: Option<engine.terminal.ClipboardWrite> = .None,
+    aliases: Vec<str> = [],
+    mimes: str = "",
+}
+
+priv fn location(l: engine.input.ClipboardLocation) -> u32 {
+    match l {
+        .Clipboard => TERMY_CLIPBOARD_LOCATION_CLIPBOARD,
+        .Primary => TERMY_CLIPBOARD_LOCATION_PRIMARY,
+    }
+}
+
+/// The password and name of a request, or two NULLs.
+priv fn credential_of(c: Option<engine.terminal.ClipboardCredential>) -> (TermyStr, TermyStr) needs { Shim, std.Unsafe } {
+    match c {
+        .Some(c) => (TermyStr.of(.Some(c.password)), TermyStr.of(.Some(c.name))),
+        .None => (NO_STR, NO_STR),
+    }
+}
+
+/// The strings of a C array of `termy_str_t`, copied.
+priv fn strs(p: Option<std.ffi.Ptr<TermyStr>>, n: u64) -> Vec<str> needs { Shim, std.Unsafe } fails { Error } {
+    if !check_slice(p is .None, n, 16)? { return [] }
+    let .Some(p) = p else { return [] }
+    let out: Vec<str> = []
+    for i in 0..n {
+        let s = p.read_at(i)
+        out.push(utf8(opt(s.ptr), s.len)?)
+    }
+    out
+}
+
+@export("termy_terminal_take_clipboard_write")
+pub fn termy_terminal_take_clipboard_write(t: u64, out: Option<std.ffi.MutPtr<TermyClipboardWrite>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_take_clipboard_write(t, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_take_clipboard_write(t: u64, out: Option<std.ffi.MutPtr<TermyClipboardWrite>>) needs { Shim, std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    let taken = std.hot.with_box_mut<TermyTerminal, Option<TermyClipboardWrite>>(t) { mut h => h.take_write() }
+    write(out, taken ?? fail Error.not_found())?
+}
+
+priv fn TermyTerminal.take_write(mut h: TermyTerminal) -> Option<TermyClipboardWrite> needs { Shim, std.Unsafe } {
+    h.rows.clear()
+    let .Some(taken) = h.terminal.take_clipboard_write() else { return .None }
+    h.clipboard.aliases = [std.text.join(a.1, " ") for a in taken.aliases]
+    h.clipboard.write = .Some(move taken)
+    let .Some(w) = h.clipboard.write else { return .None }
+    let (password, name) = credential_of(w.credential)
+    .Some(TermyClipboardWrite {
+        location: location(w.location),
+        item_count: w.items.len(),
+        alias_count: w.aliases.len(),
+        password,
+        name,
+    })
+}
+
+@export("termy_terminal_clipboard_write_item")
+pub fn termy_terminal_clipboard_write_item(t: u64, index: u64, out: Option<std.ffi.MutPtr<TermyClipboardItem>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_clipboard_write_item(t, index, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_clipboard_write_item(t: u64, index: u64, out: Option<std.ffi.MutPtr<TermyClipboardItem>>) needs { Shim, std.Unsafe } fails { Error } {
+    let t = handle(t)?
+    let item = std.hot.with_box<TermyTerminal, Option<TermyClipboardItem>>(t) { h => write_item(h.clipboard, index) }
+    write(out, item ?? fail Error.not_found())?
+}
+
+priv fn write_item(held: Held, index: u64) -> Option<TermyClipboardItem> needs { Shim, std.Unsafe } {
+    let .Some(w) = held.write else { return .None }
+    if index >= w.items.len() { return .None }
+    .Some(TermyClipboardItem {
+        mime: TermyStr.of(.Some(w.items[index].0)),
+        data: bytes_ptr(w.items[index].1),
+        len: w.items[index].1.len(),
+    })
+}
+
+@export("termy_terminal_clipboard_write_alias")
+pub fn termy_terminal_clipboard_write_alias(t: u64, index: u64, target: Option<std.ffi.MutPtr<TermyStr>>, aliases: Option<std.ffi.MutPtr<TermyStr>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_clipboard_write_alias(t, index, target, aliases)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_clipboard_write_alias(t: u64, index: u64, target: Option<std.ffi.MutPtr<TermyStr>>, aliases: Option<std.ffi.MutPtr<TermyStr>>) needs { Shim, std.Unsafe } fails { Error } {
+    let t = handle(t)?
+    let alias = std.hot.with_box<TermyTerminal, Option<(TermyStr, TermyStr)>>(t) { h => write_alias(h.clipboard, index) }
+    let (mime, joined) = alias ?? fail Error.not_found()
+    write(target, mime)?
+    write(aliases, joined)?
+}
+
+priv fn write_alias(held: Held, index: u64) -> Option<(TermyStr, TermyStr)> needs { Shim, std.Unsafe } {
+    let .Some(w) = held.write else { return .None }
+    if index >= w.aliases.len() { return .None }
+    .Some((TermyStr.of(.Some(w.aliases[index].0)), TermyStr.of(.Some(held.aliases[index]))))
+}
+
+@export("termy_terminal_pending_clipboard_mime_read")
+pub fn termy_terminal_pending_clipboard_mime_read(t: u64, out: Option<std.ffi.MutPtr<TermyClipboardMimeRead>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_pending_clipboard_mime_read(t, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_pending_clipboard_mime_read(t: u64, out: Option<std.ffi.MutPtr<TermyClipboardMimeRead>>) needs { Shim, std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    let read = std.hot.with_box_mut<TermyTerminal, Option<TermyClipboardMimeRead>>(t) { mut h => h.pending_mime_read() }
+    write(out, read ?? fail Error.not_found())?
+}
+
+priv fn TermyTerminal.pending_mime_read(mut h: TermyTerminal) -> Option<TermyClipboardMimeRead> needs { Shim, std.Unsafe } {
+    let .Some(joined) = pending_mimes(h.terminal) else { return .None }
+    // A caller can query the same pending read again while borrowing its MIME list.
+    if h.clipboard.mimes != joined { h.clipboard.mimes = move joined }
+    let .Some(read) = h.terminal.pending_clipboard_mime_read() else { return .None }
+    // These point into the engine's pending read, which lives until it is answered.
+    let (password, name) = credential_of(read.credential)
+    let list_types = read.mimes is .None
+    .Some(TermyClipboardMimeRead {
+        location: location(read.location),
+        list_types,
+        ask: read.ask,
+        mimes: if list_types { NO_STR } else { TermyStr.of(.Some(h.clipboard.mimes)) },
+        password,
+        name,
+    })
+}
+
+priv fn pending_mimes(t: engine.terminal.Terminal) -> Option<str> {
+    let .Some(read) = t.pending_clipboard_mime_read() else { return .None }
+    if read.mimes is .Some(mimes) { .Some(std.text.join(mimes, " ")) } else { .Some("") }
+}
+
+@export("termy_terminal_answer_clipboard_types")
+pub fn termy_terminal_answer_clipboard_types(t: u64, types: Option<std.ffi.Ptr<TermyStr>>, count: u64) -> bool {
+    let r = false
+    provide { Shim, std.Unsafe } { let _ = Shim.call({ _ => { r = terminal_answer_clipboard_types(t, types, count) ?? false; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+priv fn terminal_answer_clipboard_types(t: u64, types: Option<std.ffi.Ptr<TermyStr>>, count: u64) -> bool needs { Shim, std.Unsafe } fails { Error } {
+    let types = strs(types, count)?
+    let t = attached(t)?
+    std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.answer_clipboard_types(types)
+    }
+}
+
+@export("termy_terminal_answer_clipboard_data")
+pub fn termy_terminal_answer_clipboard_data(t: u64, items: Option<std.ffi.Ptr<TermyClipboardItem>>, count: u64) -> bool {
+    let r = false
+    provide { Shim, std.Unsafe } { let _ = Shim.call({ _ => { r = terminal_answer_clipboard_data(t, items, count) ?? false; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+priv fn terminal_answer_clipboard_data(t: u64, items: Option<std.ffi.Ptr<TermyClipboardItem>>, count: u64) -> bool needs { Shim, std.Unsafe } fails { Error } {
+    let copies: Vec<(str, Vec<u8>)> = []
+    if check_slice(items is .None, count, 32)? && items is .Some(items) {
+        for i in 0..count {
+            let item = items.read_at(i)
+            let mime = utf8(opt(item.mime.ptr), item.mime.len)?
+            copies.push((mime, bytes(opt(item.data), item.len)?))
+        }
+    }
+    let pairs: Vec<(view str, [u8])> = []
+    for i in 0..copies.len() { pairs.push(borrowed(copies[i])) }
+    let t = attached(t)?
+    std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.answer_clipboard_data(pairs)
+    }
+}
+
+priv fn borrowed(item: (str, Vec<u8>)) -> (view str, [u8]) { (item.0, item.1.view_of()) }
+
+@export("termy_terminal_refuse_clipboard_mime_read")
+pub fn termy_terminal_refuse_clipboard_mime_read(t: u64, error: u32) -> bool {
+    let r = false
+    provide { Shim, std.Unsafe } { let _ = Shim.call({ _ => { r = terminal_refuse_clipboard_mime_read(t, error) ?? false; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+priv fn terminal_refuse_clipboard_mime_read(t: u64, error: u32) -> bool needs { Shim, std.Unsafe } fails { Error } {
+    let error: engine.terminal.ClipboardError = if error == TERMY_CLIPBOARD_DENIED { .Denied }
+        else if error == TERMY_CLIPBOARD_UNAVAILABLE { .Unavailable }
+        else if error == TERMY_CLIPBOARD_BUSY { .Busy }
+        else if error == TERMY_CLIPBOARD_IO { .Io }
+        else { return false }
+    let t = attached(t)?
+    std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.refuse_clipboard_mime_read(error)
+    }
+}
+
+@export("termy_terminal_paste_event")
+pub fn termy_terminal_paste_event(t: u64, loc: u32, types: Option<std.ffi.Ptr<TermyStr>>, count: u64) -> bool {
+    let r = false
+    provide { Shim, std.Unsafe } { let _ = Shim.call({ _ => { r = terminal_paste_event(t, loc, types, count) ?? false; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+priv fn terminal_paste_event(t: u64, loc: u32, types: Option<std.ffi.Ptr<TermyStr>>, count: u64) -> bool needs { Shim, std.Unsafe } fails { Error } {
+    let loc: engine.input.ClipboardLocation = if loc == TERMY_CLIPBOARD_LOCATION_CLIPBOARD { .Clipboard }
+        else if loc == TERMY_CLIPBOARD_LOCATION_PRIMARY { .Primary }
+        else { return false }
+    let types = strs(types, count)?
+    let t = attached(t)?
+    std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.paste_event(loc, types)
+    }
+}

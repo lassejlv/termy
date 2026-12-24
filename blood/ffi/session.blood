@@ -1,0 +1,296 @@
+/// The session handle: a shell on a pty feeding a terminal on its own IO thread.
+namespace ffi
+
+@repr(C)
+@derive(Copy)
+pub struct TermySessionOptions {
+    cols: u16,
+    rows: u16,
+    program: std.ffi.Ptr<u8>,
+    args: std.ffi.Ptr<std.ffi.Ptr<u8>>,
+    args_len: u64,
+    env: std.ffi.Ptr<std.ffi.Ptr<u8>>,
+    env_len: u64,
+    cwd: std.ffi.Ptr<u8>,
+}
+
+@repr(C)
+@derive(Copy, Eq, Show, Default)
+pub struct TermyExitStatus { exited: bool = false, code: i32 = 0, signal: i32 = 0 }
+
+/// What a `termy_session_t *` points to: a `Shared` of this in a box.
+pub struct TermySession {
+    session: engine.session.Session,
+    /// The handle lent to `termy_session_with_terminal` callbacks; it keeps their event queue
+    /// between calls. Used only while the session's terminal lock is held.
+    lent: u64,
+    /// Identifies this session's callbacks on its IO thread.
+    token: u64,
+    /// The host's callbacks, owned by `shim.c`; `tap` is 0 without one.
+    wake: u64,
+    tap: std.sync.Mutex<u64>,
+}
+
+/// What the pty and the IO thread run on.
+priv layer System = { std.sys.Host, std.os.Libc, engine.pty.Sys, engine.thread.Sys }
+
+/// The C half of the callbacks: which session holds a thread is thread-local there.
+pub extern service Callbacks {
+    fn io_new(wake: Option<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>>, tap: Option<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, [u8]) -> ()>>, userdata: Option<std.ffi.Ptr<u8>>, token: u64) -> u64 = "termy_ffi_io_new";
+    fn io_free(c: u64) = "termy_ffi_io_free";
+    fn io_token() -> u64 = "termy_ffi_io_token";
+    fn holds(session: u64) -> bool = "termy_ffi_holds";
+    fn with_terminal(f: std.ffi.CFn<fn(u64, Option<std.ffi.Ptr<u8>>) -> ()>, terminal: u64, userdata: Option<std.ffi.Ptr<u8>>, session: u64) = "termy_ffi_with_terminal";
+    @c_symbol("termy_ffi_wake") fn wake() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    @c_symbol("termy_ffi_tap") fn tap() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, [u8]) -> ()>;
+}
+
+/// An error as Rust's `io::Error` prints it.
+priv fn os_error(what: str, code: i32) -> Error {
+    Error.msg(TERMY_ERR_IO, "$what: ${std.os.Errno { code }.message()} (os error $code)")
+}
+
+/// A C array of NUL-terminated strings, copied.
+priv fn strings(p: Option<std.ffi.Ptr<std.ffi.Ptr<u8>>>, len: u64) -> Vec<str> needs { Shim, std.Unsafe } fails { Error } {
+    if !check_slice(p is .None, len, 8)? { return [] }
+    let .Some(p) = p else { return [] }
+    let out: Vec<str> = []
+    for i in 0..len { out.push(c_str(opt(p.read_at(i)))?) }
+    out
+}
+
+priv fn session_options(config: engine.config.Config, opts: Option<std.ffi.Ptr<TermySessionOptions>>) -> engine.session.SessionOptions needs { Shim, std.Unsafe, engine.pty.Sys, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
+    let .Some(p) = opts else { return options_from(config, 80, 24)? }
+    let o = p.read()
+    check_size(o.cols, o.rows)?
+    let so = options_from(config, o.cols, o.rows)?
+    if !o.program.is_null() {
+        so.pty.program = .Some(c_str(opt(o.program))?)
+        so.pty.args = strings(opt(o.args), o.args_len)?
+    }
+    for entry in strings(opt(o.env), o.env_len)? {
+        let at = std.text.find(entry, "=") ?? 0
+        if at == 0 { fail Error.msg(TERMY_ERR_INVALID, "env entries must be KEY=VALUE") }
+        so.pty.env.push((entry[..at].clone(), entry[at + 1..].clone()))
+    }
+    if !o.cwd.is_null() { so.pty.cwd = .Some(c_str(opt(o.cwd))?) }
+    so
+}
+
+priv fn options_from(config: engine.config.Config, cols: u16, rows: u16) -> engine.session.SessionOptions needs { engine.pty.Sys, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
+    engine.session.SessionOptions.from_config(config, cols, rows) catch { std.os.Errno { code } => fail os_error("cannot start session", code) }
+}
+
+/// A copy of the config behind a handle, the default one for `NULL`.
+priv fn config_copy(config: u64) -> engine.config.Config needs { Shim } fails { Error } {
+    if config == 0 { return std.Default.default() }
+    let c = shared<TermyConfig>(config)?
+    defer std.sync.Shared.release<TermyConfig>(move c)
+    c.with { c => c.config.clone() }
+}
+
+@export("termy_session_new")
+pub fn termy_session_new(config: u64, options: Option<std.ffi.Ptr<TermySessionOptions>>, wake: Option<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>>, userdata: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe, Callbacks, System, engine.session.Sys } { Shim.call({ _ => status(try session_new(config, options, wake, userdata, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn session_new(config: u64, options: Option<std.ffi.Ptr<TermySessionOptions>>, wake: Option<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>>, userdata: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe, Callbacks, engine.session.Sys, engine.pty.Sys, std.os.Libc, engine.thread.Sys, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
+    let .Some(out) = out else { fail Error.null() }
+    out.write(0)
+    let opts = session_options(config_copy(config)?, options)?
+    let token = std.sync.next_unique_id()
+    let wake = Callbacks.io_new(wake, .None, userdata, token)
+    if wake == 0 { fail os_error("cannot start session", std.os.ENOMEM) }
+    let session = engine.session.Session.spawn(move opts, engine.callback.Callback { f: Callbacks.wake(), data: wake }) catch {
+        std.os.Errno { code } => {
+            Callbacks.io_free(wake)
+            fail os_error("cannot start session", code)
+        }
+    }
+    out.write(session_box(TermySession { session: move session, lent: detached(), token, wake, tap: std.sync.Mutex.new(0) }))
+}
+
+/// A handle for a session's terminal, with a placeholder in it: the terminals trade places while
+/// a callback runs.
+priv fn detached() -> u64 {
+    let opts = engine.terminal.TerminalOptions { cols: 1, rows: 1, scrollback_lines: 0, sip: engine.intern.fixed_key() }
+    std.hot.box_new_shared(TermyTerminal { terminal: engine.terminal.Terminal.new(opts), backing: .Detached })
+}
+
+priv fn session_box(move s: TermySession) -> u64 needs { Callbacks, engine.pty.Sys, std.os.Libc, engine.thread.Sys } {
+    match move std.hot.try_box_new_shared(move std.sync.Shared.new(move s)) {
+        .Ok(h) => h,
+        .Err(s) => { release_session(move s); 0 }
+    }
+}
+
+priv fn release_session(move s: std.sync.Shared<TermySession>) needs { Callbacks, engine.pty.Sys, std.os.Libc, engine.thread.Sys } {
+    std.sync.Shared.release_with<TermySession>(move s) { move s => s.close() }
+}
+
+/// Stops the IO thread and hangs up the child; then no callback runs any more and what they used
+/// goes too.
+priv fn TermySession.close(move s: TermySession) needs { Callbacks, engine.pty.Sys, std.os.Libc, engine.thread.Sys } {
+    let TermySession { session, lent, wake, tap, .. } = move s
+    session.close()
+    std.hot.box_drop<TermyTerminal>(lent)
+    Callbacks.io_free(wake)
+    Callbacks.io_free(std.sync.Mutex.into_inner(move tap))
+}
+
+@export("termy_session_free")
+pub fn termy_session_free(s: u64) {
+    provide { Shim, Callbacks, System } { let _ = Shim.call({ _ => { session_free(s); TERMY_OK } }, std.ffi.Ctx.null()) }
+}
+
+/// Freeing from inside the session's own callbacks would deadlock or join the IO thread from
+/// itself; the header documents those calls as ignored.
+priv fn session_free(s: u64) needs { Shim, Callbacks, engine.pty.Sys, std.os.Libc, engine.thread.Sys } {
+    if s == 0 || Callbacks.holds(s) || !stop_session(s) { return }
+    Shim.lock()
+    let last = std.hot.box_into_inner<std.sync.Shared<TermySession>>(s)
+    Shim.unlock()
+    release_session(move last)
+}
+
+/// Joins the IO thread while the handle still works, for a wake that is using it. False inside
+/// one of the session's IO callbacks.
+priv fn stop_session(h: u64) -> bool needs { Shim, Callbacks, engine.pty.Sys, std.os.Libc, engine.thread.Sys } {
+    let s = session(h) catch { Error { .. } => return false }
+    defer release_session(move s)
+    if s.with({ s => s.token }) == Callbacks.io_token() { return false }
+    s.with { s => s.session.stop() }
+    true
+}
+
+priv fn session(s: u64) -> std.sync.Shared<TermySession> needs { Shim } fails { Error } { shared<TermySession>(s)? }
+
+@export("termy_session_with_terminal")
+pub fn termy_session_with_terminal(s: u64, f: Option<std.ffi.CFn<fn(u64, Option<std.ffi.Ptr<u8>>) -> ()>>, userdata: Option<std.ffi.Ptr<u8>>) -> u32 {
+    provide { Shim, Callbacks, System } { Shim.call({ _ => status(try session_with_terminal(s, f, userdata)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn session_with_terminal(s: u64, f: Option<std.ffi.CFn<fn(u64, Option<std.ffi.Ptr<u8>>) -> ()>>, userdata: Option<std.ffi.Ptr<u8>>) needs { Shim, Callbacks, engine.pty.Sys, std.os.Libc, engine.thread.Sys } fails { Error } {
+    let h = handle(s)?
+    let .Some(f) = f else { fail Error.null() }
+    if Callbacks.holds(h) { fail Error.msg(TERMY_ERR_BUSY, "terminal already held by this thread") }
+    let s = session(h)?
+    defer release_session(move s)
+    s.with { s => s.session.with_terminal({ mut terminal => lend(s.lent, mut terminal, f, userdata, h) }) }
+}
+
+/// Runs the callback with the session's terminal in the handle `lent`.
+priv fn lend(lent: u64, mut terminal: engine.terminal.Terminal, f: std.ffi.CFn<fn(u64, Option<std.ffi.Ptr<u8>>) -> ()>, userdata: Option<std.ffi.Ptr<u8>>, session: u64) needs { Callbacks } {
+    trade(lent, mut terminal, .Lent)
+    Callbacks.with_terminal(f, lent, userdata, session)
+    trade(lent, mut terminal, .Detached)
+}
+
+priv fn trade(lent: u64, mut terminal: engine.terminal.Terminal, backing: Backing) {
+    std.hot.with_box_mut<TermyTerminal, ()>(lent) { mut h =>
+        h.rows.clear()
+        h.backing = backing
+        std.mem.swap(mut h.terminal, mut terminal)
+    }
+}
+
+@export("termy_session_set_output_tap")
+pub fn termy_session_set_output_tap(s: u64, tap: Option<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, [u8]) -> ()>>, userdata: Option<std.ffi.Ptr<u8>>) -> u32 {
+    provide { Shim, Callbacks, System } { Shim.call({ _ => status(try session_set_output_tap(s, tap, userdata)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn session_set_output_tap(s: u64, tap: Option<std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, [u8]) -> ()>>, userdata: Option<std.ffi.Ptr<u8>>) needs { Shim, Callbacks, engine.pty.Sys, std.os.Libc, engine.thread.Sys } fails { Error } {
+    let h = handle(s)?
+    let s = session(h)?
+    defer release_session(move s)
+    let token = s.with { s => s.token }
+    if Callbacks.holds(h) || Callbacks.io_token() == token {
+        fail Error.msg(TERMY_ERR_BUSY, "cannot change output tap from a session callback")
+    }
+    let next: u64 = 0
+    if tap is .Some(_) {
+        next = Callbacks.io_new(.None, tap, userdata, token)
+        if next == 0 { fail os_error("cannot set output tap", std.os.ENOMEM) }
+    }
+    s.with { s => s.replace_tap(next) }
+}
+
+/// The old tap is not running any more once `set_output_tap` returns.
+priv fn TermySession.replace_tap(s: TermySession, next: u64) needs { Callbacks } {
+    s.tap.with { mut tap =>
+        s.session.set_output_tap(if next == 0 { .None } else { .Some(engine.session.OutputTap { f: Callbacks.tap(), data: next }) })
+        Callbacks.io_free(tap)
+        tap = next
+    }
+}
+
+@export("termy_session_write")
+pub fn termy_session_write(s: u64, bytes: Option<std.ffi.Ptr<u8>>, len: u64) -> u32 {
+    provide { Shim, Callbacks, System } {
+        let checked = Shim.call({ _ => status(try feed_arguments(s, bytes is .None, len)) }, std.ffi.Ctx.null())
+        if checked != TERMY_OK { return checked }
+        Shim.with_bytes({ (_: std.ffi.Ctx, bytes: [u8]) -> u32 => status(try session_write(s, bytes)) }, std.ffi.Ctx.null(), bytes, len)
+    }
+}
+
+priv fn session_write(s: u64, bytes: [u8]) needs { Shim, Callbacks, engine.pty.Sys, std.os.Libc, engine.thread.Sys } fails { Error } {
+    let s = session(s)?
+    defer release_session(move s)
+    s.with { s => s.session.write(bytes) }
+}
+
+@export("termy_session_resize")
+pub fn termy_session_resize(s: u64, cols: u16, rows: u16, px_width: u16, px_height: u16) -> u32 {
+    provide { Shim, Callbacks, System, engine.session.Sys } { Shim.call({ _ => status(try session_resize(s, cols, rows, px_width, px_height)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn session_resize(s: u64, cols: u16, rows: u16, px_width: u16, px_height: u16) needs { Shim, Callbacks, engine.pty.Sys, std.os.Libc, engine.thread.Sys, engine.session.Sys } fails { Error } {
+    let h = handle(s)?
+    check_size(cols, rows)?
+    if Callbacks.holds(h) { fail Error.msg(TERMY_ERR_BUSY, "resize from inside with_terminal") }
+    let s = session(h)?
+    defer release_session(move s)
+    let r = s.with { s => try s.session.resize(cols, rows, px_width, px_height) }
+    if r is .Err(e) { fail os_error("resize failed", e.code) }
+}
+
+@export("termy_session_is_alive")
+pub fn termy_session_is_alive(s: u64) -> bool {
+    let r: bool = false
+    provide { Shim, Callbacks, System } { let _ = Shim.call({ _ => { r = session_is_alive(s) ?? false; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+priv fn session_is_alive(s: u64) -> bool needs { Shim, Callbacks, engine.pty.Sys, std.os.Libc, engine.thread.Sys } fails { Error } {
+    let s = session(s)?
+    defer release_session(move s)
+    s.with { s => s.session.is_alive() }
+}
+
+@export("termy_session_pid")
+pub fn termy_session_pid(s: u64) -> u32 {
+    let r: u32 = 0
+    provide { Shim, Callbacks, System } { let _ = Shim.call({ _ => { r = session_pid(s) ?? 0; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+priv fn session_pid(s: u64) -> u32 needs { Shim, Callbacks, engine.pty.Sys, std.os.Libc, engine.thread.Sys } fails { Error } {
+    let s = session(s)?
+    defer release_session(move s)
+    s.with { s => s.session.pid() }
+}
+
+@export("termy_session_exit_status")
+pub fn termy_session_exit_status(s: u64, out: Option<std.ffi.MutPtr<TermyExitStatus>>) -> u32 {
+    provide { Shim, Callbacks, System, std.Unsafe } { Shim.call({ _ => status(try session_exit_status(s, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn session_exit_status(s: u64, out: Option<std.ffi.MutPtr<TermyExitStatus>>) needs { Shim, Callbacks, engine.pty.Sys, std.os.Libc, engine.thread.Sys, std.Unsafe } fails { Error } {
+    let s = session(s)?
+    defer release_session(move s)
+    let status = s.with { s => s.session.exit_status() }
+    write(out, match status {
+        .Some(st) => TermyExitStatus { exited: true, code: st.code() ?? -1, signal: st.signal() ?? 0 },
+        .None => TermyExitStatus {},
+    })?
+}

@@ -1,0 +1,160 @@
+/// What programs report about themselves: OSC 7501 program status records, OSC 9;4 progress,
+/// the OSC 22 pointer shape, XTSMPOINTER and the DECSWBV bell volume.
+namespace ffi
+
+pub const TERMY_STATUS_IDLE: u32 = 0
+pub const TERMY_STATUS_WORKING: u32 = 1
+pub const TERMY_STATUS_DONE: u32 = 2
+pub const TERMY_STATUS_BLOCKED: u32 = 3
+pub const TERMY_STATUS_ERROR: u32 = 4
+
+pub const TERMY_PROGRESS_NONE: u32 = 0
+pub const TERMY_PROGRESS_NORMAL: u32 = 1
+pub const TERMY_PROGRESS_ERROR: u32 = 2
+pub const TERMY_PROGRESS_INDETERMINATE: u32 = 3
+pub const TERMY_PROGRESS_PAUSED: u32 = 4
+
+pub const TERMY_POINTER_HIDE_NEVER: u32 = 0
+pub const TERMY_POINTER_HIDE_UNLESS_TRACKING: u32 = 1
+pub const TERMY_POINTER_HIDE_ALWAYS: u32 = 2
+pub const TERMY_POINTER_HIDE_EVEN_OUTSIDE: u32 = 3
+
+pub const TERMY_BLOCKED_NONE: u32 = 0
+pub const TERMY_BLOCKED_PERMISSION: u32 = 1
+pub const TERMY_BLOCKED_QUESTION: u32 = 2
+pub const TERMY_BLOCKED_AUTH: u32 = 3
+
+@repr(C)
+@derive(Copy)
+pub struct TermyStatusRecord {
+    id: std.ffi.Ptr<u8>,
+    id_len: u64,
+    state: u32,
+    kind: u32,
+    progress: i32,
+    app: std.ffi.Ptr<u8>,
+    app_len: u64,
+    title: std.ffi.Ptr<u8>,
+    title_len: u64,
+    msg: std.ffi.Ptr<u8>,
+    msg_len: u64,
+    indicator: i32,
+    title_color: i32,
+}
+
+/// 0xRRGGBB, or -1 for none.
+priv fn rgb_or_none(c: Option<engine.terminal.Rgb>) -> i32 {
+    if c is .Some(c) { c.r.to_i32() << 16 | c.g.to_i32() << 8 | c.b.to_i32() } else { -1 }
+}
+
+@export("termy_terminal_status_count")
+pub fn termy_terminal_status_count(t: u64) -> u64 {
+    let r: u64 = 0
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, u64>(t, { h => h.terminal.program_status().records().len() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+@export("termy_terminal_status_record")
+pub fn termy_terminal_status_record(t: u64, index: u64, out: Option<std.ffi.MutPtr<TermyStatusRecord>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_status_record(t, index, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_status_record(t: u64, index: u64, out: Option<std.ffi.MutPtr<TermyStatusRecord>>) needs { Shim, std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    let record = std.hot.with_box<TermyTerminal, Option<TermyStatusRecord>>(t, { h => record_at(h.terminal.program_status(), index) })
+    write(out, record ?? fail Error.not_found())?
+}
+
+priv fn record_at(status: engine.terminal.ProgramStatus, index: u64) -> Option<TermyStatusRecord> needs { Shim, std.Unsafe } {
+    if index >= status.records().len() { return .None }
+    .Some(record_of(status, status.records()[index]))
+}
+
+priv fn record_of(status: engine.terminal.ProgramStatus, record: engine.terminal.StatusRecord) -> TermyStatusRecord needs { Shim, std.Unsafe } {
+    let id = TermyStr.of(.Some(record.id()))
+    let app = TermyStr.of(status.app(record))
+    let title = TermyStr.of(record.title())
+    let msg = TermyStr.of(record.msg())
+    TermyStatusRecord {
+        id: id.ptr,
+        id_len: id.len,
+        state: match record.state() {
+            .Idle => TERMY_STATUS_IDLE,
+            .Working => TERMY_STATUS_WORKING,
+            .Done => TERMY_STATUS_DONE,
+            .Blocked => TERMY_STATUS_BLOCKED,
+            .Error => TERMY_STATUS_ERROR,
+        },
+        kind: match record.kind() {
+            .None => TERMY_BLOCKED_NONE,
+            .Some(.Permission) => TERMY_BLOCKED_PERMISSION,
+            .Some(.Question) => TERMY_BLOCKED_QUESTION,
+            .Some(.Auth) => TERMY_BLOCKED_AUTH,
+        },
+        progress: if record.progress() is .Some(p) { p.to_i32() } else { -1 },
+        app: app.ptr,
+        app_len: app.len,
+        title: title.ptr,
+        title_len: title.len,
+        msg: msg.ptr,
+        msg_len: msg.len,
+        indicator: rgb_or_none(record.indicator()),
+        title_color: rgb_or_none(record.title_color()),
+    }
+}
+
+@export("termy_terminal_program_exited")
+pub fn termy_terminal_program_exited(t: u64) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_program_exited(t)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_program_exited(t: u64) needs { Shim } fails { Error } {
+    let t = attached(t)?
+    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.program_exited()
+    }
+}
+
+@export("termy_terminal_progress")
+pub fn termy_terminal_progress(t: u64, state: Option<std.ffi.MutPtr<u32>>, value: Option<std.ffi.MutPtr<u8>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_progress(t, state, value)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_progress(t: u64, state: Option<std.ffi.MutPtr<u32>>, value: Option<std.ffi.MutPtr<u8>>) needs { std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    let progress = std.hot.with_box<TermyTerminal, engine.terminal.Progress>(t, { h => h.terminal.progress() })
+    write(state, match progress.state {
+        .None => TERMY_PROGRESS_NONE,
+        .Normal => TERMY_PROGRESS_NORMAL,
+        .Error => TERMY_PROGRESS_ERROR,
+        .Indeterminate => TERMY_PROGRESS_INDETERMINATE,
+        .Paused => TERMY_PROGRESS_PAUSED,
+    })?
+    write(value, progress.value)?
+}
+
+@export("termy_terminal_pointer_shape")
+pub fn termy_terminal_pointer_shape(t: u64, name: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_pointer_shape(t, name, len)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_pointer_shape(t: u64, name: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    let shape = std.hot.with_box<TermyTerminal, Option<engine.terminal.PointerShape>>(t, { h => h.terminal.pointer_shape() })
+    if shape is .Some(shape) { write_str(.Some(shape.name()), name, len)? } else { write_str(.None, name, len)? }
+}
+
+@export("termy_terminal_pointer_hide")
+pub fn termy_terminal_pointer_hide(t: u64) -> u32 {
+    let r: u32 = TERMY_POINTER_HIDE_UNLESS_TRACKING
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, u32>(t, { h => match h.terminal.pointer_mode() { .Never => TERMY_POINTER_HIDE_NEVER, .UnlessTracking => TERMY_POINTER_HIDE_UNLESS_TRACKING, .Always => TERMY_POINTER_HIDE_ALWAYS, .Hidden => TERMY_POINTER_HIDE_EVEN_OUTSIDE } }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+@export("termy_terminal_bell_volume")
+pub fn termy_terminal_bell_volume(t: u64) -> u8 {
+    let r: u8 = 8
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, u8>(t, { h => h.terminal.bell_volume() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}

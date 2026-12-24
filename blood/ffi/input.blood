@@ -458,3 +458,88 @@ priv fn encode_focus(focused: bool, modes: Option<std.ffi.Ptr<TermyInputModes>>,
     engine.input.encode_focus(focused, modes, mut out)
     copy_out(out, buf, cap, len)?
 }
+
+@export("termy_terminal_encode_key")
+pub fn termy_terminal_encode_key(t: u64, event: Option<std.ffi.Ptr<TermyKeyEvent>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_encode_key(t, event, buf, cap, len)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_encode_key(t: u64, event: Option<std.ffi.Ptr<TermyKeyEvent>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let input = key_event(event)?
+    let t = attached(t)?
+    let out: Vec<u8> = []
+    std.hot.with_box<TermyTerminal, ()>(t) { h => h.terminal.encode_key(input.event(), mut out) }
+    copy_out(out, buf, cap, len)?
+}
+
+@export("termy_terminal_unlock_user_defined_keys")
+pub fn termy_terminal_unlock_user_defined_keys(t: u64, clear: bool) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_unlock_user_defined_keys(t, clear)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_unlock_user_defined_keys(t: u64, clear: bool) needs { Shim } fails { Error } {
+    let t = attached(t)?
+    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.unlock_user_defined_keys(clear)
+    }
+}
+
+@export("termy_encode_clipboard_reply")
+pub fn termy_encode_clipboard_reply(selection: u8, data: Option<std.ffi.Ptr<u8>>, data_len: u64, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try encode_clipboard_reply(selection, data, data_len, buf, cap, len)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn encode_clipboard_reply(selection: u8, data: Option<std.ffi.Ptr<u8>>, data_len: u64, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let data = bytes(data, data_len)?
+    let out: Vec<u8> = []
+    engine.terminal.encode_clipboard_reply(selection, data, mut out)
+    copy_out(out, buf, cap, len)?
+}
+
+@export("termy_terminal_mouse_highlight")
+pub fn termy_terminal_mouse_highlight(t: u64, ev: Option<std.ffi.Ptr<TermyMouseEvent>>) -> bool {
+    let r = false
+    provide { Shim, std.Unsafe } { let _ = Shim.call({ _ => { r = terminal_mouse_highlight(t, ev) ?? false; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+priv fn terminal_mouse_highlight(t: u64, ev: Option<std.ffi.Ptr<TermyMouseEvent>>) -> bool needs { Shim, std.Unsafe } fails { Error } {
+    let ev = read(ev)?.to_engine()?
+    let t = attached(t)?
+    std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.mouse_highlight(ev)
+    }
+}
+
+@export("termy_terminal_locator_event")
+pub fn termy_terminal_locator_event(t: u64, ev: Option<std.ffi.Ptr<TermyMouseEvent>>) -> bool {
+    let r = false
+    provide { Shim, std.Unsafe } { let _ = Shim.call({ _ => { r = terminal_locator_event(t, ev) ?? false; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+priv fn terminal_locator_event(t: u64, ev: Option<std.ffi.Ptr<TermyMouseEvent>>) -> bool needs { Shim, std.Unsafe } fails { Error } {
+    let ev = read(ev)?.to_engine()?
+    let t = attached(t)?
+    std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.locator_event(ev)
+    }
+}
+
+@export("termy_terminal_mouse_highlight_range")
+pub fn termy_terminal_mouse_highlight_range(t: u64, start_x: Option<std.ffi.MutPtr<u16>>, start_y: Option<std.ffi.MutPtr<u16>>, end_x: Option<std.ffi.MutPtr<u16>>, end_y: Option<std.ffi.MutPtr<u16>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_mouse_highlight_range(t, start_x, start_y, end_x, end_y)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_mouse_highlight_range(t: u64, start_x: Option<std.ffi.MutPtr<u16>>, start_y: Option<std.ffi.MutPtr<u16>>, end_x: Option<std.ffi.MutPtr<u16>>, end_y: Option<std.ffi.MutPtr<u16>>) needs { std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    let range = std.hot.with_box<TermyTerminal, Option<((u16, u16), (u16, u16))>>(t, { h => h.terminal.mouse_highlight_range() })
+    let (start, end) = range ?? fail Error.not_found()
+    write(start_x, start.0)?
+    write(start_y, start.1)?
+    write(end_x, end.0)?
+    write(end_y, end.1)?
+}

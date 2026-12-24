@@ -1,0 +1,251 @@
+/// The window as programs see it: XTWINOPS window operations, the window state the reports
+/// answer from, the icon label, and the security policy for risky sequences.
+namespace ffi
+
+pub const TERMY_WINDOW_DEICONIFY: u32 = 1
+pub const TERMY_WINDOW_ICONIFY: u32 = 2
+pub const TERMY_WINDOW_MOVE: u32 = 3
+pub const TERMY_WINDOW_RAISE: u32 = 5
+pub const TERMY_WINDOW_LOWER: u32 = 6
+pub const TERMY_WINDOW_RESTORE: u32 = 7
+pub const TERMY_WINDOW_MAXIMIZE: u32 = 8
+pub const TERMY_WINDOW_MAXIMIZE_VERTICALLY: u32 = 9
+pub const TERMY_WINDOW_MAXIMIZE_HORIZONTALLY: u32 = 10
+pub const TERMY_WINDOW_FULL_SCREEN_EXIT: u32 = 11
+pub const TERMY_WINDOW_FULL_SCREEN_ENTER: u32 = 12
+pub const TERMY_WINDOW_FULL_SCREEN_TOGGLE: u32 = 13
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct TermyWindowOp { kind: u32, x: i32, y: i32 }
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct TermyWindowState {
+    iconified: bool,
+    has_position: bool,
+    x: i32,
+    y: i32,
+    screen_width: u32,
+    screen_height: u32,
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct TermySecurityPolicy {
+    allow_title_report: bool,
+    allow_udk: bool,
+    allow_font_change: bool,
+    allow_log_file: bool,
+}
+
+priv fn TermySecurityPolicy.of(p: engine.terminal.SecurityPolicy) -> TermySecurityPolicy {
+    TermySecurityPolicy {
+        allow_title_report: p.allow_title_report,
+        allow_udk: p.allow_udk,
+        allow_font_change: p.allow_font_change,
+        allow_log_file: p.allow_log_file,
+    }
+}
+
+@export("termy_terminal_event_window_op")
+pub fn termy_terminal_event_window_op(t: u64, out: Option<std.ffi.MutPtr<TermyWindowOp>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_event_window_op(t, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_event_window_op(t: u64, out: Option<std.ffi.MutPtr<TermyWindowOp>>) needs { std.Unsafe } fails { Error } {
+    let t = handle(t)?
+    let op = std.hot.with_box<TermyTerminal, Option<TermyWindowOp>>(t) { h => window_op_of(h.event) }
+    write(out, op ?? fail Error.not_found())?
+}
+
+priv fn window_op_of(event: Option<engine.terminal.Event>) -> Option<TermyWindowOp> {
+    let .Some(.WindowOp(op)) = event else { return .None }
+    let plain = TermyWindowOp { kind: 0, x: 0, y: 0 }
+    .Some(match op {
+        .Deiconify => TermyWindowOp { kind: TERMY_WINDOW_DEICONIFY, ..plain },
+        .Iconify => TermyWindowOp { kind: TERMY_WINDOW_ICONIFY, ..plain },
+        .Move { x, y } => TermyWindowOp { kind: TERMY_WINDOW_MOVE, x, y },
+        .Raise => TermyWindowOp { kind: TERMY_WINDOW_RAISE, ..plain },
+        .Lower => TermyWindowOp { kind: TERMY_WINDOW_LOWER, ..plain },
+        .Maximize(how) => TermyWindowOp { kind: match how {
+            .Restore => TERMY_WINDOW_RESTORE,
+            .Both => TERMY_WINDOW_MAXIMIZE,
+            .Vertically => TERMY_WINDOW_MAXIMIZE_VERTICALLY,
+            .Horizontally => TERMY_WINDOW_MAXIMIZE_HORIZONTALLY,
+        }, ..plain },
+        .FullScreen(how) => TermyWindowOp { kind: match how {
+            .Exit => TERMY_WINDOW_FULL_SCREEN_EXIT,
+            .Enter => TERMY_WINDOW_FULL_SCREEN_ENTER,
+            .Toggle => TERMY_WINDOW_FULL_SCREEN_TOGGLE,
+        }, ..plain },
+    })
+}
+
+@export("termy_terminal_set_window_state")
+pub fn termy_terminal_set_window_state(t: u64, state: Option<std.ffi.Ptr<TermyWindowState>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_set_window_state(t, state)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_set_window_state(t: u64, state: Option<std.ffi.Ptr<TermyWindowState>>) needs { std.Unsafe } fails { Error } {
+    let s = read(state)?
+    let t = attached(t)?
+    let state = engine.terminal.WindowState {
+        iconified: s.iconified,
+        position: if s.has_position { .Some((s.x, s.y)) } else { .None },
+        screen: if s.screen_width > 0 && s.screen_height > 0 { .Some((s.screen_width, s.screen_height)) } else { .None },
+    }
+    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.set_window_state(state)
+    }
+}
+
+@export("termy_terminal_icon_name")
+pub fn termy_terminal_icon_name(t: u64, len: Option<std.ffi.MutPtr<u64>>) -> std.ffi.Ptr<u8> {
+    let r: std.ffi.Ptr<u8> = std.ffi.Ptr.null()
+    provide { Shim, std.Unsafe } { let _ = Shim.call({ _ => { r = terminal_icon_name(t, len) ?? std.ffi.Ptr.null(); TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+priv fn terminal_icon_name(t: u64, len: Option<std.ffi.MutPtr<u64>>) -> std.ffi.Ptr<u8> needs { Shim, std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    std.hot.with_box<TermyTerminal, std.ffi.Ptr<u8>>(t, { h => lent_str(h.terminal.icon_name(), len) })
+}
+
+@export("termy_terminal_security_policy")
+pub fn termy_terminal_security_policy(t: u64, out: Option<std.ffi.MutPtr<TermySecurityPolicy>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_security_policy(t, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_security_policy(t: u64, out: Option<std.ffi.MutPtr<TermySecurityPolicy>>) needs { std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    write(out, TermySecurityPolicy.of(std.hot.with_box<TermyTerminal, engine.terminal.SecurityPolicy>(t, { h => h.terminal.security_policy() })))?
+}
+
+@export("termy_terminal_set_security_policy")
+pub fn termy_terminal_set_security_policy(t: u64, policy: Option<std.ffi.Ptr<TermySecurityPolicy>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_set_security_policy(t, policy)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_set_security_policy(t: u64, policy: Option<std.ffi.Ptr<TermySecurityPolicy>>) needs { std.Unsafe } fails { Error } {
+    let p = read(policy)?
+    let t = attached(t)?
+    let policy = engine.terminal.SecurityPolicy {
+        allow_title_report: p.allow_title_report,
+        allow_udk: p.allow_udk,
+        allow_font_change: p.allow_font_change,
+        allow_log_file: p.allow_log_file,
+    }
+    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.set_security_policy(policy)
+    }
+}
+
+@export("termy_config_security")
+pub fn termy_config_security(c: u64, out: Option<std.ffi.MutPtr<TermySecurityPolicy>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try config_security(c, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn config_security(c: u64, out: Option<std.ffi.MutPtr<TermySecurityPolicy>>) needs { Shim, std.Unsafe } fails { Error } {
+    config_value(c, out, { c => TermySecurityPolicy.of(c.security) })?
+}
+
+pub const TERMY_FONT_SET: u32 = 1
+pub const TERMY_FONT_STEP: u32 = 2
+pub const TERMY_FONT_RESET: u32 = 3
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct TermyFontRequest { kind: u32, size: f32, steps: i32 }
+
+@export("termy_terminal_event_font")
+pub fn termy_terminal_event_font(t: u64, out: Option<std.ffi.MutPtr<TermyFontRequest>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_event_font(t, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_event_font(t: u64, out: Option<std.ffi.MutPtr<TermyFontRequest>>) needs { std.Unsafe } fails { Error } {
+    let t = handle(t)?
+    let request = std.hot.with_box<TermyTerminal, Option<TermyFontRequest>>(t) { h => font_request_of(h.event) }
+    write(out, request ?? fail Error.not_found())?
+}
+
+priv fn font_request_of(event: Option<engine.terminal.Event>) -> Option<TermyFontRequest> {
+    let .Some(.FontChange(request)) = event else { return .None }
+    .Some(match request {
+        .Set { size, .. } => TermyFontRequest { kind: TERMY_FONT_SET, size: size ?? 0.0, steps: 0 },
+        .Step(steps) => TermyFontRequest { kind: TERMY_FONT_STEP, size: 0.0, steps },
+        .Reset => TermyFontRequest { kind: TERMY_FONT_RESET, size: 0.0, steps: 0 },
+    })
+}
+
+@export("termy_terminal_set_font")
+pub fn termy_terminal_set_font(t: u64, family: Option<std.ffi.Ptr<u8>>, family_len: u64, size: f32) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_set_font(t, family, family_len, size)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_set_font(t: u64, family: Option<std.ffi.Ptr<u8>>, family_len: u64, size: f32) needs { Shim } fails { Error } {
+    let family = utf8(family, family_len)?
+    let t = attached(t)?
+    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.set_font(family, size)
+    }
+}
+
+@export("termy_terminal_set_utf8")
+pub fn termy_terminal_set_utf8(t: u64, utf8: bool) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_set_utf8(t, utf8)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_set_utf8(t: u64, utf8: bool) needs { Shim } fails { Error } {
+    let t = attached(t)?
+    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.set_utf8(utf8)
+    }
+}
+
+@export("termy_terminal_sync_deadline_ms")
+pub fn termy_terminal_sync_deadline_ms(t: u64) -> i64 {
+    let r: i64 = -1
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, i64>(t, { h => left_ms(h.terminal.sync_deadline()) }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+priv fn left_ms(deadline: Option<engine.time.Instant>) -> i64 {
+    if deadline is .Some(at) { (at.since(engine.time.Instant.now()) / 1_000_000).to_i64() } else { -1 }
+}
+
+@export("termy_terminal_flush_sync")
+pub fn termy_terminal_flush_sync(t: u64) -> bool {
+    let r = false
+    provide { Shim, engine.image.file.Sys } { let _ = Shim.call({ _ => { r = flush_sync(t); TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+priv fn flush_sync(t: u64) -> bool needs { engine.image.file.Sys } {
+    ready(t) && std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
+        h.rows.clear()
+        let r = h.terminal.flush_sync()
+        if h.terminal.wants_image_files() { h.terminal.read_image_files() }
+        r
+    }
+}
+
+@export("termy_terminal_commit_sync_if_due")
+pub fn termy_terminal_commit_sync_if_due(t: u64) -> bool {
+    let r = false
+    provide { Shim, engine.image.file.Sys } { let _ = Shim.call({ _ => { r = commit_sync_if_due(t); TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+priv fn commit_sync_if_due(t: u64) -> bool needs { engine.image.file.Sys } {
+    ready(t) && std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
+        h.rows.clear()
+        let r = h.terminal.commit_sync_if_due(engine.time.Instant.now())
+        if h.terminal.wants_image_files() { h.terminal.read_image_files() }
+        r
+    }
+}

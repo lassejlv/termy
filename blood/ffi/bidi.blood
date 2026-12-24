@@ -1,0 +1,37 @@
+/// Right-to-left display order (`termy_terminal_visual_row`) and mirrored glyphs.
+namespace ffi
+
+pub const TERMY_VISUAL_RTL: u8 = 0x01
+pub const TERMY_VISUAL_MIRRORED: u8 = 0x02
+
+@export("termy_terminal_visual_row")
+pub fn termy_terminal_visual_row(t: u64, y: u16, logical: Option<std.ffi.MutPtr<u16>>, flags: Option<std.ffi.MutPtr<u8>>, cap: u64, rtl_paragraph: Option<std.ffi.MutPtr<bool>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_visual_row(t, y, logical, flags, cap, rtl_paragraph)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_visual_row(t: u64, y: u16, logical: Option<std.ffi.MutPtr<u16>>, flags: Option<std.ffi.MutPtr<u8>>, cap: u64, rtl_paragraph: Option<std.ffi.MutPtr<bool>>) needs { Shim, std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    let r = std.hot.with_box_mut<TermyTerminal, Result<(), Error>>(t) { mut h =>
+        h.rows.clear()
+        try visual_row(mut h.terminal, y, logical, flags, cap, rtl_paragraph)
+    }
+    r?
+}
+
+priv fn visual_row(mut t: engine.terminal.Terminal, y: u16, logical: Option<std.ffi.MutPtr<u16>>, flags: Option<std.ffi.MutPtr<u8>>, cap: u64, rtl_paragraph: Option<std.ffi.MutPtr<bool>>) needs { std.Unsafe } fails { Error } {
+    let cols = t.cols()
+    if cap < cols.to_u64() { fail Error.too_small() }
+    let .Some(row) = t.visual_row(y) else { fail Error.not_found() }
+    let .Some(logical) = logical else { fail Error.null() }
+    let .Some(flags) = flags else { fail Error.null() }
+    for x: u16 in 0..cols {
+        logical.write_at(x.to_u64(), row.logical(x))
+        let rtl = if row.is_rtl(x) { TERMY_VISUAL_RTL } else { 0 }
+        let mirrored = if row.is_mirrored(x) { TERMY_VISUAL_MIRRORED } else { 0 }
+        flags.write_at(x.to_u64(), rtl | mirrored)
+    }
+    write(rtl_paragraph, row.is_rtl_paragraph())?
+}
+
+@export("termy_bidi_mirror")
+pub fn termy_bidi_mirror(cp: u32) -> u32 { if engine.text.is_scalar(cp) { engine.bidi.mirror(cp) ?? 0 } else { 0 } }

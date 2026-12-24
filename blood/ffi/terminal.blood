@@ -59,6 +59,52 @@ pub struct TermyCursor { x: u16, y: u16, shape: u32, visible: bool, blinking: bo
 @derive(Copy)
 pub struct TermyEvent { kind: u32, selection: u8, cols: u16, rows: u16, data: std.ffi.Ptr<u8>, len: u64 }
 
+/// What a `termy_terminal_t *` points to: a terminal (owned, or the one a session lent for the
+/// duration of a callback) plus the queues that make one-at-a-time polling and partial reads
+/// possible.
+pub struct TermyTerminal {
+    terminal: engine.terminal.Terminal,
+    backing: Backing,
+    /// Events drained from the engine, not yet handed out.
+    events: std.VecDeque<engine.terminal.Event> = std.VecDeque.new(),
+    /// The event last handed out; `termy_event_t` borrows its payload.
+    event: Option<engine.terminal.Event> = .None,
+    /// The lists of a desktop notification event, joined for C.
+    joined: Option<Joined> = .None,
+    /// OSC 5522 data C borrows.
+    clipboard: Held = Held {},
+    /// Replies taken from the engine; the first `read` bytes were read.
+    output: Vec<u8> = [],
+    read: u64 = 0,
+    /// Viewport rows unpacked from the scrollback, which C borrows until the next change.
+    rows: Vec<(u16, Vec<engine.cell.Cell>)> = [],
+}
+
+@derive(Copy, Eq, Show)
+pub enum Backing {
+    Owned,
+    /// A session's handle inside its callback: `terminal` is the session's, swapped in.
+    Lent,
+    /// A session's handle outside its callback: every call on it fails, and `terminal` is a
+    /// placeholder.
+    Detached,
+}
+
+/// A handle's terminal is there to use: not a session's outside `termy_session_with_terminal`.
+pub fn attached(t: u64) -> u64 fails { Error } {
+    let t = handle(t)?
+    if (std.hot.with_box<TermyTerminal, bool>(t) { h => h.backing == .Detached }) {
+        fail Error.msg(TERMY_ERR_INVALID, "a session's terminal is only usable inside termy_session_with_terminal")
+    }
+    t
+}
+
+pub fn ready(t: u64) -> bool { (try attached(t)) is .Ok(_) }
+
+priv fn new_handle(move opts: engine.terminal.TerminalOptions) -> u64 {
+    std.hot.box_new_shared(TermyTerminal { terminal: engine.terminal.Terminal.new(move opts), backing: .Owned })
+}
+
 pub fn shape(shape: engine.terminal.CursorShape) -> u32 {
     match shape {
         .Block => TERMY_CURSOR_BLOCK,
@@ -67,5 +113,425 @@ pub fn shape(shape: engine.terminal.CursorShape) -> u32 {
     }
 }
 
+pub fn check_size(cols: u16, rows: u16) fails { Error } {
+    let max = engine.terminal.Terminal.MAX_SIZE
+    if cols == 0 || cols > max || rows == 0 || rows > max || engine.terminal.Terminal.bounded_size(cols, rows) != (cols, rows) {
+        fail Error.msg(TERMY_ERR_INVALID, "cols and rows must be 1 to 4096, with at most 1048576 cells")
+    }
+}
+
+/// 0 when the size is refused, or when the system gives no random bytes for the hash tables.
+@export("termy_terminal_new")
+pub fn termy_terminal_new(cols: u16, rows: u16, scrollback: u64) -> u64 {
+    let r: u64 = 0
+    provide { Shim, std.sys.Random.Live } { let _ = Shim.call({ _ => { r = terminal_new(cols, rows, scrollback) ?? 0; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+priv fn terminal_new(cols: u16, rows: u16, scrollback: u64) -> u64 needs { std.sys.Random } fails { Error, std.os.Errno } {
+    check_size(cols, rows)?
+    new_handle(engine.terminal.TerminalOptions { cols, rows, scrollback_lines: scrollback, sip: std.crypto.SipKey.random()? })
+}
+
+@export("termy_terminal_new_with_config")
+pub fn termy_terminal_new_with_config(config: u64, cols: u16, rows: u16) -> u64 {
+    let r: u64 = 0
+    provide { Shim, std.sys.Random.Live } { let _ = Shim.call({ _ => { r = terminal_new_with_config(config, cols, rows) ?? 0; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+priv fn terminal_new_with_config(config: u64, cols: u16, rows: u16) -> u64 needs { Shim, std.sys.Random } fails { Error, std.os.Errno } {
+    check_size(cols, rows)?
+    let sip = std.crypto.SipKey.random()?
+    if config == 0 {
+        let default: engine.config.Config = std.Default.default()
+        return new_handle(default.terminal_options(cols, rows, sip))
+    }
+    let c = shared<TermyConfig>(config)?
+    defer std.sync.Shared.release<TermyConfig>(move c)
+    new_handle(c.with { c => c.config.terminal_options(cols, rows, sip) })
+}
+
+@export("termy_terminal_free")
+pub fn termy_terminal_free(t: u64) {
+    // A session's terminal is never owned here.
+    if t != 0 && (std.hot.with_box<TermyTerminal, bool>(t) { h => h.backing == .Owned }) { std.hot.box_drop<TermyTerminal>(t) }
+}
+
+@export("termy_terminal_feed")
+pub fn termy_terminal_feed(t: u64, bytes: Option<std.ffi.Ptr<u8>>, len: u64) -> u32 {
+    provide { Shim, engine.image.file.Sys } {
+        let checked = Shim.call({ _ => status(try feed_arguments(t, bytes is .None, len)) }, std.ffi.Ctx.null())
+        if checked != TERMY_OK { return checked }
+        Shim.with_bytes({ (_: std.ffi.Ctx, bytes: [u8]) -> u32 => status(try terminal_feed(t, bytes)) }, std.ffi.Ctx.null(), bytes, len)
+    }
+}
+
+priv fn feed_arguments(t: u64, null: bool, len: u64) fails { Error } {
+    let _ = handle(t)?
+    let _ = check_slice(null, len, 1)?
+}
+
+priv fn terminal_feed(t: u64, bytes: [u8]) needs { engine.image.file.Sys } fails { Error } {
+    let t = attached(t)?
+    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.feed(bytes)
+        if h.terminal.wants_image_files() { h.terminal.read_image_files() }
+    }
+}
+
+@export("termy_terminal_resize")
+pub fn termy_terminal_resize(t: u64, cols: u16, rows: u16) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_resize(t, cols, rows)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_resize(t: u64, cols: u16, rows: u16) needs { Shim } fails { Error } {
+    let t = handle(t)?
+    check_size(cols, rows)?
+    let t = attached(t)?
+    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.resize(cols, rows)
+    }
+}
+
+@export("termy_terminal_set_cell_pixel_size")
+pub fn termy_terminal_set_cell_pixel_size(t: u64, width: u16, height: u16) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_set_cell_pixel_size(t, width, height)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_set_cell_pixel_size(t: u64, width: u16, height: u16) needs { Shim } fails { Error } {
+    let t = attached(t)?
+    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.set_cell_pixel_size(width, height)
+    }
+}
+
 pub const TERMY_COLOR_SCHEME_DARK: u32 = 1
 pub const TERMY_COLOR_SCHEME_LIGHT: u32 = 2
+
+@export("termy_terminal_set_color_scheme")
+pub fn termy_terminal_set_color_scheme(t: u64, scheme: u32) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_set_color_scheme(t, scheme)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_set_color_scheme(t: u64, scheme: u32) needs { Shim } fails { Error } {
+    let scheme: engine.terminal.ColorScheme = if scheme == TERMY_COLOR_SCHEME_DARK { .Dark }
+        else if scheme == TERMY_COLOR_SCHEME_LIGHT { .Light }
+        else { fail Error.invalid() }
+    let t = attached(t)?
+    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.set_color_scheme(scheme)
+    }
+}
+
+@export("termy_terminal_color_scheme")
+pub fn termy_terminal_color_scheme(t: u64) -> u32 {
+    let r: u32 = 0
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, u32>(t, { h => match h.terminal.color_scheme() { .Dark => TERMY_COLOR_SCHEME_DARK, .Light => TERMY_COLOR_SCHEME_LIGHT } }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+@export("termy_terminal_cols")
+pub fn termy_terminal_cols(t: u64) -> u16 {
+    let r: u16 = 0
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, u16>(t, { h => h.terminal.cols() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+@export("termy_terminal_rows")
+pub fn termy_terminal_rows(t: u64) -> u16 {
+    let r: u16 = 0
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, u16>(t, { h => h.terminal.rows() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+@export("termy_terminal_cursor")
+pub fn termy_terminal_cursor(t: u64, out: Option<std.ffi.MutPtr<TermyCursor>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_cursor(t, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_cursor(t: u64, out: Option<std.ffi.MutPtr<TermyCursor>>) needs { std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    let c = std.hot.with_box<TermyTerminal, engine.terminal.CursorState>(t, { h => h.terminal.cursor() })
+    write(out, TermyCursor { x: c.x, y: c.y, shape: shape(c.shape), visible: c.visible, blinking: c.blinking })?
+}
+
+@export("termy_terminal_title")
+pub fn termy_terminal_title(t: u64, len: Option<std.ffi.MutPtr<u64>>) -> std.ffi.Ptr<u8> {
+    let r: std.ffi.Ptr<u8> = std.ffi.Ptr.null()
+    provide { Shim, std.Unsafe } { let _ = Shim.call({ _ => { r = title(t, len); TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+priv fn title(t: u64, len: Option<std.ffi.MutPtr<u64>>) -> std.ffi.Ptr<u8> needs { Shim, std.Unsafe } {
+    if !ready(t) { return std.ffi.Ptr.null() }
+    std.hot.with_box<TermyTerminal, std.ffi.Ptr<u8>>(t, { h => lent_str(h.terminal.title(), len) })
+}
+
+/// A borrowed string returned by pointer, or NULL when there is nowhere to put its length.
+pub fn lent_str(s: str, len: Option<std.ffi.MutPtr<u64>>) -> std.ffi.Ptr<u8> needs { Shim, std.Unsafe } {
+    let .Some(len) = len else { return std.ffi.Ptr.null() }
+    len.write(s.len())
+    str_ptr(s)
+}
+
+@export("termy_terminal_read_output")
+pub fn termy_terminal_read_output(t: u64, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_read_output(t, buf, cap, len)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_read_output(t: u64, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let t = handle(t)?
+    if (std.hot.with_box<TermyTerminal, bool>(t) { h => h.output.is_empty() }) {
+        let _ = attached(t)?
+        std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h => h.output = h.terminal.take_output() ?? [] }
+    }
+    let r = std.hot.with_box_mut<TermyTerminal, Result<(), Error>>(t) { mut h => try h.read_replies(buf, cap, len) }
+    r?
+}
+
+priv fn TermyTerminal.read_replies(mut h: TermyTerminal, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let n = std.num.min(h.output.len() - h.read, cap)
+    copy_out(h.output.view_of()[h.read..h.read + n], buf, n, len)?
+    h.read += n
+    if h.read == h.output.len() {
+        h.output = []
+        h.read = 0
+    }
+}
+
+@export("termy_terminal_next_event")
+pub fn termy_terminal_next_event(t: u64, out: Option<std.ffi.MutPtr<TermyEvent>>) -> bool {
+    let r: bool = false
+    provide { Shim, std.Unsafe } { let _ = Shim.call({ _ => { if t != 0 && out is .Some(out) { r = next_event(t, out) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+priv fn next_event(t: u64, out: std.ffi.MutPtr<TermyEvent>) -> bool needs { Shim, std.Unsafe } {
+    let next = std.hot.with_box_mut<TermyTerminal, Option<TermyEvent>>(t) { mut h => h.next_event() }
+    let .Some(event) = next else { return false }
+    out.write(event)
+    true
+}
+
+priv fn TermyTerminal.next_event(mut h: TermyTerminal) -> Option<TermyEvent> needs { Shim, std.Unsafe } {
+    if h.events.is_empty() {
+        if h.backing == .Detached { return .None }
+        h.rows.clear()
+        for e in move h.terminal.drain_events() { h.events.push_back(move e) }
+    }
+    let .Some(event) = h.events.pop_front() else { return .None }
+    h.event = .Some(match move event {
+        // One buffer for C: the title, a NUL byte, then the body.
+        .Notification { title, body } => .Notification { title: "", body: "$title\0$body" },
+        // Likewise the file name, a NUL byte, then the file.
+        .FileDownload { name, data } => {
+            let joined: Vec<u8> = Vec.with_capacity(name.len() + 1 + data.len())
+            joined.push_str(name)
+            joined.push(0)
+            joined.push_bytes(data)
+            .FileDownload { name: "", data: move joined }
+        }
+        event => event,
+    })
+    h.joined = if h.event is .Some(.DesktopNotification(n)) { .Some(Joined.of(n.view())) } else { .None }
+    if h.event is .Some(event) { .Some(event_of(event)) } else { .None }
+}
+
+priv fn payload(kind: u32, data: [u8]) -> TermyEvent needs { Shim } {
+    TermyEvent { kind, selection: 0, cols: 0, rows: 0, data: Shim.ptr(data) ?? std.ffi.Ptr.null(), len: data.len() }
+}
+
+priv fn event_of(event: engine.terminal.Event) -> TermyEvent needs { Shim } {
+    match event {
+        .Title(s) => payload(TERMY_EVENT_TITLE, s),
+        .Bell => payload(TERMY_EVENT_BELL, b""),
+        .ClipboardStore { selection, data } => TermyEvent { selection, ..payload(TERMY_EVENT_CLIPBOARD_STORE, data) },
+        .ClipboardLoad { selection } => TermyEvent { selection, ..payload(TERMY_EVENT_CLIPBOARD_LOAD, b"") },
+        .ClipboardReadRequest { selection } => TermyEvent { selection, ..payload(TERMY_EVENT_CLIPBOARD_READ_REQUEST, b"") },
+        .Cwd(s) => payload(TERMY_EVENT_CWD, s),
+        .Notification { body, .. } => payload(TERMY_EVENT_NOTIFICATION, body),
+        .ResizeRequest { cols, rows } => TermyEvent { cols, rows, ..payload(TERMY_EVENT_RESIZE_REQUEST, b"") },
+        .ProgramStatus => payload(TERMY_EVENT_PROGRAM_STATUS, b""),
+        .Progress(_) => payload(TERMY_EVENT_PROGRESS, b""),
+        .PointerShape(shape) => match shape {
+            .Some(s) => pointer_name(s),
+            .None => payload(TERMY_EVENT_POINTER_SHAPE, b""),
+        },
+        .DesktopNotification(n) => payload(TERMY_EVENT_DESKTOP_NOTIFICATION, n.view().title),
+        .CloseNotification { id } => payload(TERMY_EVENT_CLOSE_NOTIFICATION, id),
+        .NotificationsAliveQuery { id } => payload(TERMY_EVENT_NOTIFICATIONS_ALIVE, id),
+        .WindowOp(_) => payload(TERMY_EVENT_WINDOW_OP, b""),
+        .UserVar { name } => payload(TERMY_EVENT_USER_VAR, name),
+        .RemoteHost(host) => payload(TERMY_EVENT_REMOTE_HOST, host),
+        .Attention(a) => match a {
+            .Once => payload(TERMY_EVENT_ATTENTION, "once"),
+            .Continuous => payload(TERMY_EVENT_ATTENTION, "continuous"),
+            .Stop => payload(TERMY_EVENT_ATTENTION, "stop"),
+        },
+        .Badge(badge) => payload(TERMY_EVENT_BADGE, badge),
+        .FontChange(request) => match request {
+            .Set { family, .. } => payload(TERMY_EVENT_FONT_CHANGE, family),
+            _ => payload(TERMY_EVENT_FONT_CHANGE, b""),
+        },
+        .LogFile(path) => match path {
+            .Some(path) => payload(TERMY_EVENT_LOG_FILE, path),
+            .None => payload(TERMY_EVENT_LOG_FILE, b""),
+        },
+        .Logging(on) => if on { payload(TERMY_EVENT_LOGGING, "start") } else { payload(TERMY_EVENT_LOGGING, "stop") },
+        .AppId(id) => payload(TERMY_EVENT_APP_ID, id),
+        .ClipboardWrite => payload(TERMY_EVENT_CLIPBOARD_WRITE, b""),
+        .ClipboardMimeRead => payload(TERMY_EVENT_CLIPBOARD_MIME_READ, b""),
+        .FileDownload { data, .. } => payload(TERMY_EVENT_FILE_DOWNLOAD, data),
+        .TabColor(_) => payload(TERMY_EVENT_TAB_COLOR, b""),
+        .Contexts => payload(TERMY_EVENT_CONTEXTS, b""),
+    }
+}
+
+priv fn pointer_name(shape: engine.terminal.PointerShape) -> TermyEvent needs { Shim } {
+    payload(TERMY_EVENT_POINTER_SHAPE, shape.name())
+}
+
+@export("termy_terminal_input_modes")
+pub fn termy_terminal_input_modes(t: u64, out: Option<std.ffi.MutPtr<TermyInputModes>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_input_modes(t, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_input_modes(t: u64, out: Option<std.ffi.MutPtr<TermyInputModes>>) needs { std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    write(out, TermyInputModes.from_engine(std.hot.with_box<TermyTerminal, engine.input.InputModes>(t, { h => h.terminal.input_modes() })))?
+}
+
+@export("termy_terminal_clipboard_policy")
+pub fn termy_terminal_clipboard_policy(t: u64, out: Option<std.ffi.MutPtr<TermyClipboardPolicy>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_clipboard_policy(t, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_clipboard_policy(t: u64, out: Option<std.ffi.MutPtr<TermyClipboardPolicy>>) needs { std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    write(out, TermyClipboardPolicy.of(std.hot.with_box<TermyTerminal, engine.terminal.ClipboardPolicy>(t, { h => h.terminal.clipboard_policy() })))?
+}
+
+@export("termy_terminal_set_clipboard_policy")
+pub fn termy_terminal_set_clipboard_policy(t: u64, policy: Option<std.ffi.Ptr<TermyClipboardPolicy>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_set_clipboard_policy(t, policy)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_set_clipboard_policy(t: u64, policy: Option<std.ffi.Ptr<TermyClipboardPolicy>>) needs { std.Unsafe } fails { Error } {
+    let t = handle(t)?
+    let policy = read(policy)?
+    let read: engine.terminal.ClipboardRead = if policy.read == TERMY_CLIPBOARD_READ_ALLOW { .Allow }
+        else if policy.read == TERMY_CLIPBOARD_READ_ASK { .Ask }
+        else if policy.read == TERMY_CLIPBOARD_READ_DENY { .Deny }
+        else { fail Error.msg(TERMY_ERR_INVALID, "unknown clipboard read policy") }
+    let t = attached(t)?
+    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.set_clipboard_policy(engine.terminal.ClipboardPolicy { read, write: policy.write })
+    }
+}
+
+@export("termy_terminal_pending_clipboard_read")
+pub fn termy_terminal_pending_clipboard_read(t: u64, selection: Option<std.ffi.MutPtr<u8>>) -> bool {
+    let r = false
+    provide { Shim, std.Unsafe } { let _ = Shim.call({ _ => { r = pending_clipboard_read(t, selection); TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+priv fn pending_clipboard_read(t: u64, selection: Option<std.ffi.MutPtr<u8>>) -> bool needs { std.Unsafe } {
+    if !ready(t) { return false }
+    let .Some(pending) = std.hot.with_box<TermyTerminal, Option<u8>>(t, { h => h.terminal.pending_clipboard_read() }) else { return false }
+    if selection is .Some(out) { out.write(pending) }
+    true
+}
+
+@export("termy_terminal_answer_clipboard_read")
+pub fn termy_terminal_answer_clipboard_read(t: u64, allow: bool, data: Option<std.ffi.Ptr<u8>>, len: u64) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_answer_clipboard_read(t, allow, data, len)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_answer_clipboard_read(t: u64, allow: bool, data: Option<std.ffi.Ptr<u8>>, len: u64) needs { Shim } fails { Error } {
+    let t = handle(t)?
+    let data: Option<Vec<u8>> = if allow { .Some(bytes(data, len)?) } else { .None }
+    let t = attached(t)?
+    let answered = std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
+        h.rows.clear()
+        if data is .Some(data) { h.terminal.answer_clipboard_read(.Some(data.view_of())) } else { h.terminal.answer_clipboard_read(.None) }
+    }
+    if !answered { fail Error.not_found() }
+}
+
+@export("termy_terminal_is_alt_screen")
+pub fn termy_terminal_is_alt_screen(t: u64) -> bool {
+    let r: bool = false
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, bool>(t, { h => h.terminal.is_alt_screen() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+@export("termy_terminal_reverse_video")
+pub fn termy_terminal_reverse_video(t: u64) -> bool {
+    let r: bool = false
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, bool>(t, { h => h.terminal.reverse_video() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+@export("termy_terminal_synchronized_output")
+pub fn termy_terminal_synchronized_output(t: u64) -> bool {
+    let r: bool = false
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, bool>(t, { h => h.terminal.synchronized_output() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+@export("termy_terminal_text")
+pub fn termy_terminal_text(t: u64, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_text(t, buf, cap, len)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_text(t: u64, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    let text = std.hot.with_box<TermyTerminal, str>(t, { h => h.terminal.text() })
+    copy_out(text, buf, cap, len)?
+}
+
+@export("termy_terminal_scroll_display")
+pub fn termy_terminal_scroll_display(t: u64, delta: i32) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_scroll_display(t, delta)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_scroll_display(t: u64, delta: i32) needs { Shim } fails { Error } {
+    let t = attached(t)?
+    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.scroll_display(delta.to_i64())
+    }
+}
+
+@export("termy_terminal_display_offset")
+pub fn termy_terminal_display_offset(t: u64) -> u64 {
+    let r: u64 = 0
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, u64>(t, { h => h.terminal.display_offset() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+@export("termy_terminal_history_len")
+pub fn termy_terminal_history_len(t: u64) -> u64 {
+    let r: u64 = 0
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, u64>(t, { h => h.terminal.history_len() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+@export("termy_terminal_compact")
+pub fn termy_terminal_compact(t: u64, max_lines: u64) -> bool {
+    let r: bool = false
+    provide { Shim } { let _ = Shim.call({ _ => { r = compact(t, max_lines); TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+priv fn compact(t: u64, max_lines: u64) -> bool { ready(t) && std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.compact(max_lines)
+    } }

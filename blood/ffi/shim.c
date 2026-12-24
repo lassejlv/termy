@@ -52,3 +52,64 @@ static pthread_mutex_t handles = PTHREAD_MUTEX_INITIALIZER;
 
 void termy_ffi_lock(void) { pthread_mutex_lock(&handles); }
 void termy_ffi_unlock(void) { pthread_mutex_unlock(&handles); }
+
+/* A callback of the C host that runs on a session's IO thread. `token` names the session. */
+struct io_callback {
+  void (*wake)(void *userdata);
+  void (*tap)(void *userdata, const uint8_t *bytes, size_t len);
+  void *userdata;
+  uint64_t token;
+};
+
+/* The session whose IO callback is running on this thread, 0 for none. */
+static _Thread_local uint64_t in_io;
+
+uint64_t termy_ffi_io_token(void) { return in_io; }
+
+/* 0 without memory. Freed with termy_ffi_io_free. */
+uint64_t termy_ffi_io_new(void (*wake)(void *), void (*tap)(void *, const uint8_t *, size_t),
+                          uint8_t *userdata, uint64_t token) {
+  struct io_callback *c = malloc(sizeof *c);
+  if (c) *c = (struct io_callback){wake, tap, userdata, token};
+  return (uint64_t)(uintptr_t)c;
+}
+
+void termy_ffi_io_free(uint64_t c) { free((void *)(uintptr_t)c); }
+
+void termy_ffi_wake(void *data) {
+  const struct io_callback *c = data;
+  if (!c->wake) return;
+  uint64_t outer = in_io;
+  in_io = c->token;
+  c->wake(c->userdata);
+  in_io = outer;
+}
+
+void termy_ffi_tap(void *data, const uint8_t *bytes, size_t len) {
+  const struct io_callback *c = data;
+  uint64_t outer = in_io;
+  in_io = c->token;
+  c->tap(c->userdata, bytes, len);
+  in_io = outer;
+}
+
+/* The sessions whose terminal this thread holds in a termy_session_with_terminal callback. */
+struct held {
+  uint64_t session;
+  const struct held *outer;
+};
+static _Thread_local const struct held *held;
+
+bool termy_ffi_holds(uint64_t session) {
+  for (const struct held *h = held; h; h = h->outer)
+    if (h->session == session) return true;
+  return false;
+}
+
+void termy_ffi_with_terminal(void (*f)(void *terminal, void *userdata), uint64_t terminal,
+                             uint8_t *userdata, uint64_t session) {
+  struct held h = {session, held};
+  held = &h;
+  f((void *)(uintptr_t)terminal, userdata);
+  held = h.outer;
+}

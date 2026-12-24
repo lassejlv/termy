@@ -11,3 +11,69 @@ pub const TERMY_DETECTED_PATH: u32 = 1
 @repr(C)
 @derive(Copy, Eq, Show)
 pub struct TermyDetected { start: TermyPoint, end: TermyPoint, kind: u32, line: u32, column: u32 }
+
+priv fn TermyDetected.of(d: engine.detect.Detected) -> TermyDetected {
+    TermyDetected {
+        start: TermyPoint.of(d.start),
+        end: TermyPoint.of(d.end),
+        kind: match d.kind {
+            .Url => TERMY_DETECTED_URL,
+            .Path => TERMY_DETECTED_PATH,
+        },
+        line: d.line ?? 0,
+        column: d.column ?? 0,
+    }
+}
+
+priv fn options(what: u32) -> engine.detect.DetectOptions fails { Error } {
+    if what & ~(TERMY_DETECT_URLS | TERMY_DETECT_PATHS) != 0 { fail Error.invalid() }
+    engine.detect.DetectOptions { urls: what & TERMY_DETECT_URLS != 0, paths: what & TERMY_DETECT_PATHS != 0 }
+}
+
+@export("termy_detect_at")
+pub fn termy_detect_at(t: u64, line: u64, col: u16, what: u32, out: Option<std.ffi.MutPtr<TermyDetected>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try detect_at(t, line, col, what, out, buf, cap, len)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn detect_at(t: u64, line: u64, col: u16, what: u32, out: Option<std.ffi.MutPtr<TermyDetected>>, buf: Option<std.ffi.MutPtr<u8>>, cap: u64, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let options = options(what)?
+    let t = attached(t)?
+    let found = std.hot.with_box<TermyTerminal, Option<engine.detect.Detected>>(t, { h => h.terminal.detect_at(engine.search.Point { line, col }, options) })
+    let .Some(d) = found else { fail Error.not_found() }
+    write(out, TermyDetected.of(d))?
+    let text: Vec<u8> = Vec.with_capacity(d.target.len() + 1)
+    text.push_str(d.target)
+    text.push(0)
+    for s in d.candidates {
+        text.push_str(s)
+        text.push(0)
+    }
+    copy_out(text, buf, cap, len)?
+}
+
+@export("termy_detect_viewport")
+pub fn termy_detect_viewport(t: u64, what: u32, out: Option<std.ffi.MutPtr<TermyDetected>>, cap: u64, count: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try detect_viewport(t, what, out, cap, count)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn detect_viewport(t: u64, what: u32, out: Option<std.ffi.MutPtr<TermyDetected>>, cap: u64, count: Option<std.ffi.MutPtr<u64>>) needs { std.Unsafe } fails { Error } {
+    let options = options(what)?
+    let t = attached(t)?
+    let found = std.hot.with_box<TermyTerminal, Vec<engine.detect.Detected>>(t, { h => h.terminal.detect_viewport(options) })
+    write(count, found.len())?
+    if check_slice(out is .None, cap, 48)? && out is .Some(out) {
+        for i in 0..std.num.min(found.len(), cap) { out.write_at(i, TermyDetected.of(found[i])) }
+    }
+    if found.len() > cap { fail Error.too_small() }
+}
+
+@export("termy_terminal_cwd")
+pub fn termy_terminal_cwd(t: u64, ptr: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_cwd(t, ptr, len)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_cwd(t: u64, ptr: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    let r = std.hot.with_box<TermyTerminal, Result<(), Error>>(t, { h => try write_str(h.terminal.cwd(), ptr, len) })
+    r?
+}

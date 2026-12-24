@@ -1,0 +1,142 @@
+/// kitty desktop notifications (OSC 99): the event's details and the answers.
+namespace ffi
+
+pub const TERMY_URGENCY_LOW: u32 = 0
+pub const TERMY_URGENCY_NORMAL: u32 = 1
+pub const TERMY_URGENCY_CRITICAL: u32 = 2
+
+pub const TERMY_OCCASION_ALWAYS: u32 = 0
+pub const TERMY_OCCASION_UNFOCUSED: u32 = 1
+pub const TERMY_OCCASION_INVISIBLE: u32 = 2
+
+/// A UTF-8 string borrowed from the current event.
+@repr(C)
+@derive(Copy)
+pub struct TermyStr { ptr: std.ffi.Ptr<u8>, len: u64 }
+
+pub const NO_STR: TermyStr = TermyStr { ptr: std.ffi.Ptr.null(), len: 0 }
+
+pub fn TermyStr.of(s: Option<view str>) -> TermyStr needs { Shim, std.Unsafe } {
+    match s {
+        .Some(s) => TermyStr { ptr: str_ptr(s), len: s.len() },
+        .None => NO_STR,
+    }
+}
+
+/// `.None` for an empty string.
+pub fn TermyStr.some(s: str) -> TermyStr needs { Shim, std.Unsafe } { if s.is_empty() { NO_STR } else { TermyStr.of(.Some(s)) } }
+
+@repr(C)
+@derive(Copy)
+pub struct TermyDesktopNotification {
+    id: TermyStr,
+    title: TermyStr,
+    body: TermyStr,
+    app_name: TermyStr,
+    types: TermyStr,
+    icon_names: TermyStr,
+    icon_id: TermyStr,
+    buttons: TermyStr,
+    sound: TermyStr,
+    urgency: u32,
+    occasion: u32,
+    expires_ms: i64,
+    focus: bool,
+    report: bool,
+    report_close: bool,
+}
+
+/// The notification event's lists, each joined by '\n' for C (no entry holds a newline).
+pub struct Joined { types: str, icon_names: str, buttons: str }
+
+pub fn Joined.of(n: engine.terminal.DesktopNotification) -> Joined {
+    Joined { types: std.text.join(n.types, "\n"), icon_names: std.text.join(n.icon_names, "\n"), buttons: std.text.join(n.buttons, "\n") }
+}
+
+@export("termy_terminal_event_notification")
+pub fn termy_terminal_event_notification(t: u64, out: Option<std.ffi.MutPtr<TermyDesktopNotification>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_event_notification(t, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_event_notification(t: u64, out: Option<std.ffi.MutPtr<TermyDesktopNotification>>) needs { Shim, std.Unsafe } fails { Error } {
+    let t = handle(t)?
+    let found = std.hot.with_box<TermyTerminal, Option<TermyDesktopNotification>>(t) { h => notification_of(h) }
+    write(out, found ?? fail Error.not_found())?
+}
+
+priv fn notification_of(h: TermyTerminal) -> Option<TermyDesktopNotification> needs { Shim, std.Unsafe } {
+    let .Some(.DesktopNotification(boxed)) = h.event else { return .None }
+    let n = boxed.view()
+    let .Some(joined) = h.joined else { return .None }
+    .Some(TermyDesktopNotification {
+        id: TermyStr.of(engine.terminal.opt_view(n.id)),
+        title: TermyStr.of(.Some(n.title)),
+        body: TermyStr.of(.Some(n.body)),
+        app_name: TermyStr.of(engine.terminal.opt_view(n.app_name)),
+        types: TermyStr.some(joined.types),
+        icon_names: TermyStr.some(joined.icon_names),
+        icon_id: TermyStr.of(engine.terminal.opt_view(n.icon_id)),
+        buttons: TermyStr.some(joined.buttons),
+        sound: TermyStr.of(engine.terminal.opt_view(n.sound)),
+        urgency: match n.urgency {
+            .Low => TERMY_URGENCY_LOW,
+            .Normal => TERMY_URGENCY_NORMAL,
+            .Critical => TERMY_URGENCY_CRITICAL,
+        },
+        occasion: match n.occasion {
+            .Always => TERMY_OCCASION_ALWAYS,
+            .Unfocused => TERMY_OCCASION_UNFOCUSED,
+            .Invisible => TERMY_OCCASION_INVISIBLE,
+        },
+        expires_ms: if n.expires_ms is .Some(ms) { ms.to_i64() } else { -1 },
+        focus: n.focus,
+        report: n.report,
+        report_close: n.report_close,
+    })
+}
+
+@export("termy_terminal_notification_activated")
+pub fn termy_terminal_notification_activated(t: u64, id: Option<std.ffi.Ptr<u8>>, id_len: u64, button: i32) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_notification_activated(t, id, id_len, button)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_notification_activated(t: u64, id: Option<std.ffi.Ptr<u8>>, id_len: u64, button: i32) needs { Shim } fails { Error } {
+    let id = utf8(id, id_len)?
+    let button: Option<u16> = if button > 0 && button <= 0xffff { .Some(button.to_u16()) } else { .None }
+    let t = attached(t)?
+    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.notification_activated(id, button)
+    }
+}
+
+@export("termy_terminal_notification_closed")
+pub fn termy_terminal_notification_closed(t: u64, id: Option<std.ffi.Ptr<u8>>, id_len: u64, untracked: bool) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_notification_closed(t, id, id_len, untracked)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_notification_closed(t: u64, id: Option<std.ffi.Ptr<u8>>, id_len: u64, untracked: bool) needs { Shim } fails { Error } {
+    let id = utf8(id, id_len)?
+    let t = attached(t)?
+    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.notification_closed(id, untracked)
+    }
+}
+
+@export("termy_terminal_answer_notifications_alive")
+pub fn termy_terminal_answer_notifications_alive(t: u64, query_id: Option<std.ffi.Ptr<u8>>, query_id_len: u64, alive: Option<std.ffi.Ptr<u8>>, alive_len: u64) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_answer_notifications_alive(t, query_id, query_id_len, alive, alive_len)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_answer_notifications_alive(t: u64, query_id: Option<std.ffi.Ptr<u8>>, query_id_len: u64, alive: Option<std.ffi.Ptr<u8>>, alive_len: u64) needs { Shim } fails { Error } {
+    let query_id = utf8(query_id, query_id_len)?
+    let alive = utf8(alive, alive_len)?
+    let ids: Vec<str> = []
+    for id in move alive.split(",") { if !id.is_empty() { ids.push(move id) } }
+    let t = attached(t)?
+    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.answer_notifications_alive(query_id, ids)
+    }
+}

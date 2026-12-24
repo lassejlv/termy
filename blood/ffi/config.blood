@@ -81,6 +81,17 @@ priv fn config_new_default(out: Option<std.ffi.MutPtr<u64>>) needs { std.Unsafe 
     publish(std.Default.default(), [], out)
 }
 
+@export("termy_config_load")
+pub fn termy_config_load(out: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe, std.sys.Host } { Shim.call({ _ => status(try config_load(out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn config_load(out: Option<std.ffi.MutPtr<u64>>) needs { std.Unsafe, std.sys.Env, std.sys.Fs } fails { Error } {
+    let out = check_out(out)?
+    let (config, warnings) = engine.config.Config.load()
+    publish(move config, move warnings, out)
+}
+
 @export("termy_config_load_file")
 pub fn termy_config_load_file(path: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u64>>) -> u32 {
     provide { Shim, std.Unsafe, std.sys.Host } { Shim.call({ _ => status(try config_load_file(path, out)) }, std.ffi.Ctx.null()) }

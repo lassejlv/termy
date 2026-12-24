@@ -1,0 +1,208 @@
+/// Shell integration (OSC 133): the marks on lines, moving between prompts, the last command,
+/// the prompt state, click-to-move in the command line and the command line itself.
+namespace ffi
+
+pub const TERMY_MARK_PROMPT: u8 = 0x01
+pub const TERMY_MARK_INPUT: u8 = 0x02
+pub const TERMY_MARK_OUTPUT: u8 = 0x04
+pub const TERMY_MARK_DONE: u8 = 0x08
+pub const TERMY_MARK_DONE_AT_START: u8 = 0x10
+pub const TERMY_MARK_CONTINUATION: u8 = 0x20
+pub const TERMY_MARK_BOOKMARK: u8 = 0x40
+
+const MARKS: [(engine.grid.ShellMarks, u8); 7] = [
+    (engine.grid.ShellMarks.PROMPT, TERMY_MARK_PROMPT),
+    (engine.grid.ShellMarks.INPUT, TERMY_MARK_INPUT),
+    (engine.grid.ShellMarks.OUTPUT, TERMY_MARK_OUTPUT),
+    (engine.grid.ShellMarks.DONE, TERMY_MARK_DONE),
+    (engine.grid.ShellMarks.DONE_AT_START, TERMY_MARK_DONE_AT_START),
+    (engine.grid.ShellMarks.CONTINUATION, TERMY_MARK_CONTINUATION),
+    (engine.grid.ShellMarks.BOOKMARK, TERMY_MARK_BOOKMARK),
+]
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct TermyCommand { prompt: i64, output_start: u64, output_end: u64, finished: bool, exit_status: i32 }
+
+@export("termy_terminal_line_marks")
+pub fn termy_terminal_line_marks(t: u64, line: u64, marks: Option<std.ffi.MutPtr<u8>>, exit: Option<std.ffi.MutPtr<i32>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_line_marks(t, line, marks, exit)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_line_marks(t: u64, line: u64, marks: Option<std.ffi.MutPtr<u8>>, exit: Option<std.ffi.MutPtr<i32>>) needs { std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    let found = std.hot.with_box<TermyTerminal, Option<(u8, i32)>>(t, { h => line_marks(h.terminal, line) })
+    let (value, status) = found ?? fail Error.not_found()
+    write(marks, value)?
+    write(exit, status)?
+}
+
+priv fn line_marks(t: engine.terminal.Terminal, line: u64) -> Option<(u8, i32)> {
+    let .Some(row) = t.line_row(line) else { return .None }
+    let value: u8 = 0
+    for m in MARKS { if row.marks().contains(m.0) { value |= m.1 } }
+    .Some((value, status_or_none(row.exit_status())))
+}
+
+priv fn status_or_none(exit: Option<u8>) -> i32 { if exit is .Some(code) { code.to_i32() } else { -1 } }
+
+@export("termy_terminal_prompt_line")
+pub fn termy_terminal_prompt_line(t: u64, from: i64, forward: bool, out: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_prompt_line(t, from, forward, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_prompt_line(t: u64, from: i64, forward: bool, out: Option<std.ffi.MutPtr<u64>>) needs { std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    let direction: engine.search.Direction = if forward { .Forward } else { .Backward }
+    let from: Option<u64> = if from >= 0 { .Some(from.to_u64()) } else { .None }
+    let line = std.hot.with_box<TermyTerminal, Option<u64>>(t, { h => h.terminal.prompt_line(from, direction) })
+    write(out, line ?? fail Error.not_found())?
+}
+
+@export("termy_terminal_last_command")
+pub fn termy_terminal_last_command(t: u64, out: Option<std.ffi.MutPtr<TermyCommand>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_last_command(t, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_last_command(t: u64, out: Option<std.ffi.MutPtr<TermyCommand>>) needs { std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    let c = std.hot.with_box<TermyTerminal, Option<engine.terminal.Command>>(t, { h => h.terminal.last_command() }) ?? fail Error.not_found()
+    write(out, TermyCommand {
+        prompt: if c.prompt is .Some(line) { line.to_i64() } else { -1 },
+        output_start: c.output_start,
+        output_end: c.output_end,
+        finished: c.finished,
+        exit_status: status_or_none(c.exit),
+    })?
+}
+
+@export("termy_terminal_at_prompt")
+pub fn termy_terminal_at_prompt(t: u64) -> bool {
+    let r: bool = false
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, bool>(t, { h => h.terminal.at_prompt() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+@export("termy_terminal_command_line")
+pub fn termy_terminal_command_line(t: u64, text: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_command_line(t, text, len)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_command_line(t: u64, text: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    let r = std.hot.with_box<TermyTerminal, Result<(), Error>>(t, { h => try write_str(h.terminal.command_line(), text, len) })
+    r?
+}
+
+@export("termy_terminal_click_prompt")
+pub fn termy_terminal_click_prompt(t: u64, line: u64, col: u16) -> bool {
+    let r = false
+    provide { Shim, std.Unsafe } { let _ = Shim.call({ _ => { r = terminal_click_prompt(t, line, col) ?? false; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+priv fn terminal_click_prompt(t: u64, line: u64, col: u16) -> bool needs { Shim, std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    std.hot.with_box_mut<TermyTerminal, bool>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.click_prompt(line, col)
+    }
+}
+
+@export("termy_terminal_user_var")
+pub fn termy_terminal_user_var(t: u64, name: Option<std.ffi.Ptr<u8>>, name_len: u64, value: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_user_var(t, name, name_len, value, len)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_user_var(t: u64, name: Option<std.ffi.Ptr<u8>>, name_len: u64, value: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let name = utf8(name, name_len)?
+    let t = attached(t)?
+    let r = std.hot.with_box<TermyTerminal, Result<(), Error>>(t, { h => try user_var_out(h.terminal, name, value, len) })
+    r?
+}
+
+priv fn user_var_out(t: engine.terminal.Terminal, name: str, value: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let .Some(found) = t.user_var(name) else { fail Error.not_found() }
+    write_str(.Some(found), value, len)?
+}
+
+@export("termy_terminal_badge")
+pub fn termy_terminal_badge(t: u64, text: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_badge(t, text, len)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_badge(t: u64, text: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    let r = std.hot.with_box<TermyTerminal, Result<(), Error>>(t, { h => try badge_out(h.terminal.badge(), text, len) })
+    r?
+}
+
+priv fn badge_out(badge: str, text: Option<std.ffi.MutPtr<std.ffi.Ptr<u8>>>, len: Option<std.ffi.MutPtr<u64>>) needs { Shim, std.Unsafe } fails { Error } {
+    if badge.is_empty() { write_str(.None, text, len)? } else { write_str(.Some(badge), text, len)? }
+}
+
+/// The order of `engine.terminal.ContextKind`.
+pub const TERMY_CONTEXT_UNKNOWN: u32 = 0
+pub const TERMY_CONTEXT_BOOT: u32 = 1
+pub const TERMY_CONTEXT_CONTAINER: u32 = 2
+pub const TERMY_CONTEXT_VM: u32 = 3
+pub const TERMY_CONTEXT_ELEVATE: u32 = 4
+pub const TERMY_CONTEXT_CHPRIV: u32 = 5
+pub const TERMY_CONTEXT_SUBCONTEXT: u32 = 6
+pub const TERMY_CONTEXT_REMOTE: u32 = 7
+pub const TERMY_CONTEXT_SHELL: u32 = 8
+pub const TERMY_CONTEXT_COMMAND: u32 = 9
+pub const TERMY_CONTEXT_APP: u32 = 10
+pub const TERMY_CONTEXT_SERVICE: u32 = 11
+pub const TERMY_CONTEXT_SESSION: u32 = 12
+
+@repr(C)
+@derive(Copy)
+pub struct TermyContext {
+    id: TermyStr,
+    kind: u32,
+    user: TermyStr,
+    hostname: TermyStr,
+    cwd: TermyStr,
+    cmdline: TermyStr,
+    target_user: TermyStr,
+    target_host: TermyStr,
+    name: TermyStr,
+}
+
+@export("termy_terminal_context_count")
+pub fn termy_terminal_context_count(t: u64) -> u64 {
+    let r: u64 = 0
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, u64>(t, { h => h.terminal.contexts().len() }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+@export("termy_terminal_context")
+pub fn termy_terminal_context(t: u64, index: u64, out: Option<std.ffi.MutPtr<TermyContext>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_context(t, index, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_context(t: u64, index: u64, out: Option<std.ffi.MutPtr<TermyContext>>) needs { Shim, std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    let context = std.hot.with_box<TermyTerminal, Option<TermyContext>>(t, { h => context_of(h.terminal, index) })
+    write(out, context ?? fail Error.not_found())?
+}
+
+priv fn context_of(t: engine.terminal.Terminal, index: u64) -> Option<TermyContext> needs { Shim, std.Unsafe } {
+    if index >= t.contexts().len() { return .None }
+    .Some(lend_context(t.contexts()[index]))
+}
+
+priv fn lend_context(c: engine.terminal.Context) -> TermyContext needs { Shim, std.Unsafe } {
+    TermyContext {
+        id: TermyStr.some(c.id),
+        kind: std.arena.Ordinal.index(c.kind).to_u32(),
+        user: TermyStr.some(c.user),
+        hostname: TermyStr.some(c.hostname),
+        cwd: TermyStr.some(c.cwd),
+        cmdline: TermyStr.some(c.cmdline),
+        target_user: TermyStr.some(c.target_user),
+        target_host: TermyStr.some(c.target_host),
+        name: TermyStr.some(c.name),
+    }
+}

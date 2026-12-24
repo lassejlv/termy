@@ -25,6 +25,7 @@ pub extern service Shim {
     fn copy_in(mut dst: [u8], src: std.ffi.Ptr<u8>) = "termy_ffi_copy_in";
     fn copy_out(dst: std.ffi.MutPtr<u8>, src: [u8]) = "termy_ffi_copy_out";
     fn ptr(bytes: [u8]) -> Option<std.ffi.Ptr<u8>> = "termy_ffi_ptr";
+    fn cells(cells: [engine.cell.Cell]) -> Option<std.ffi.Ptr<TermyCell>> = "termy_ffi_cells_ptr";
     fn set_error(message: [u8]) = "termy_ffi_set_error";
     fn last_error() -> Option<std.ffi.Ptr<u8>> = "termy_ffi_last_error";
     fn lock() = "termy_ffi_lock";

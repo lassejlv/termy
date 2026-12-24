@@ -41,6 +41,31 @@ pub fn TermyPalette.to_engine(p: TermyPalette) -> engine.terminal.Palette {
     palette
 }
 
+@export("termy_terminal_palette")
+pub fn termy_terminal_palette(t: u64, out: Option<std.ffi.MutPtr<TermyPalette>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_palette(t, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_palette(t: u64, out: Option<std.ffi.MutPtr<TermyPalette>>) needs { std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    write(out, std.hot.with_box<TermyTerminal, TermyPalette>(t, { h => TermyPalette.of(h.terminal.palette()) }))?
+}
+
+@export("termy_terminal_set_palette")
+pub fn termy_terminal_set_palette(t: u64, palette: Option<std.ffi.Ptr<TermyPalette>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_set_palette(t, palette)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_set_palette(t: u64, palette: Option<std.ffi.Ptr<TermyPalette>>) needs { std.Unsafe } fails { Error } {
+    let t = handle(t)?
+    let palette = read(palette)?.to_engine()
+    let t = attached(t)?
+    std.hot.with_box_mut<TermyTerminal, ()>(t) { mut h =>
+        h.rows.clear()
+        h.terminal.set_palette(palette)
+    }
+}
+
 pub const TERMY_COLOR_CURSOR_TEXT: u32 = 1
 pub const TERMY_COLOR_SELECTION_BACKGROUND: u32 = 2
 pub const TERMY_COLOR_SELECTION_FOREGROUND: u32 = 3
@@ -50,3 +75,41 @@ pub const TERMY_COLOR_SPECIAL_UNDERLINE: u32 = 6
 pub const TERMY_COLOR_SPECIAL_BLINK: u32 = 7
 pub const TERMY_COLOR_SPECIAL_REVERSE: u32 = 8
 pub const TERMY_COLOR_SPECIAL_ITALIC: u32 = 9
+
+@export("termy_terminal_color")
+pub fn termy_terminal_color(t: u64, key: u32, out: Option<std.ffi.MutPtr<TermyRgb>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_color(t, key, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_color(t: u64, key: u32, out: Option<std.ffi.MutPtr<TermyRgb>>) needs { std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    if key < TERMY_COLOR_CURSOR_TEXT || key > TERMY_COLOR_SPECIAL_ITALIC { fail Error.invalid() }
+    let color = std.hot.with_box<TermyTerminal, Option<engine.terminal.Rgb>>(t, { h => color_at(h.terminal.palette(), key) })
+    write(out, TermyRgb.of(color ?? fail Error.not_found()))?
+}
+
+priv fn color_at(p: engine.terminal.Palette, key: u32) -> Option<engine.terminal.Rgb> {
+    if key == TERMY_COLOR_CURSOR_TEXT { p.cursor_text }
+    else if key == TERMY_COLOR_SELECTION_BACKGROUND { p.selection_background }
+    else if key == TERMY_COLOR_SELECTION_FOREGROUND { p.selection_foreground }
+    else if key == TERMY_COLOR_VISUAL_BELL { p.visual_bell }
+    else { p.special[(key - TERMY_COLOR_SPECIAL_BOLD).to_u64()] }
+}
+
+@export("termy_terminal_special_color_modes")
+pub fn termy_terminal_special_color_modes(t: u64) -> u8 {
+    let r: u8 = 0x1f
+    provide { Shim } { let _ = Shim.call({ _ => { if ready(t) { r = std.hot.with_box<TermyTerminal, u8>(t, { h => h.terminal.palette().special_modes }) }; TERMY_OK } }, std.ffi.Ctx.null()) }
+    r
+}
+
+@export("termy_terminal_tab_color")
+pub fn termy_terminal_tab_color(t: u64, out: Option<std.ffi.MutPtr<TermyRgb>>) -> u32 {
+    provide { Shim, std.Unsafe } { Shim.call({ _ => status(try terminal_tab_color(t, out)) }, std.ffi.Ctx.null()) }
+}
+
+priv fn terminal_tab_color(t: u64, out: Option<std.ffi.MutPtr<TermyRgb>>) needs { std.Unsafe } fails { Error } {
+    let t = attached(t)?
+    let color = std.hot.with_box<TermyTerminal, Option<engine.terminal.Rgb>>(t, { h => h.terminal.tab_color() })
+    write(out, TermyRgb.of(color ?? fail Error.not_found()))?
+}
