@@ -1,0 +1,258 @@
+/// Huffman-coded JPEG data: the bit reader (byte stuffing, markers, restarts), canonical
+/// Huffman tables with a 9-bit fast path, and block decoding for sequential and progressive
+/// scans (spectral selection and successive approximation, EOB runs).
+namespace engine.image.jpeg.entropy
+
+/// Zigzag position to natural (row-major) position.
+pub const ZIGZAG: [u64; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+const FAST_BITS: u32 = 9
+
+pub struct Huffman {
+    /// For each 9-bit prefix: symbol | length << 8, or 0 when the code is longer.
+    fast: [u16; 512],
+    /// Per code length: the largest code (-1: none), and where its symbols start.
+    max_code: [i32; 17],
+    offset: [i32; 17],
+    symbols: Vec<u8>,
+}
+
+/// A table from DHT counts per length (1-16) and symbols in code order.
+pub fn Huffman.new(counts: [u8], symbols: [u8]) -> Huffman fails { engine.image.jpeg.JpegError } {
+    let total: u64 = 0
+    for c in counts { total += c.to_u64() }
+    if total > 256 || symbols.len() < total { fail engine.image.jpeg.JpegError { why: "bad Huffman table" } }
+    let table = Huffman { fast: [0; 512], max_code: [-1; 17], offset: [0; 17], symbols: symbols[..total].to_vec() }
+    let code: i32 = 0
+    let index: u64 = 0
+    for len in 1..17u32 {
+        let l = len.to_u64()
+        let n = counts[l - 1]
+        table.offset[l] = index.to_i32() - code
+        for _ in 0..n {
+            if len <= FAST_BITS {
+                let first = code.to_u64() << (FAST_BITS - len)
+                let end = first + (1u64 << (FAST_BITS - len))
+                let entry = table.symbols[index].to_u16() | l.to_u16() << 8
+                if end <= table.fast.len() { for i in first..end { table.fast[i] = entry } }
+            }
+            code += 1
+            index += 1
+        }
+        if n > 0 { table.max_code[l] = code - 1 }
+        if code.to_u32() > 1u32 << len { fail engine.image.jpeg.JpegError { why: "bad Huffman table" } }
+        code <<= 1
+    }
+    table
+}
+
+/// Entropy-coded bits, most significant first; a marker or the end yields zero bits.
+pub struct Bits { data: [u8], at: u64, acc: u64 = 0, count: u32 = 0, exhausted: bool = false }
+
+priv fn Bits.fill(mut b: Bits) {
+    while b.count <= 56 {
+        if b.at >= b.data.len() { return }
+        let byte = b.data[b.at]
+        if byte == 0xff {
+            if b.at + 1 >= b.data.len() || b.data[b.at + 1] != 0 { return }
+            b.at += 1
+        }
+        b.at += 1
+        b.acc |= byte.to_u64() << (56 - b.count)
+        b.count += 8
+    }
+}
+
+@inline
+priv fn Bits.peek(mut b: Bits, n: u32) -> u32 {
+    if b.count < n { b.fill() }
+    (b.acc >> (64 - n)).to_u32()
+}
+
+@inline
+priv fn Bits.skip(mut b: Bits, n: u32) {
+    b.acc <<= n
+    // Huffman lookahead may peek through padding, but consuming it ends the scan.
+    if b.count < n { b.exhausted = true }
+    b.count = b.count.saturating_sub(n)
+}
+
+@inline
+pub fn Bits.bits(mut b: Bits, n: u32) -> u32 {
+    if n == 0 { return 0 }
+    let v = b.peek(n)
+    b.skip(n)
+    v
+}
+
+@inline
+pub fn Bits.bit(mut b: Bits) -> bool { b.bits(1) != 0 }
+
+@inline
+pub fn Bits.decode(mut b: Bits, h: Huffman) -> u8 fails { engine.image.jpeg.JpegError } {
+    let entry = h.fast[b.peek(FAST_BITS).to_u64()]
+    if entry != 0 {
+        b.skip((entry >> 8).to_u32())
+        return entry.to_u8()
+    }
+    b.decode_long(h)?
+}
+
+priv fn Bits.decode_long(mut b: Bits, h: Huffman) -> u8 fails { engine.image.jpeg.JpegError } {
+    for len in FAST_BITS + 1..17 {
+        let code = b.peek(len).to_i32()
+        if code <= h.max_code[len.to_u64()] {
+            b.skip(len)
+            let index = h.offset[len.to_u64()] + code
+            if index < 0 || index.to_u64() >= h.symbols.len() { fail engine.image.jpeg.JpegError { why: "bad code" } }
+            return h.symbols[index.to_u64()]
+        }
+    }
+    fail engine.image.jpeg.JpegError { why: "bad Huffman code" }
+}
+
+/// `n` bits as a signed value (JPEG's EXTEND).
+@inline
+pub fn Bits.signed(mut b: Bits, n: u32) -> i32 {
+    if n == 0 || n > 16 { return 0 }
+    let v = b.bits(n).to_i32()
+    let half = 1u32 << (n - 1)
+    if v < half.to_i32() { v - (2 * half).to_i32() + 1 } else { v }
+}
+
+/// Drops buffered bits and steps over the restart marker the data is at, if any.
+pub fn Bits.restart(mut b: Bits) {
+    b.acc = 0
+    b.count = 0
+    while b.at + 1 < b.data.len() {
+        let next = b.data[b.at + 1]
+        if b.data[b.at] == 0xff {
+            if next >= 0xd0 && next <= 0xd7 {
+                b.at += 2
+                return
+            }
+            if next != 0 && next != 0xff { return }
+        }
+        b.at += 1
+    }
+}
+
+/// What one scan decodes, with its state across blocks.
+pub struct Scan { start: u64, end: u64, high: u32, low: u32, eob_run: u32 = 0 }
+
+priv fn clamp16(v: i32) -> i16 { std.num.clamp(v, -32768, 32767).to_i16() }
+
+@inline
+priv fn put(mut block: [i16; 64], k: u64, v: i32) { block[ZIGZAG[k]] = clamp16(v) }
+
+/// A whole block of a sequential scan; `pred` is the component's DC predictor.
+pub fn sequential(mut bits: Bits, mut block: [i16; 64], dc: Huffman, ac: Huffman, mut pred: i32) fails { engine.image.jpeg.JpegError } {
+    let t = bits.decode(dc)?.to_u32()
+    pred = pred.wrapping_add(bits.signed(t))
+    put(mut block, 0, pred)
+    let k: u64 = 1
+    while k < 64 {
+        let rs = bits.decode(ac)?
+        let r = (rs >> 4).to_u64()
+        let s = (rs & 15).to_u32()
+        if s == 0 {
+            if r != 15 { break }
+            k += 16
+            continue
+        }
+        k += r
+        if k > 63 { break }
+        put(mut block, k, bits.signed(s))
+        k += 1
+    }
+}
+
+/// The DC coefficient of a progressive scan: first pass or refinement.
+pub fn dc_progressive(mut bits: Bits, mut block: [i16; 64], dc: Option<Huffman>, mut pred: i32, scan: Scan) fails { engine.image.jpeg.JpegError } {
+    if scan.high == 0 {
+        let .Some(table) = dc else { fail engine.image.jpeg.JpegError { why: "missing Huffman table" } }
+        let t = bits.decode(table)?.to_u32()
+        pred = pred.wrapping_add(bits.signed(t))
+        put(mut block, 0, pred << scan.low.to_i32())
+    } else if bits.bit() {
+        block[0] |= (1u32 << scan.low).to_i16()
+    }
+}
+
+/// AC coefficients of a progressive scan's first pass.
+pub fn ac_first(mut bits: Bits, mut block: [i16; 64], ac: Huffman, mut scan: Scan) fails { engine.image.jpeg.JpegError } {
+    if scan.eob_run > 0 {
+        scan.eob_run -= 1
+        return
+    }
+    let k = scan.start
+    while k <= scan.end {
+        let rs = bits.decode(ac)?
+        let r = (rs >> 4).to_u32()
+        let s = (rs & 15).to_u32()
+        if s == 0 {
+            if r < 15 {
+                scan.eob_run = (1u32 << r) - 1 + bits.bits(r)
+                break
+            }
+            k += 16
+            continue
+        }
+        k += r.to_u64()
+        if k > 63 { break }
+        put(mut block, k, bits.signed(s) << scan.low.to_i32())
+        k += 1
+    }
+}
+
+/// One more bit of a coefficient that is not zero yet has bits left.
+@inline
+priv fn refine(mut bits: Bits, mut block: [i16; 64], at: u64, p1: i32) {
+    let coef = block[at].to_i32()
+    if bits.bit() && coef & p1 == 0 { block[at] = clamp16(if coef >= 0 { coef + p1 } else { coef - p1 }) }
+}
+
+/// AC coefficients of a progressive refinement pass (libjpeg's decode_mcu_AC_refine).
+pub fn ac_refine(mut bits: Bits, mut block: [i16; 64], ac: Huffman, mut scan: Scan) fails { engine.image.jpeg.JpegError } {
+    let p1 = (1u32 << scan.low).to_i32()
+    let k = scan.start
+    if scan.eob_run == 0 {
+        while k <= scan.end {
+            let rs = bits.decode(ac)?
+            let r = (rs >> 4).to_u32()
+            let s = rs & 15
+            let value: i32 = 0
+            if s != 0 {
+                value = if bits.bit() { p1 } else { -p1 }
+            } else if r != 15 {
+                scan.eob_run = (1u32 << r) + bits.bits(r)
+                break
+            }
+            // Refines what is set, over `r` zeros to the one the value goes to.
+            while k <= scan.end {
+                let at = ZIGZAG[k]
+                if block[at] != 0 {
+                    refine(mut bits, mut block, at, p1)
+                } else {
+                    if r == 0 { break }
+                    r -= 1
+                }
+                k += 1
+            }
+            if value != 0 && k <= scan.end { block[ZIGZAG[k]] = value.to_i16() }
+            k += 1
+        }
+    }
+    if scan.eob_run > 0 {
+        while k <= scan.end {
+            let at = ZIGZAG[k]
+            if block[at] != 0 { refine(mut bits, mut block, at, p1) }
+            k += 1
+        }
+        scan.eob_run -= 1
+    }
+}

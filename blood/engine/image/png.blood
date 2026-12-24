@@ -1,0 +1,351 @@
+/// PNG decoding to RGBA8: every color type and bit depth, palettes, tRNS transparency, Adam7
+/// interlacing and gAMA correction, with chunk CRCs checked. The size is bounded from the header
+/// before any pixel data is inflated, and inflation stops at the size the header implies.
+namespace engine.image.png
+
+/// Why a PNG didn't decode.
+@derive(Copy, Eq, Show)
+pub enum PngError {
+    /// Not a PNG signature.
+    Signature,
+    /// A chunk runs past the end, comes out of order, or is an unknown critical chunk.
+    Chunk,
+    /// A chunk's CRC doesn't match.
+    Crc,
+    /// IHDR is malformed or holds an unsupported combination.
+    Header,
+    /// An indexed image without a usable palette.
+    Palette,
+    /// The image is larger than allowed.
+    TooLarge,
+    /// The compressed pixel data is broken or short.
+    Data(engine.image.inflate.InflateError),
+    /// A filter type outside 0-4.
+    Filter,
+}
+
+/// A decoded image: `width * height` RGBA pixels, row-major, not premultiplied.
+pub struct Png { width: u32, height: u32, rgba: Vec<u8> }
+
+const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+
+@derive(Copy)
+struct Header { width: u32, height: u32, depth: u8, color: u8, interlaced: bool }
+
+priv fn Header.channels(h: Header) -> u64 {
+    match h.color {
+        0 | 3 => 1,
+        4 => 2,
+        2 => 3,
+        _ => 4,
+    }
+}
+
+priv fn Header.bits_per_pixel(h: Header) -> u64 { h.channels() * h.depth.to_u64() }
+
+priv fn Header.row_bytes(h: Header, width: u32) -> u64 { (width.to_u64() * h.bits_per_pixel() + 7) / 8 }
+
+/// Adam7 passes as (x0, y0, dx, dy).
+const PASSES: [(u32, u32, u32, u32); 7] = [
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+]
+
+priv fn pass_size(h: Header, pass: (u32, u32, u32, u32)) -> (u32, u32) {
+    let (x0, y0, dx, dy) = pass
+    if h.width <= x0 || h.height <= y0 { return (0, 0) }
+    ((h.width - x0 - 1) / dx + 1, (h.height - y0 - 1) / dy + 1)
+}
+
+/// Decodes `data` into RGBA if neither side passes `max_side` and the pixels fit in `max_bytes`.
+pub fn decode(data: [u8], max_side: u32, max_bytes: u64) -> Png fails { PngError } {
+    if !data.starts_with(SIGNATURE) { fail .Signature }
+    let rest = data[8..]
+    let header: Option<Header> = .None
+    let palette: [u8] = rest[..0]
+    let trns: [u8] = rest[..0]
+    // Where the IDAT bodies are.
+    let idat: Vec<(u64, u64)> = []
+    let gamma: Option<u32> = .None
+    let srgb = false
+    let pos: u64 = 0
+    loop {
+        if pos + 4 > rest.len() { fail .Chunk }
+        let len = std.bytes.load_u32_be(rest, pos).to_u64()
+        let end = pos + 12 + len
+        if end > rest.len() { fail .Chunk }
+        let kind = rest[pos + 4..pos + 8]
+        let body = rest[pos + 8..pos + 8 + len]
+        if crc32(rest[pos + 4..pos + 8 + len]) != std.bytes.load_u32_be(rest, end - 4) { fail .Crc }
+        if header is .None {
+            if kind != b"IHDR" { fail .Chunk }
+            header = .Some(parse_header(body, max_side, max_bytes)?)
+        } else if kind == b"PLTE" {
+            palette = body
+        } else if kind == b"tRNS" {
+            trns = body
+        } else if kind == b"IDAT" {
+            idat.push((pos + 8, pos + 8 + len))
+        } else if kind == b"gAMA" && body.len() == 4 {
+            gamma = .Some(std.bytes.load_u32_be(body, 0))
+        } else if kind == b"sRGB" {
+            srgb = true
+        } else if kind == b"IEND" {
+            break
+        } else if kind[0] & 0x20 == 0 {
+            fail .Chunk
+        }
+        pos = end
+    }
+    let .Some(h) = header else { fail .Chunk }
+    if h.color == 3 && (palette.is_empty() || palette.len() % 3 != 0 || palette.len() > 768) { fail .Palette }
+    let expected: u64 = 0
+    if h.interlaced {
+        for pass in PASSES {
+            let (w, rows) = pass_size(h, pass)
+            expected += rows.to_u64() * (1 + h.row_bytes(w))
+        }
+    } else {
+        expected = h.height.to_u64() * (1 + h.row_bytes(h.width))
+    }
+    let raw = inflated(rest, idat, expected) catch { e => fail .Data(e) }
+    if raw.len() < expected { fail .Data(.Truncated) }
+    let width = h.width.to_u64()
+    let out: Vec<u8> = Vec.filled(width * h.height.to_u64() * 4, 0)
+    let convert = Convert.new(h, palette, trns, if srgb { .None } else { gamma })
+    let bpp = (h.bits_per_pixel() + 7) / 8
+    if h.interlaced {
+        let offset: u64 = 0
+        for pass in PASSES {
+            let (w, rows) = pass_size(h, pass)
+            if w == 0 { continue }
+            let row_bytes = h.row_bytes(w)
+            unfilter(mut raw, offset, rows.to_u64(), row_bytes, bpp)?
+            for r in 0..rows {
+                let y = (pass.1 + r * pass.3).to_u64()
+                let row = raw[offset + 1..offset + 1 + row_bytes]
+                for i in 0..w {
+                    let x = (pass.0 + i * pass.2).to_u64()
+                    put(mut out, (y * width + x) * 4, convert.pixel(row, i.to_u64()))
+                }
+                offset += 1 + row_bytes
+            }
+        }
+    } else {
+        let row_bytes = h.row_bytes(h.width)
+        unfilter(mut raw, 0, h.height.to_u64(), row_bytes, bpp)?
+        for y in 0..h.height.to_u64() {
+            let from = y * (1 + row_bytes) + 1
+            let dst = out.slice_mut(y * width * 4, (y + 1) * width * 4)
+            convert.row(raw[from..from + row_bytes], mut dst)
+        }
+    }
+    Png { width: h.width, height: h.height, rgba: out }
+}
+
+/// Inflates the IDAT bodies as one stream.
+priv fn inflated(rest: [u8], idat: Vec<(u64, u64)>, expected: u64) -> Vec<u8> fails { engine.image.inflate.InflateError } {
+    if idat.len() == 1 { return engine.image.inflate.zlib(rest[idat[0].0..idat[0].1], expected)? }
+    let compressed: Vec<u8> = []
+    for part in idat { compressed.push_bytes(rest[part.0..part.1]) }
+    engine.image.inflate.zlib(compressed, expected)?
+}
+
+priv fn parse_header(body: [u8], max_side: u32, max_bytes: u64) -> Header fails { PngError } {
+    if body.len() != 13 { fail .Header }
+    let h = Header {
+        width: std.bytes.load_u32_be(body, 0),
+        height: std.bytes.load_u32_be(body, 4),
+        depth: body[8],
+        color: body[9],
+        interlaced: body[12] == 1,
+    }
+    let depth_ok = match h.color {
+        0 => h.depth is 1 | 2 | 4 | 8 | 16,
+        3 => h.depth is 1 | 2 | 4 | 8,
+        2 | 4 | 6 => h.depth is 8 | 16,
+        _ => false,
+    }
+    if !depth_ok || body[10] != 0 || body[11] != 0 || body[12] > 1 || h.width == 0 || h.height == 0 { fail .Header }
+    if h.width > max_side || h.height > max_side || h.width.to_u64().saturating_mul(h.height.to_u64()).saturating_mul(4) > max_bytes {
+        fail .TooLarge
+    }
+    h
+}
+
+/// Reverses the per-row filters in place; `data` holds, from `from`, `rows` rows of a filter byte
+/// and `row_bytes`.
+priv fn unfilter(mut data: [u8], from: u64, rows: u64, row_bytes: u64, bpp: u64) fails { PngError } {
+    let stride = row_bytes + 1
+    for r in 0..rows {
+        let row = from + r * stride + 1
+        let end = row + row_bytes
+        match data[row - 1] {
+            0 => {}
+            1 => { for i in row + bpp..end { data[i] = data[i].wrapping_add(data[i - bpp]) } }
+            2 => { if r > 0 { for i in row..end { data[i] = data[i].wrapping_add(data[i - stride]) } } }
+            3 => {
+                for i in row..end {
+                    let left: u16 = if i >= row + bpp { data[i - bpp].to_u16() } else { 0 }
+                    let above: u16 = if r > 0 { data[i - stride].to_u16() } else { 0 }
+                    data[i] = data[i].wrapping_add(((left + above) / 2).to_u8())
+                }
+            }
+            4 => {
+                for i in row..end {
+                    let inner = i >= row + bpp
+                    let left: u8 = if inner { data[i - bpp] } else { 0 }
+                    let above: u8 = if r > 0 { data[i - stride] } else { 0 }
+                    let corner: u8 = if inner && r > 0 { data[i - stride - bpp] } else { 0 }
+                    data[i] = data[i].wrapping_add(paeth(left, above, corner))
+                }
+            }
+            _ => fail .Filter,
+        }
+    }
+}
+
+@inline
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a.to_i16() + b.to_i16() - c.to_i16()
+    let pa = (p - a.to_i16()).abs()
+    let pb = (p - b.to_i16()).abs()
+    let pc = (p - c.to_i16()).abs()
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// Turns unfiltered scanline samples into RGBA.
+struct Convert {
+    depth: u8,
+    color: u8,
+    palette: [[u8; 4]; 256],
+    /// The transparent gray or RGB sample (tRNS), at full sample precision.
+    key: Option<(u16, u16, u16)>,
+    gamma: Option<[u8; 256]>,
+}
+
+priv fn Convert.new(h: Header, palette: [u8], trns: [u8], gamma: Option<u32>) -> Convert {
+    let table: [[u8; 4]; 256] = [[0, 0, 0, 255]; 256]
+    for i in 0..std.num.min(palette.len() / 3, 256) {
+        table[i] = [palette[3 * i], palette[3 * i + 1], palette[3 * i + 2], 255]
+    }
+    let key: Option<(u16, u16, u16)> = .None
+    match h.color {
+        3 => { for i in 0..std.num.min(trns.len(), 256) { table[i][3] = trns[i] } }
+        0 => {
+            if trns.len() >= 2 {
+                let g = std.bytes.load_u16_be(trns, 0)
+                key = .Some((g, g, g))
+            }
+        }
+        2 => {
+            if trns.len() >= 6 {
+                key = .Some((std.bytes.load_u16_be(trns, 0), std.bytes.load_u16_be(trns, 2), std.bytes.load_u16_be(trns, 4)))
+            }
+        }
+        _ => {}
+    }
+    Convert { depth: h.depth, color: h.color, palette: table, key, gamma: gamma_table(gamma) }
+}
+
+/// The table that brings samples of a gAMA image to sRGB's gamma, or `.None` when they have it.
+priv fn gamma_table(gamma: Option<u32>) -> Option<[u8; 256]> {
+    let .Some(raw) = gamma else { return .None }
+    let g = raw.to_f64() / 100_000.0
+    let srgb: f64 = 1.0 / 2.2
+    if g <= 0.0 || (g - srgb).abs() <= 0.0001 { return .None }
+    let exponent = 1.0 / (g * 2.2)
+    let lut: [u8; 256] = [0; 256]
+    for i in 0..256u64 { lut[i] = (std.f64.pow(i.to_f64() / 255.0, exponent) * 255.0).round().to_u8() }
+    .Some(lut)
+}
+
+priv fn Convert.row(c: Convert, row: [u8], mut dst: [u8]) {
+    let plain = c.gamma is .None
+    if c.color == 6 && c.depth == 8 && plain {
+        let _ = std.slice.copy_bytes(mut dst, row)
+    } else if c.color == 2 && c.depth == 8 && plain && c.key is .None {
+        for x in 0..dst.len() / 4 { put(mut dst, 4 * x, [row[3 * x], row[3 * x + 1], row[3 * x + 2], 255]) }
+    } else {
+        for x in 0..dst.len() / 4 { put(mut dst, 4 * x, c.pixel(row, x)) }
+    }
+}
+
+/// Stores one RGBA pixel at byte `at`.
+@inline
+priv fn put(mut dst: [u8], at: u64, px: [u8; 4]) {
+    dst[at] = px[0]
+    dst[at + 1] = px[1]
+    dst[at + 2] = px[2]
+    dst[at + 3] = px[3]
+}
+
+/// Sample `i` of a scanline, at its own precision.
+@inline
+priv fn Convert.raw(c: Convert, row: [u8], i: u64) -> u16 {
+    if c.depth == 8 { return row[i].to_u16() }
+    if c.depth == 16 { return std.bytes.load_u16_be(row, 2 * i) }
+    let d = c.depth.to_u64()
+    let bit = i * d
+    ((row[bit / 8].to_u32() >> (8 - d - bit % 8).to_u32()) & ((1u32 << c.depth.to_u32()) - 1)).to_u16()
+}
+
+/// A sample brought to 8 bits.
+@inline
+priv fn Convert.scale(c: Convert, v: u16) -> u8 {
+    if c.depth == 8 { return v.to_u8() }
+    if c.depth == 16 { return (v >> 8).to_u8() }
+    (v.to_u32() * 255 / ((1u32 << c.depth.to_u32()) - 1)).to_u8()
+}
+
+/// The RGBA value of pixel `x` of an unfiltered scanline.
+priv fn Convert.pixel(c: Convert, row: [u8], x: u64) -> [u8; 4] {
+    let px: [u8; 4] = [0, 0, 0, 255]
+    match c.color {
+        3 => return c.palette[c.raw(row, x).to_u64()],
+        0 => {
+            let g = c.raw(row, x)
+            let v = c.scale(g)
+            px = [v, v, v, if c.key is .Some(k) && k.0 == g { 0 } else { 255 }]
+        }
+        4 => {
+            let v = c.scale(c.raw(row, 2 * x))
+            px = [v, v, v, c.scale(c.raw(row, 2 * x + 1))]
+        }
+        2 => {
+            let r = c.raw(row, 3 * x)
+            let g = c.raw(row, 3 * x + 1)
+            let b = c.raw(row, 3 * x + 2)
+            px = [c.scale(r), c.scale(g), c.scale(b), if c.key is .Some(k) && k == (r, g, b) { 0 } else { 255 }]
+        }
+        _ => {
+            for i in 0..4u64 { px[i] = c.scale(c.raw(row, 4 * x + i)) }
+        }
+    }
+    if c.gamma is .Some(lut) { for i in 0..3u64 { px[i] = lut[px[i].to_u64()] } }
+    px
+}
+
+const CRC: [u32; 256] = crc_table()
+
+priv fn crc_table() -> [u32; 256] {
+    let table: [u32; 256] = [0; 256]
+    for i in 0..256u64 {
+        let c = i.to_u32()
+        for _ in 0..8u64 { c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 } }
+        table[i] = c
+    }
+    table
+}
+
+/// CRC-32 (IEEE) as PNG chunks use it.
+pub fn crc32(data: [u8]) -> u32 {
+    let c: u32 = 0xffff_ffff
+    for b in data { c = CRC[((c ^ b.to_u32()) & 0xff).to_u64()] ^ (c >> 8) }
+    ~c
+}

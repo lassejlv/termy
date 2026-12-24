@@ -1,0 +1,307 @@
+/// Sixel decoding (DCS P1;P2;P3 q ... ST) into RGBA, fed as the data arrives: raster attributes,
+/// 1024 color registers set in RGB or DEC HLS, repeats, graphics carriage return and new line.
+/// The image grows as it is drawn, never past the size and byte limits; pixels outside them are
+/// dropped. Pixel aspect ratios are ignored (pixels are square), as in foot and WezTerm.
+namespace engine.image.sixel
+
+const REGISTERS: u64 = 1024
+
+/// The VT340 palette for the first 16 registers, in percent (xterm's defaults).
+const VT340: [(u32, u32, u32); 16] = [
+    (0, 0, 0),
+    (20, 20, 80),
+    (80, 13, 13),
+    (20, 80, 20),
+    (80, 20, 80),
+    (20, 80, 80),
+    (80, 80, 20),
+    (53, 53, 53),
+    (26, 26, 26),
+    (33, 33, 60),
+    (60, 26, 26),
+    (33, 60, 33),
+    (60, 33, 60),
+    (33, 60, 60),
+    (60, 60, 33),
+    (80, 80, 80),
+]
+
+@derive(Copy, Eq, Show)
+enum State {
+    Data,
+    /// `!` read; parameters collect the count.
+    Repeat,
+    /// `#` read.
+    Color,
+    /// `"` read.
+    Raster,
+}
+
+impl engine.snapshot.Wire for State {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        w.tag(match x {
+            .Data => 0,
+            .Repeat => 1,
+            .Color => 2,
+            .Raster => 3,
+        })
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        match r.tag()? {
+            0 => .Data,
+            1 => .Repeat,
+            2 => .Color,
+            3 => .Raster,
+            _ => fail .Invalid,
+        }
+    }
+}
+
+/// A sixel image being decoded.
+pub struct Sixel {
+    /// `REGISTERS` packed colors.
+    palette: Vec<u32>,
+    register: u64,
+    transparent: bool,
+    state: State,
+    params: [u32; 5],
+    nparams: u64,
+    /// Pixel column of the next sixel, and top row of the current band.
+    x: u32,
+    y: u32,
+    /// Size drawn or declared so far.
+    width: u32,
+    height: u32,
+    /// Packed RGBA (red in the low byte), `stride` pixels per row; 0 is unset.
+    pixels: Vec<u32>,
+    stride: u32,
+    max_side: u32,
+    max_bytes: u64,
+}
+
+/// The two arrays go without a length, as in Rust.
+impl engine.snapshot.Wire for Sixel {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        for color in x.palette { engine.snapshot.Wire.write(color, mut w) }
+        engine.snapshot.Wire.write(x.register, mut w)
+        engine.snapshot.Wire.write(x.transparent, mut w)
+        engine.snapshot.Wire.write(x.state, mut w)
+        for p in x.params { engine.snapshot.Wire.write(p, mut w) }
+        engine.snapshot.Wire.write(x.nparams, mut w)
+        engine.snapshot.Wire.write(x.x, mut w)
+        engine.snapshot.Wire.write(x.y, mut w)
+        engine.snapshot.Wire.write(x.width, mut w)
+        engine.snapshot.Wire.write(x.height, mut w)
+        engine.snapshot.Wire.write(x.pixels, mut w)
+        engine.snapshot.Wire.write(x.stride, mut w)
+        engine.snapshot.Wire.write(x.max_side, mut w)
+        engine.snapshot.Wire.write(x.max_bytes, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let palette: Vec<u32> = Vec.with_capacity(REGISTERS)
+        for _ in 0..REGISTERS { palette.push(engine.snapshot.Wire.read(mut r)?) }
+        let register: u64 = engine.snapshot.Wire.read(mut r)?
+        let transparent: bool = engine.snapshot.Wire.read(mut r)?
+        let state: State = engine.snapshot.Wire.read(mut r)?
+        let params: [u32; 5] = [0; 5]
+        for i in 0..5u64 { params[i] = engine.snapshot.Wire.read(mut r)? }
+        Sixel {
+            palette, register, transparent, state, params,
+            nparams: engine.snapshot.Wire.read(mut r)?,
+            x: engine.snapshot.Wire.read(mut r)?,
+            y: engine.snapshot.Wire.read(mut r)?,
+            width: engine.snapshot.Wire.read(mut r)?,
+            height: engine.snapshot.Wire.read(mut r)?,
+            pixels: engine.snapshot.Wire.read(mut r)?,
+            stride: engine.snapshot.Wire.read(mut r)?,
+            max_side: engine.snapshot.Wire.read(mut r)?,
+            max_bytes: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+/// A finished sixel image.
+pub struct Decoded { width: u32, height: u32, rgba: Vec<u8> }
+
+priv fn channel(percent: u32) -> u32 { (std.num.min(percent, 100) * 255 + 50) / 100 }
+
+priv fn rgb_percent(r: u32, g: u32, b: u32) -> u32 {
+    0xff00_0000 | channel(b) << 16 | channel(g) << 8 | channel(r)
+}
+
+/// DEC HLS (hue 0 is blue, 120 red, 240 green) in degrees and percent, as xterm converts it.
+priv fn hls(hue: u32, l: u32, s: u32) -> u32 {
+    if s == 0 { return rgb_percent(l, l, l) }
+    // Turned by -120 degrees, kept positive.
+    let h = (hue % 360 + 240) % 360
+    let lv = l.to_f64() / 100.0
+    let sv = s.to_f64() / 100.0
+    let hs = ((h % 120).to_i32() - 60).abs()
+    let c = (1.0 - (2.0 * lv - 1.0).abs()) * sv
+    let x = (60 - hs).to_f64() / 60.0 * c
+    let m = lv - 0.5 * c
+    let (r, g, b): (f64, f64, f64) = match h / 60 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    }
+    rgb_percent(percent(r + m), percent(g + m), percent(b + m))
+}
+
+priv fn percent(v: f64) -> u32 { std.f64.clamp(v * 100.0 + 0.5, 0.0, 100.0).to_u32() }
+
+/// Starts an image for DCS parameters `P2` (1 = unset pixels stay transparent) within the
+/// given limits.
+pub fn Sixel.new(p2: u16, max_side: u32, max_bytes: u64) -> Sixel {
+    let palette: Vec<u32> = Vec.filled(REGISTERS, 0xff00_0000)
+    for i in 0..VT340.len() { palette[i] = rgb_percent(VT340[i].0, VT340[i].1, VT340[i].2) }
+    Sixel {
+        palette, register: 3, transparent: p2 == 1, state: .Data, params: [0; 5], nparams: 0,
+        x: 0, y: 0, width: 0, height: 0, pixels: [], stride: 0, max_side, max_bytes,
+    }
+}
+
+pub fn Sixel.feed(mut s: Sixel, bytes: [u8]) {
+    for b in bytes {
+        if s.state != .Data {
+            if b >= '0' && b <= '9' {
+                s.nparams = std.num.max(s.nparams, 1)
+                let i = s.nparams - 1
+                s.params[i] = std.num.min(s.params[i] * 10 + (b - '0').to_u32(), 1 << 20)
+                continue
+            }
+            if b == ';' {
+                s.nparams = std.num.min(std.num.max(s.nparams, 1) + 1, 5)
+                continue
+            }
+            if b >= '?' && b <= '~' && s.state == .Repeat {
+                s.state = .Data
+                let count = std.num.max(s.params[0], 1)
+                s.draw(b - '?', count)
+                continue
+            }
+            s.finish_params()
+        }
+        if b >= '?' && b <= '~' {
+            s.draw(b - '?', 1)
+            continue
+        }
+        match b {
+            '!' => s.begin(.Repeat),
+            '#' => s.begin(.Color),
+            '"' => s.begin(.Raster),
+            '$' => { s.x = 0 }
+            '-' => {
+                s.x = 0
+                s.y = s.y.saturating_add(6)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn Sixel.begin(mut s: Sixel, state: State) {
+    s.state = state
+    s.params = [0; 5]
+    s.nparams = 0
+}
+
+/// Applies the color or raster command whose parameters just ended.
+priv fn Sixel.finish_params(mut s: Sixel) {
+    let state = s.state
+    s.state = .Data
+    let p = s.params
+    if state == .Color && s.nparams >= 1 {
+        let register = p[0].to_u64() % REGISTERS
+        if s.nparams >= 5 && p[3] <= 100 && p[4] <= 100 {
+            if p[1] == 1 && p[2] <= 360 { s.palette[register] = hls(p[2], p[3], p[4]) }
+            if p[1] == 2 && p[2] <= 100 { s.palette[register] = rgb_percent(p[2], p[3], p[4]) }
+        }
+        s.register = register
+    } else if state == .Raster && s.nparams >= 4 {
+        let w = std.num.min(p[2], s.max_side)
+        let h = std.num.min(p[3], s.max_side)
+        let width = std.num.max(w, s.width)
+        let height = std.num.max(h, s.height)
+        if s.fits(width, height) {
+            s.width = width
+            s.height = height
+            s.grow(w, h)
+        }
+    }
+}
+
+@inline
+priv fn Sixel.fits(s: Sixel, w: u32, h: u32) -> bool {
+    (w.to_u64() * h.to_u64()).saturating_mul(4) <= s.max_bytes
+}
+
+/// Paints the set bits of `sixel` in `count` columns from the current position.
+priv fn Sixel.draw(mut s: Sixel, sixel: u8, count: u32) {
+    let x0 = s.x
+    s.x = s.x.saturating_add(count)
+    if sixel == 0 || x0 >= s.max_side || s.y >= s.max_side { return }
+    let x1 = std.num.min(s.x, s.max_side)
+    let bottom = std.num.min(s.y.saturating_add(6), s.max_side)
+    if !s.fits(std.num.max(x1, s.width), std.num.max(bottom, s.height)) { return }
+    s.grow(x1, bottom)
+    let color = s.palette[s.register]
+    let drawn_bottom: u32 = 0
+    for y in s.y..bottom {
+        if sixel.to_u32() >> (y - s.y) & 1 == 0 { continue }
+        let row = y.to_u64() * s.stride.to_u64()
+        for at in row + x0.to_u64()..row + x1.to_u64() { s.pixels[at] = color }
+        drawn_bottom = y + 1
+    }
+    s.width = std.num.max(s.width, x1)
+    s.height = std.num.max(s.height, drawn_bottom)
+}
+
+/// Makes room for at least `w` x `h` pixels besides what is drawn or declared, doubling so
+/// repeated growth stays linear, or taking just enough when doubling would not fit.
+priv fn Sixel.grow(mut s: Sixel, w: u32, h: u32) {
+    let need_w = std.num.max(w, s.width)
+    let need_h = std.num.max(h, s.height)
+    let rows = (s.pixels.len() / std.num.max(s.stride, 1).to_u64()).to_u32()
+    if need_w <= s.stride && need_h <= rows { return }
+    let stride = s.stride
+    let rows_new = rows
+    if need_w > stride { stride = std.num.min(std.num.max(need_w, stride.saturating_mul(2)), s.max_side) }
+    if need_h > rows { rows_new = std.num.min(std.num.max(need_h, rows.saturating_mul(2)), s.max_side) }
+    if !s.fits(stride, rows_new) {
+        stride = need_w
+        rows_new = need_h
+    }
+    let pixels: Vec<u32> = Vec.filled(stride.to_u64() * rows_new.to_u64(), 0)
+    let keep = std.num.min(s.stride, stride).to_u64()
+    for y in 0..std.num.min(rows, rows_new).to_u64() {
+        let from = y * s.stride.to_u64()
+        let to = y * stride.to_u64()
+        for x in 0..keep { pixels[to + x] = s.pixels[from + x] }
+    }
+    s.pixels = move pixels
+    s.stride = stride
+}
+
+/// The image drawn so far, or `.None` when nothing was drawn or declared.
+pub fn Sixel.finish(move s: Sixel) -> Option<Decoded> {
+    s.finish_params()
+    if s.width == 0 || s.height == 0 { return .None }
+    let background: u32 = if s.transparent { 0 } else { s.palette[0] }
+    let width = s.width.to_u64()
+    // Not `with_capacity`, which rounds up to a power of two.
+    let rgba: Vec<u8> = Vec.filled(width * s.height.to_u64() * 4, 0)
+    let to: u64 = 0
+    for y in 0..s.height.to_u64() {
+        let row = y * s.stride.to_u64()
+        for at in row..row + width {
+            let px = s.pixels[at]
+            rgba.put_u32_le(to, if px == 0 { background } else { px })
+            to += 4
+        }
+    }
+    .Some(Decoded { width: s.width, height: s.height, rgba })
+}

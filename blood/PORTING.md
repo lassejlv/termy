@@ -500,6 +500,8 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 | `construct: malformed` at `'ø'` | a character literal is ASCII only: write `0xf8` |
 | `invalid_bir (rule 34)` in a constructor | a `view str` field cannot have a default; name it in every literal |
 | `field_default: .. must be a closed value` | a tuple default goes into a `const` |
+| `r.at += r.number()` loses the step `number` took | the left side is read first: bind `let n = r.number()`, then `r.at += n` |
+| `v.cap()` is larger than what you asked for | `with_capacity` and `.clone()` round up to a power of two. Where the capacity counts against a budget (images), `Vec.filled(n, 0)` is exact, and stays so after `clear()` |
 | `requires_violation in std.hot.hot_check` at run time | wrong thread (`box_new`), or the box is already open |
 
 Add a row when you lose time to something new. One broken file stops every package, so run `blood check` before each push.

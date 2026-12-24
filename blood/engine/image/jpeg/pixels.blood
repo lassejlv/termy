@@ -1,0 +1,231 @@
+/// From coefficients to RGBA: dequantization and the inverse DCT (stb_image's integer version
+/// of libjpeg's), libjpeg's "fancy" chroma upsampling for 2x factors, color conversion
+/// (grayscale, YCbCr, RGB, Adobe CMYK and YCCK) and EXIF orientation.
+namespace engine.image.jpeg.pixels
+
+/// A factor of the IDCT, scaled by 4096.
+priv fn fixed(x: f64) -> i64 { (x * 4096.0 + 0.5).to_i64() }
+
+const F0_541: i64 = fixed(0.541_196_1)
+const F1_847: i64 = fixed(-1.847_759_065)
+const F0_765: i64 = fixed(0.765_366_865)
+const F1_175: i64 = fixed(1.175_875_602)
+const F0_298: i64 = fixed(0.298_631_336)
+const F2_053: i64 = fixed(2.053_119_869)
+const F3_072: i64 = fixed(3.072_711_026)
+const F1_501: i64 = fixed(1.501_321_110)
+const F0_899: i64 = fixed(-0.899_976_223)
+const F2_562: i64 = fixed(-2.562_915_447)
+const F1_961: i64 = fixed(-1.961_570_560)
+const F0_390: i64 = fixed(-0.390_180_644)
+
+/// The integer 1-D IDCT, with constants scaled by 4096: the even half, then the odd one.
+@inline
+priv fn idct_1d(s: [i64; 8]) -> [i64; 8] {
+    let e1 = (s[2] + s[6]) * F0_541
+    let e2 = e1 + s[6] * F1_847
+    let e3 = e1 + s[2] * F0_765
+    let a = (s[0] + s[4]) * 4096
+    let b = (s[0] - s[4]) * 4096
+    let p5 = (s[7] + s[3] + s[5] + s[1]) * F1_175
+    let p1 = p5 + (s[7] + s[1]) * F0_899
+    let p2 = p5 + (s[5] + s[3]) * F2_562
+    let p3 = (s[7] + s[3]) * F1_961
+    let p4 = (s[5] + s[1]) * F0_390
+    let t3 = s[1] * F1_501 + p1 + p4
+    let t2 = s[3] * F3_072 + p2 + p3
+    let t1 = s[5] * F2_053 + p2 + p4
+    let t0 = s[7] * F0_298 + p1 + p3
+    [a + e3, b + e2, b - e2, a - e3, t0, t1, t2, t3]
+}
+
+@inline
+priv fn sample(x: i64) -> u8 { std.num.clamp(x >> 17, 0, 255).to_u8() }
+
+/// Dequantizes and inverse-transforms one block into 8x8 samples of `out` at `at` (row stride
+/// `stride`).
+pub fn idct_block(coefs: [i16; 64], quant: [u16; 64], mut out: [u8], at: u64, stride: u64) {
+    let v: [i64; 64] = [0; 64]
+    for i in 0..8u64 {
+        let c: [i64; 8] = [0; 8]
+        let rest: i64 = 0
+        for r in 0..8u64 {
+            c[r] = coefs[r * 8 + i].to_i64() * quant[r * 8 + i].to_i64()
+            if r > 0 { rest |= coefs[r * 8 + i].to_i64() }
+        }
+        if rest == 0 {
+            for r in 0..8u64 { v[r * 8 + i] = c[0] * 4 }
+            continue
+        }
+        let x = idct_1d(c)
+        for r in 0..4u64 {
+            v[r * 8 + i] = (x[r] + 512 + x[7 - r]) >> 10
+            v[(7 - r) * 8 + i] = (x[r] + 512 - x[7 - r]) >> 10
+        }
+    }
+    for r in 0..8u64 {
+        let row: [i64; 8] = [0; 8]
+        for i in 0..8u64 { row[i] = v[r * 8 + i] }
+        let x = idct_1d(row)
+        let to = at + r * stride
+        for i in 0..4u64 {
+            let mid = x[i] + 65536 + (128 << 17)
+            out[to + i] = sample(mid + x[7 - i])
+            out[to + 7 - i] = sample(mid - x[7 - i])
+        }
+    }
+}
+
+/// A component plane: `w` x `h` samples, row stride `stride`.
+pub struct Plane { samples: Vec<u8>, w: u64, h: u64, stride: u64 }
+
+/// The sample at `x`, `y`, or the nearest one inside.
+@inline
+priv fn Plane.at(p: Plane, x: u64, y: u64) -> u32 {
+    p.samples[std.num.min(y, p.h - 1) * p.stride + std.num.min(x, p.w - 1)].to_u32()
+}
+
+/// A plane brought to `width` x `height`, upsampled by `sx` x `sy`: libjpeg's triangle filter
+/// for 2x, replication else.
+pub fn upsample(p: Plane, sx: u64, sy: u64, width: u64, height: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(width * height, 0)
+    let triangle = sx <= 2 && sy <= 2 && sx * sy > 1
+    for y in 0..height {
+        let row = out.slice_mut(y * width, (y + 1) * width)
+        if triangle && sx == 1 {
+            tall_row(p, y, mut row)
+        } else if triangle {
+            wide_row(p, y, sy == 2, mut row)
+        } else {
+            for x in 0..row.len() { row[x] = p.at(x / sx, y / sy).to_u8() }
+        }
+    }
+    out
+}
+
+/// libjpeg's triangle filter, with its alternating rounding biases: 3/4 the nearest sample, 1/4
+/// the next one away, first down the rows, then across. This is the row next to `y / 2`, on the
+/// side `y` is on.
+priv fn far_row(p: Plane, y: u64) -> u64 {
+    if y % 2 == 0 { (y / 2).saturating_sub(1) } else { std.num.min(y / 2 + 1, p.h - 1) }
+}
+
+/// Row `y` of a plane at half height.
+priv fn tall_row(p: Plane, y: u64, mut row: [u8]) {
+    let far = far_row(p, y)
+    let bias: u32 = if y % 2 == 1 { 2 } else { 1 }
+    for x in 0..row.len() { row[x] = ((3 * p.at(x, y / 2) + p.at(x, far) + bias) >> 2).to_u8() }
+}
+
+/// Row `y` of a plane at half width: across rows of samples (h2v1) or of column sums (h2v2).
+priv fn wide_row(p: Plane, y: u64, half_height: bool, mut row: [u8]) {
+    let near = if half_height { y / 2 } else { y }
+    let far = if half_height { far_row(p, y) } else { y }
+    let shift: u32 = if half_height { 4 } else { 2 }
+    let even_bias: u32 = if half_height { 8 } else { 1 }
+    let odd_bias: u32 = if half_height { 7 } else { 2 }
+    let before: u32 = 0
+    let here = column(p, 0, near, far, half_height)
+    for cx in 0..(row.len() + 1) / 2 {
+        let after = if cx + 1 >= p.w { here } else { column(p, cx + 1, near, far, half_height) }
+        let left = if cx == 0 { here } else { before }
+        row[2 * cx] = ((3 * here + left + even_bias) >> shift).to_u8()
+        if 2 * cx + 1 < row.len() { row[2 * cx + 1] = ((3 * here + after + odd_bias) >> shift).to_u8() }
+        before = here
+        here = after
+    }
+}
+
+@inline
+priv fn column(p: Plane, x: u64, near: u64, far: u64, half_height: bool) -> u32 {
+    if half_height { 3 * p.at(x, near) + p.at(x, far) } else { p.at(x, near) }
+}
+
+/// How the planes' samples become RGB.
+@derive(Copy, Eq, Show)
+pub enum Color {
+    Gray,
+    YCbCr,
+    Rgb,
+    /// Adobe CMYK (stored inverted).
+    Cmyk,
+    /// Adobe YCCK.
+    Ycck,
+}
+
+@inline
+priv fn byte(v: i32) -> u8 { std.num.clamp(v, 0, 255).to_u8() }
+
+@inline
+priv fn ycc(y: i32, blue: i32, red: i32) -> (u8, u8, u8) {
+    let cb = blue - 128
+    let cr = red - 128
+    (
+        byte(y + ((91_881 * cr + 32_768) >> 16)),
+        byte(y + ((-22_554 * cb - 46_802 * cr + 32_768) >> 16)),
+        byte(y + ((116_130 * cb + 32_768) >> 16)),
+    )
+}
+
+/// `v` out of 255 times `k` out of 255.
+@inline
+priv fn times(v: i32, k: i32) -> u8 { (v * k / 255).to_u8() }
+
+/// Interleaves full-size planes into RGBA.
+pub fn to_rgba(planes: Vec<Vec<u8>>, color: Color, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(len * 4, 255)
+    let a: [u8] = planes[0]
+    if color == .Gray {
+        for i in 0..len {
+            out[4 * i] = a[i]
+            out[4 * i + 1] = a[i]
+            out[4 * i + 2] = a[i]
+        }
+        return out
+    }
+    let b: [u8] = planes[1]
+    let c: [u8] = planes[2]
+    for i in 0..len {
+        let px = (a[i], b[i], c[i])
+        if color == .YCbCr {
+            px = ycc(a[i].to_i32(), b[i].to_i32(), c[i].to_i32())
+        } else if color != .Rgb {
+            let k = planes[3][i].to_i32()
+            if color == .Ycck {
+                let rgb = ycc(a[i].to_i32(), b[i].to_i32(), c[i].to_i32())
+                px = (times(255 - rgb.0.to_i32(), k), times(255 - rgb.1.to_i32(), k), times(255 - rgb.2.to_i32(), k))
+            } else {
+                px = (times(a[i].to_i32(), k), times(b[i].to_i32(), k), times(c[i].to_i32(), k))
+            }
+        }
+        out[4 * i] = px.0
+        out[4 * i + 1] = px.1
+        out[4 * i + 2] = px.2
+    }
+    out
+}
+
+/// Applies EXIF orientation `o` (1-8) to `w` x `h` RGBA; returns the new size.
+pub fn orient(move rgba: Vec<u8>, w: u64, h: u64, o: u16) -> (Vec<u8>, u64, u64) {
+    if o < 2 || o > 8 { return (move rgba, w, h) }
+    let ow = if o >= 5 { h } else { w }
+    let oh = if o >= 5 { w } else { h }
+    let out: Vec<u8> = Vec.filled(rgba.len(), 0)
+    for y in 0..oh {
+        for x in 0..ow {
+            let (sx, sy): (u64, u64) = match o {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (y, h - 1 - x),
+                7 => (w - 1 - y, h - 1 - x),
+                _ => (w - 1 - y, x),
+            }
+            let to = (y * ow + x) * 4
+            let from = (sy * w + sx) * 4
+            for i in 0..4u64 { out[to + i] = rgba[from + i] }
+        }
+    }
+    (move out, ow, oh)
+}

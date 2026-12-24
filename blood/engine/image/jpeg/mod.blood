@@ -1,0 +1,362 @@
+/// JPEG decoding: baseline, extended and progressive Huffman-coded images with 1, 3 or 4
+/// components, any sampling factors, restart intervals and EXIF orientation. Arithmetic-coded,
+/// lossless and hierarchical JPEGs are refused. Bounded by a side limit and a byte budget
+/// before any large allocation; truncated or corrupt data decodes to what it holds.
+namespace engine.image.jpeg
+
+pub struct Jpeg { width: u32, height: u32, rgba: Vec<u8> }
+
+@derive(Eq, Show)
+pub struct JpegError { why: str }
+
+struct Component {
+    id: u8,
+    h: u64,
+    v: u64,
+    quant: u64,
+    /// Blocks per row and column, padded to whole MCUs.
+    bw: u64 = 0,
+    bh: u64 = 0,
+    coefs: Vec<[i16; 64]> = [],
+    dc: u64 = 0,
+    ac: u64 = 0,
+    pred: i32 = 0,
+    /// Lowest bit already transmitted per coefficient, or -1 before its first scan.
+    precision: [i8; 64] = [-1; 64],
+}
+
+struct Frame {
+    visits_left: u64,
+    width: u64,
+    height: u64,
+    progressive: bool,
+    comps: Vec<Component>,
+    hmax: u64,
+    vmax: u64,
+    mcux: u64,
+    mcuy: u64,
+}
+
+struct State {
+    /// Four slots each.
+    quant: Vec<Option<[u16; 64]>>,
+    dc: Vec<Option<engine.image.jpeg.entropy.Huffman>>,
+    ac: Vec<Option<engine.image.jpeg.entropy.Huffman>>,
+    restart: u64 = 0,
+    frame: Option<Frame> = .None,
+    adobe: Option<u8> = .None,
+    jfif: bool = false,
+    orientation: u16 = 0,
+}
+
+/// What a marker segment was, and where the next one starts.
+@derive(Copy)
+enum Segment { End, Other(u64), Scan(u64) }
+
+priv fn u16_at(d: [u8], i: u64) -> u64 fails { JpegError } {
+    if i + 2 > d.len() { fail JpegError { why: "truncated" } }
+    std.bytes.load_u16_be(d, i).to_u64()
+}
+
+pub fn decode(data: [u8], max_side: u32, max_bytes: u64) -> Jpeg fails { JpegError } {
+    if !data.starts_with([0xff, 0xd8]) { fail JpegError { why: "not a JPEG" } }
+    let st = State { quant: [.None, .None, .None, .None], dc: [.None, .None, .None, .None], ac: [.None, .None, .None, .None] }
+    let at: u64 = 2
+    let scanned = false
+    loop {
+        let found = segment(data, at, mut st, max_side, max_bytes) catch {
+            JpegError { why } => {
+                // Damage after image data keeps what decoded, as libjpeg does.
+                if scanned { break }
+                fail JpegError { why }
+            }
+        }
+        match found {
+            .End => break,
+            .Other(next) => { at = next }
+            .Scan(next) => {
+                at = next
+                scanned = true
+            }
+        }
+    }
+    if st.frame is .None { fail JpegError { why: "no frame" } }
+    if !scanned { fail JpegError { why: "no scan" } }
+    finish(st)?
+}
+
+/// The marker segment at `from`.
+priv fn segment(data: [u8], from: u64, mut st: State, max_side: u32, max_bytes: u64) -> Segment fails { JpegError } {
+    let at = from
+    while at + 1 < data.len() && data[at] == 0xff && data[at + 1] == 0xff { at += 1 }
+    if at + 1 >= data.len() || data[at] != 0xff { return .End }
+    let marker = data[at + 1]
+    at += 2
+    if marker == 0xd9 { return .End }
+    if marker == 0x01 || marker >= 0xd0 && marker <= 0xd8 { return .Other(at) }
+    let next = at + std.num.max(u16_at(data, at)?, 2)
+    if next > data.len() { fail JpegError { why: "truncated" } }
+    let seg = data[at + 2..next]
+    if marker >= 0xc0 && marker <= 0xc2 {
+        if st.frame is .Some(_) { fail JpegError { why: "duplicate frame" } }
+        st.frame = .Some(frame(seg, marker == 0xc2, max_side, max_bytes)?)
+    } else if marker == 0xc4 {
+        huffman_tables(seg, mut st)?
+    } else if marker >= 0xc3 && marker <= 0xcf && marker != 0xc8 && marker != 0xcc {
+        fail JpegError { why: "unsupported JPEG process" }
+    } else if marker == 0xdb {
+        quant_tables(seg, mut st)?
+    } else if marker == 0xdd {
+        st.restart = u16_at(seg, 0)?
+    } else if marker == 0xe0 {
+        if seg.starts_with(b"JFIF\0") { st.jfif = true }
+    } else if marker == 0xe1 {
+        st.orientation = exif_orientation(seg) ?? st.orientation
+    } else if marker == 0xee && seg.starts_with(b"Adobe") && seg.len() >= 12 {
+        st.adobe = .Some(seg[11])
+    } else if marker == 0xda {
+        return .Scan(scan(data, next, seg, mut st)?)
+    }
+    .Other(next)
+}
+
+priv fn frame(seg: [u8], progressive: bool, max_side: u32, max_bytes: u64) -> Frame fails { JpegError } {
+    if seg.len() < 6 || seg[0] != 8 { fail JpegError { why: "only 8-bit JPEGs" } }
+    let height = u16_at(seg, 1)?
+    let width = u16_at(seg, 3)?
+    let n = seg[5].to_u64()
+    if width == 0 || height == 0 || width > max_side.to_u64() || height > max_side.to_u64() {
+        fail JpegError { why: "bad size" }
+    }
+    if width * height * 4 > max_bytes { fail JpegError { why: "too large" } }
+    if n != 1 && n != 3 && n != 4 || seg.len() < 6 + 3 * n { fail JpegError { why: "bad components" } }
+    let comps: Vec<Component> = []
+    let hmax: u64 = 1
+    let vmax: u64 = 1
+    for i in 0..n {
+        let c = seg[6 + 3 * i..9 + 3 * i]
+        let h = (c[1] >> 4).to_u64()
+        let v = (c[1] & 15).to_u64()
+        if h < 1 || h > 4 || v < 1 || v > 4 || c[2] > 3 { fail JpegError { why: "bad sampling" } }
+        hmax = std.num.max(hmax, h)
+        vmax = std.num.max(vmax, v)
+        comps.push(Component { id: c[0], h, v, quant: c[2].to_u64() })
+    }
+    let mcux = div_ceil(width, 8 * hmax)
+    let mcuy = div_ceil(height, 8 * vmax)
+    let blocks: u64 = 0
+    for c in comps { blocks += mcux * c.h * mcuy * c.v }
+    // Coefficients take 128 bytes a block, about twice the pixels' RGBA for 4:4:4 images.
+    if blocks * 128 > max_bytes.saturating_mul(2).saturating_add(1 << 20) { fail JpegError { why: "too large" } }
+    for i in 0..comps.len() {
+        comps[i].bw = mcux * comps[i].h
+        comps[i].bh = mcuy * comps[i].v
+        comps[i].coefs = Vec.filled(comps[i].bw * comps[i].bh, [0; 64])
+    }
+    Frame { visits_left: std.num.min(blocks * 32, 64 << 20), width, height, progressive, comps, hmax, vmax, mcux, mcuy }
+}
+
+@inline
+priv fn div_ceil(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+
+priv fn huffman_tables(segment: [u8], mut st: State) fails { JpegError } {
+    let seg = segment
+    while seg.len() >= 17 {
+        let class = seg[0] >> 4
+        let id = (seg[0] & 15).to_u64()
+        let total: u64 = 0
+        for c in seg[1..17] { total += c.to_u64() }
+        if 17 + total > seg.len() { fail JpegError { why: "truncated" } }
+        let table = engine.image.jpeg.entropy.Huffman.new(seg[1..17], seg[17..17 + total])?
+        if class > 1 || id > 3 { fail JpegError { why: "bad Huffman table" } }
+        if class == 0 { st.dc[id] = .Some(move table) } else { st.ac[id] = .Some(move table) }
+        seg = seg[17 + total..]
+    }
+}
+
+priv fn quant_tables(segment: [u8], mut st: State) fails { JpegError } {
+    let seg = segment
+    while !seg.is_empty() {
+        let wide = seg[0] >> 4 != 0
+        let id = (seg[0] & 15).to_u64()
+        let n: u64 = if wide { 128 } else { 64 }
+        if 1 + n > seg.len() { fail JpegError { why: "truncated" } }
+        if id > 3 { fail JpegError { why: "bad quantization table" } }
+        let table: [u16; 64] = [0; 64]
+        for k in 0..64u64 {
+            table[engine.image.jpeg.entropy.ZIGZAG[k]] = if wide { std.bytes.load_u16_be(seg, 1 + 2 * k) } else { seg[1 + k].to_u16() }
+        }
+        st.quant[id] = .Some(table)
+        seg = seg[1 + n..]
+    }
+}
+
+/// Orientation (tag 0x0112) from an APP1 Exif segment.
+priv fn exif_orientation(seg: [u8]) -> Option<u16> {
+    if !seg.starts_with(b"Exif\0\0") { return .None }
+    let tiff = seg[6..]
+    let le = tiff.starts_with(b"II")
+    if !le && !tiff.starts_with(b"MM") || tiff.len() < 8 { return .None }
+    let ifd = (if le { std.bytes.load_u32_le(tiff, 4) } else { std.bytes.load_u32_be(tiff, 4) }).to_u64()
+    let .Some(count) = exif_u16(tiff, le, ifd) else { return .None }
+    for i in 0..std.num.min(count, 256).to_u64() {
+        let entry = ifd + 2 + 12 * i
+        if exif_u16(tiff, le, entry) is .Some(tag) && tag == 0x0112 { return exif_u16(tiff, le, entry + 8) }
+    }
+    .None
+}
+
+priv fn exif_u16(tiff: [u8], le: bool, i: u64) -> Option<u16> {
+    if i + 2 > tiff.len() { return .None }
+    .Some(if le { std.bytes.load_u16_le(tiff, i) } else { std.bytes.load_u16_be(tiff, i) })
+}
+
+/// One scan whose header is `seg`, its entropy-coded data starting at `start`; returns where
+/// the data ends.
+priv fn scan(data: [u8], start: u64, seg: [u8], mut st: State) -> u64 fails { JpegError } {
+    let taken: Option<Frame> = std.mem.take(mut st.frame)
+    let .Some(f) = move taken else { fail JpegError { why: "scan before frame" } }
+    let result = try scan_frame(data, start, seg, mut f, st)
+    st.frame = .Some(move f)
+    match move result {
+        .Ok(end) => end,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn scan_frame(data: [u8], start: u64, seg: [u8], mut f: Frame, st: State) -> u64 fails { JpegError } {
+    if seg.is_empty() { fail JpegError { why: "truncated" } }
+    let n = seg[0].to_u64()
+    if n == 0 || n > 4 || seg.len() < 1 + 2 * n + 3 { fail JpegError { why: "bad scan" } }
+    let members: Vec<u64> = []
+    for i in 0..n {
+        let id = seg[1 + 2 * i]
+        let tables = seg[2 + 2 * i]
+        let .Some(index) = f.comps.find_index({ comp => comp.id == id }) else { fail JpegError { why: "bad scan component" } }
+        f.comps[index].dc = (tables >> 4 & 3).to_u64()
+        f.comps[index].ac = (tables & 3).to_u64()
+        f.comps[index].pred = 0
+        members.push(index)
+    }
+    let p = seg[1 + 2 * n..]
+    let sc = engine.image.jpeg.entropy.Scan {
+        start: p[0].to_u64(), end: p[1].to_u64(), high: (p[2] >> 4).to_u32(), low: (p[2] & 15).to_u32(),
+    }
+    if !f.progressive {
+        sc.start = 0
+        sc.end = 63
+    } else if sc.end > 63 || sc.start > sc.end || (sc.start == 0) != (sc.end == 0) || sc.low > 13 || sc.start > 0 && n != 1 {
+        fail JpegError { why: "bad progressive scan" }
+    }
+    for m in members {
+        let expected: i8 = if sc.high == 0 { -1 } else { sc.high.to_i8() }
+        let fits = sc.high == 0 || sc.high == sc.low + 1
+        for k in sc.start..sc.end + 1 { if f.comps[m].precision[k] != expected { fits = false } }
+        if !fits { fail JpegError { why: "invalid scan progression" } }
+        for k in sc.start..sc.end + 1 { f.comps[m].precision[k] = sc.low.to_i8() }
+        if f.comps[m].coefs.len() > f.visits_left { fail JpegError { why: "too many scan blocks" } }
+        f.visits_left -= f.comps[m].coefs.len()
+    }
+    let bits = engine.image.jpeg.entropy.Bits { data, at: start }
+    let single = n == 1
+    let units_x = f.mcux
+    let units_y = f.mcuy
+    if single {
+        let m = members[0]
+        units_x = div_ceil(div_ceil(f.width * f.comps[m].h, f.hmax), 8)
+        units_y = div_ceil(div_ceil(f.height * f.comps[m].v, f.vmax), 8)
+    }
+    let todo = st.restart
+    let more = true
+    for my in 0..units_y {
+        for mx in 0..units_x {
+            if st.restart != 0 {
+                if todo == 0 {
+                    bits.restart()
+                    for m in members { f.comps[m].pred = 0 }
+                    sc.eob_run = 0
+                    todo = st.restart
+                }
+                todo -= 1
+            }
+            for m in members {
+                // Corrupt data ends the scan; what decoded stays.
+                if more { more = decode_unit(mut bits, mut f.comps[m], mx, my, single, st, mut sc, f.progressive) }
+            }
+            if !more { break }
+        }
+        if !more { break }
+    }
+    let end = bits.at
+    while end + 1 < data.len() {
+        let next = data[end + 1]
+        if data[end] == 0xff && next != 0 && (next < 0xd0 || next > 0xd7) { break }
+        end += 1
+    }
+    end
+}
+
+/// The blocks of one component in the unit `mx`, `my` of a scan: one block when it is alone in
+/// the scan, else its share of the MCU. False when the data went bad or ran out.
+priv fn decode_unit(mut bits: engine.image.jpeg.entropy.Bits, mut comp: Component, mx: u64, my: u64, single: bool, st: State, mut sc: engine.image.jpeg.entropy.Scan, progressive: bool) -> bool {
+    let bh = if single { 1 } else { comp.h }
+    let bv = if single { 1 } else { comp.v }
+    for by in 0..bv {
+        for bx in 0..bh {
+            let at = (my * bv + by) * comp.bw + mx * bh + bx
+            let pred = comp.pred
+            decode_block(mut bits, mut comp.coefs[at], st.dc[comp.dc], st.ac[comp.ac], mut pred, mut sc, progressive) catch {
+                JpegError { .. } => return false
+            }
+            comp.pred = pred
+            if bits.exhausted { return false }
+        }
+    }
+    true
+}
+
+priv fn decode_block(mut bits: engine.image.jpeg.entropy.Bits, mut block: [i16; 64], dc: Option<engine.image.jpeg.entropy.Huffman>, ac: Option<engine.image.jpeg.entropy.Huffman>, mut pred: i32, mut sc: engine.image.jpeg.entropy.Scan, progressive: bool) fails { JpegError } {
+    if progressive && sc.start == 0 {
+        engine.image.jpeg.entropy.dc_progressive(mut bits, mut block, dc, mut pred, sc)?
+        return
+    }
+    let .Some(ac_table) = ac else { fail JpegError { why: "missing Huffman table" } }
+    if !progressive {
+        let .Some(dc_table) = dc else { fail JpegError { why: "missing Huffman table" } }
+        engine.image.jpeg.entropy.sequential(mut bits, mut block, dc_table, ac_table, mut pred)?
+    } else if sc.high == 0 {
+        engine.image.jpeg.entropy.ac_first(mut bits, mut block, ac_table, mut sc)?
+    } else {
+        engine.image.jpeg.entropy.ac_refine(mut bits, mut block, ac_table, mut sc)?
+    }
+}
+
+priv fn finish(st: State) -> Jpeg fails { JpegError } {
+    let .Some(f) = st.frame else { fail JpegError { why: "no frame" } }
+    let planes: Vec<Vec<u8>> = []
+    for c in f.comps {
+        let .Some(quant) = st.quant[c.quant] else { fail JpegError { why: "missing quantization table" } }
+        let stride = c.bw * 8
+        let samples: Vec<u8> = Vec.filled(stride * c.bh * 8, 0)
+        for i in 0..c.coefs.len() {
+            let into = samples.view_of_mut()
+            engine.image.jpeg.pixels.idct_block(c.coefs[i], quant, mut into, i / c.bw * 8 * stride + i % c.bw * 8, stride)
+        }
+        let plane = engine.image.jpeg.pixels.Plane {
+            samples, w: div_ceil(f.width * c.h, f.hmax), h: div_ceil(f.height * c.v, f.vmax), stride,
+        }
+        planes.push(engine.image.jpeg.pixels.upsample(plane, f.hmax / c.h, f.vmax / c.v, f.width, f.height))
+    }
+    let named_rgb = f.comps.len() == 3 && f.comps[0].id == 'R' && f.comps[1].id == 'G' && f.comps[2].id == 'B'
+    let color: engine.image.jpeg.pixels.Color = match (planes.len(), st.adobe) {
+        (1, _) => .Gray,
+        (3, .Some(0)) => .Rgb,
+        (3, .None) if !st.jfif && named_rgb => .Rgb,
+        (3, _) => .YCbCr,
+        (_, .Some(2)) => .Ycck,
+        _ => .Cmyk,
+    }
+    let rgba = engine.image.jpeg.pixels.to_rgba(planes, color, f.width * f.height)
+    let (turned, w, h) = engine.image.jpeg.pixels.orient(move rgba, f.width, f.height, st.orientation)
+    Jpeg { width: w.to_u32(), height: h.to_u32(), rgba: turned }
+}
