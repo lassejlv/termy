@@ -89,6 +89,8 @@ struct UiGpu {
     WGPUBuffer          image_buf;
     WGPUTexture         atlas_tex;
     WGPUTextureView     atlas_view;
+    WGPUTexture         color_tex;
+    WGPUTextureView     color_view;
     WGPUSampler         nearest;
     WGPUSampler         linear;
     WGPUBindGroup       frame_bg;
@@ -120,6 +122,13 @@ struct UiGpu {
 
 static WGPUStringView sv(const char *s) {
     return (WGPUStringView){ .data = s, .length = s ? strlen(s) : 0 };
+}
+
+// Termy: this thread's own CPU time, for UI_FRAME_TRACE.
+static uint64_t cpu_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000uLL + (uint64_t)ts.tv_nsec;
 }
 
 static uint64_t now_ns(void) {
@@ -352,7 +361,7 @@ static bool make_pipelines(UiGpu *g) {
     if (!g->shader) return false;
 
     // Group 0, every pipeline: uniforms, the six instance and clip buffers, the glyph atlas.
-    WGPUBindGroupLayoutEntry fe[9];
+    WGPUBindGroupLayoutEntry fe[10];
     memset(fe, 0, sizeof(fe));
     for (uint32_t b = 0; b < 6; b++) {
         fe[b].binding = b;
@@ -364,7 +373,8 @@ static bool make_pipelines(UiGpu *g) {
     fe[7].binding = 7; fe[7].visibility = WGPUShaderStage_Fragment; fe[7].sampler.type = WGPUSamplerBindingType_Filtering;
     WGPUBindGroupLayoutDescriptor fd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     fe[8] = fe[1]; fe[8].binding = 8;
-    fd.entryCount = 9; fd.entries = fe;
+    fe[9] = fe[6]; fe[9].binding = 9;
+    fd.entryCount = 10; fd.entries = fe;
     g->frame_bgl = wgpuDeviceCreateBindGroupLayout(g->device, &fd);
 
     // Group 1, images only: the image's texture and a linear sampler.
@@ -416,6 +426,12 @@ static bool make_resources(UiGpu *g) {
     g->atlas_tex = wgpuDeviceCreateTexture(g->device, &ad);
     g->atlas_view = g->atlas_tex ? wgpuTextureCreateView(g->atlas_tex, NULL) : NULL;
 
+    ad.size = (WGPUExtent3D){ UI_COLOR_ATLAS_DIM, UI_COLOR_ATLAS_DIM, 1 };
+    ad.format = WGPUTextureFormat_RGBA8UnormSrgb;
+    g->color_tex = wgpuDeviceCreateTexture(g->device, &ad);
+    g->color_view = g->color_tex ? wgpuTextureCreateView(g->color_tex, NULL) : NULL;
+    if (!g->color_view) return false;
+
     WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
     sd.addressModeU = WGPUAddressMode_ClampToEdge;
     sd.addressModeV = WGPUAddressMode_ClampToEdge;
@@ -425,7 +441,7 @@ static bool make_resources(UiGpu *g) {
     g->linear = wgpuDeviceCreateSampler(g->device, &sd);
     if (!g->atlas_view || !g->nearest || !g->linear) return false;
 
-    WGPUBindGroupEntry be[9];
+    WGPUBindGroupEntry be[10];
     memset(be, 0, sizeof(be));
     WGPUBuffer bufs[6] = { g->uni_buf, g->quad_buf, g->glyph_buf, g->clip_buf, g->stroke_buf, g->image_buf };
     for (uint32_t b = 0; b < 6; b++) {
@@ -436,8 +452,9 @@ static bool make_resources(UiGpu *g) {
     be[8].binding = 8; be[8].buffer = g->tri_buf; be[8].size = wgpuBufferGetSize(g->tri_buf);
     be[6].binding = 6; be[6].textureView = g->atlas_view;
     be[7].binding = 7; be[7].sampler = g->nearest;
+    be[9].binding = 9; be[9].textureView = g->color_view;
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g->frame_bgl; bgd.entryCount = 9; bgd.entries = be;
+    bgd.layout = g->frame_bgl; bgd.entryCount = 10; bgd.entries = be;
     g->frame_bg = wgpuDeviceCreateBindGroup(g->device, &bgd);
 
     g->quads = calloc(MAX_QUADS, sizeof(QuadInst));
@@ -984,6 +1001,7 @@ uint64_t ui_gpu_render_scene(
         upload_cn = g->prev_clip_count;
     }
 
+    uint64_t cpu0 = trace0 ? cpu_ns() : 0uLL;
     uint64_t t0 = now_ns();
     WGPUTexture frame_tex = NULL;
     WGPUTextureView view = acquire(g, &frame_tex);
@@ -1008,6 +1026,17 @@ uint64_t ui_gpu_render_scene(
         lay.rowsPerImage = dy1 - dy0;
         WGPUExtent3D ext = { UI_ATLAS_DIM, dy1 - dy0, 1 };
         wgpuQueueWriteTexture(g->queue, &dst, ui_text_atlas(g->text) + (size_t)dy0 * UI_ATLAS_DIM, (size_t)(dy1 - dy0) * UI_ATLAS_DIM, &lay, &ext);
+    }
+    const uint8_t *color_px = ui_text_take_color(g->text, &dy0, &dy1);
+    if (color_px) {
+        WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        dst.texture = g->color_tex;
+        dst.origin = (WGPUOrigin3D){ 0, dy0, 0 };
+        WGPUTexelCopyBufferLayout lay = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+        lay.bytesPerRow = UI_COLOR_ATLAS_DIM * 4u;
+        lay.rowsPerImage = dy1 - dy0;
+        WGPUExtent3D ext = { UI_COLOR_ATLAS_DIM, dy1 - dy0, 1 };
+        wgpuQueueWriteTexture(g->queue, &dst, color_px + (size_t)dy0 * UI_COLOR_ATLAS_DIM * 4u, (size_t)(dy1 - dy0) * UI_COLOR_ATLAS_DIM * 4u, &lay, &ext);
     }
     FrameUniforms u = { .viewport_pt = { (float)g->width_pt, (float)g->height_pt }, .scale = g->scale, .frame_ix = g->frame_ix++ };
     wgpuQueueWriteBuffer(g->queue, g->uni_buf, 0, &u, sizeof(u));
@@ -1074,9 +1103,14 @@ uint64_t ui_gpu_render_scene(
     uint64_t t1 = now_ns();
     wgpuDevicePoll(g->device, g->headless, NULL);
     if (trace0) {
-        fprintf(stderr, "ui frame: shape_us=%llu acquire_us=%llu submit_us=%llu quads=%u runs=%u glyphs=%u\n",
+        // app_us: CPU this thread spent from the last present to this one's swapchain wait, which is
+        // everything but the driver: state, view, layout, encoding and shaping.
+        static uint64_t last_cpu = 0uLL;
+        uint64_t app = last_cpu ? cpu0 - last_cpu : 0uLL;
+        last_cpu = cpu_ns();
+        fprintf(stderr, "ui frame: shape_us=%llu acquire_us=%llu submit_us=%llu quads=%u runs=%u glyphs=%u app_us=%llu\n",
             (unsigned long long)((t0 - trace0) / 1000u), (unsigned long long)((trace1 - t0) / 1000u),
-            (unsigned long long)((t1 - trace1) / 1000u), qn, run_count, base_g + ov_g);
+            (unsigned long long)((t1 - trace1) / 1000u), qn, run_count, base_g + ov_g, (unsigned long long)(app / 1000u));
     }
     return present_elapsed_us(presented, t0, t1);
 }
@@ -1466,6 +1500,8 @@ void ui_gpu_destroy(UiGpu *g) {
     if (g->frame_bg) wgpuBindGroupRelease(g->frame_bg);
     if (g->linear) wgpuSamplerRelease(g->linear);
     if (g->nearest) wgpuSamplerRelease(g->nearest);
+    if (g->color_view) wgpuTextureViewRelease(g->color_view);
+    if (g->color_tex) wgpuTextureRelease(g->color_tex);
     if (g->atlas_view) wgpuTextureViewRelease(g->atlas_view);
     if (g->atlas_tex) wgpuTextureRelease(g->atlas_tex);
     WGPUBuffer bufs[6] = { g->uni_buf, g->quad_buf, g->glyph_buf, g->clip_buf, g->stroke_buf, g->image_buf };

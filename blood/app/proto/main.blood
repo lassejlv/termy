@@ -74,7 +74,7 @@ fn App.demo(mut a: App) {
     c = a.grid.write(2u64, c, "underline", fg, bg, UNDERLINE)
     let _ = a.grid.write(2u64, c + 1u64, " -> != => fi ffi", fg, bg, 0u32)
     c = a.grid.write(3u64, 1u64, "wide: 日本語 中文 한국어 |end| ", 0xFDE68Au32, bg, 0u32)
-    let _ = a.grid.write(3u64, c, "accents: åäöæøé ñ ẞ λ Ж", 0xA7F3D0u32, bg, 0u32)
+    let _ = a.grid.write(3u64, c, "accents: åäöæøé ñ ẞ λ Ж | emoji: 🚀 🎄 🧡 ✓ ➜ ⚡", 0xA7F3D0u32, bg, 0u32)
     let _ = a.grid.write(5u64, 1u64, "┌──────────┬──────────┐ ▁▂▃▄▅▆▇█", 0x93C5FDu32, bg, 0u32)
     let _ = a.grid.write(6u64, 1u64, "│ box      │ drawing  │", 0x93C5FDu32, bg, 0u32)
     let _ = a.grid.write(7u64, 1u64, "├──────────┼──────────┤", 0x93C5FDu32, bg, 0u32)

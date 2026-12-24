@@ -77,6 +77,8 @@ struct ClipRect {
 @group(0) @binding(5) var<storage, read> images: array<ImageInst>;
 @group(0) @binding(6) var atlas: texture_2d<f32>;
 @group(0) @binding(7) var atlas_samp: sampler;
+// Termy: colour glyphs, straight-alpha sRGB.
+@group(0) @binding(9) var color_atlas: texture_2d<f32>;
 @group(1) @binding(0) var image_tex: texture_2d<f32>;
 @group(1) @binding(1) var image_samp: sampler;
 
@@ -501,6 +503,12 @@ fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
             let edge = min(in.pt.y - box.y, box.y + box.w - in.pt.y);
             coverage_scale = coverage_scale * clamp(edge * (64.0 / f32(feather)), 0.0, 1.0);
         }
+    }
+    if (pol == 3u) {
+        let c = textureSampleLevel(color_atlas, atlas_samp, in.uv, 0.0);
+        let a = c.a * in.color.a * coverage_scale;
+        if (a <= 0.002) { discard; }
+        return vec4<f32>(c.rgb * a, a);
     }
     var cov = textureSampleLevel(atlas, atlas_samp, in.uv, 0.0).r;
     if (in.frac.x > 0.0 || in.frac.y > 0.0) {

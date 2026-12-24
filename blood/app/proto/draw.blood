@@ -61,6 +61,7 @@ priv fn text(mut v: ui.View<Msg>, s: str, col: u64, cells: u64, cell: Cell, m: M
         at: ui.Rect.new(col.to_f32() * m.cw, 0.0, cells.to_f32() * m.cw + m.cw, m.ch)
         color: rgb(cell.fg)
         font: ui.Font { size_pt: m.pt, face: face(cell.attrs), align: .Left, explicit_face: true, scale: 1.0 }
+        cell_w: m.cw
     })
 }
 

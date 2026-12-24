@@ -591,6 +591,7 @@ pub struct TextRun {
     /// the run lands on its rest without a step; 1 draws the run exactly at `rect` plus `shift`.
     loose: f32
     /// Soft edge on the vertical clip in points (1/64 pt, 0..255.98). Zero preserves a sharp, stationary run.
+    /// Termy: below zero, the cell width in points of a run pinned to cells (`PaintText.cell_w`).
     fade_y: f32
 }
 

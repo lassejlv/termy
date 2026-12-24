@@ -17,6 +17,9 @@ pub struct PaintText {
     pub shift_x: f32 = 0.0
     pub shift_y: f32 = 0.0
     pub fade_y: f32 = 0.0
+    /// Termy: a terminal's cell width. Above zero, character `i` of the text starts exactly `i`
+    /// cells from `at.x`: no shaping, kerning, ligatures or ellipsis. Excludes `fade_y`.
+    pub cell_w: f32 = 0.0
 }
 
 @budget(max_heap_allocs: 0)
@@ -39,6 +42,7 @@ priv fn PaintText.valid(p: ui.PaintText) -> bool {
         && std.f32.is_finite(pt) && pt >= 0.0
         && std.f32.is_finite(p.shift_x) && std.f32.is_finite(p.shift_y)
         && std.f32.is_finite(p.fade_y) && p.fade_y >= 0.0
+        && std.f32.is_finite(p.cell_w) && p.cell_w >= 0.0
 }
 
 @budget(max_heap_allocs: 0)
@@ -192,7 +196,7 @@ pub fn View.paint_text<Msg>(mut v: ui.View<Msg>, text: str, mark: ui.PaintText) 
             h: mark.at.h
             shift_x: mark.shift_x
             shift_y: mark.shift_y
-            fade_y: mark.fade_y
+            fade_y: if mark.cell_w > 0.0 { 0.0 - mark.cell_w } else { mark.fade_y }
             size_pt
             color_a: mark.color.a
             ink_lin: ui.engine.lin_y(mark.color)
