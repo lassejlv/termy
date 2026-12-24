@@ -1,0 +1,207 @@
+namespace engine.detect
+
+/// A link: its text as it appears in the line, what it is and where it goes.
+@derive(Eq, Show)
+priv struct Want { text: str, kind: Kind, target: str, line: Option<u32> = .None, column: Option<u32> = .None }
+
+priv fn url(s: str) -> Want { Want { text: s.clone(), kind: .Url, target: s.clone() } }
+
+priv fn path(s: str) -> Want { Want { text: s.clone(), kind: .Path, target: s.clone() } }
+
+priv fn at(span: str, target: str, line: u32, column: Option<u32>) -> Want {
+    Want { text: span.clone(), kind: .Path, target: target.clone(), line: .Some(line), column }
+}
+
+priv fn check(line: str, want: [Want]) {
+    let chars = engine.text.scalars(line)
+    let got = [
+        Want { text: string(chars[s.start..s.end]), kind: s.kind, target: s.target.clone(), line: s.line, column: s.column }
+        for s in scan(chars, true, true)
+    ]
+    assert got == want
+}
+
+test "compilers and test runners" {
+    // rustc / cargo
+    check("  --> src/main.rs:10:5", [at("src/main.rs:10:5", "src/main.rs", 10, .Some(5))])
+    check("   --> crates/engine/src/lib.rs:3:1", [at("crates/engine/src/lib.rs:3:1", "crates/engine/src/lib.rs", 3, .Some(1))])
+    check("error[E0425]: cannot find value `x` in this scope", [])
+    check("warning: unused variable: `y`", [])
+    check("   Compiling termy-engine v0.1.0 (/home/lasse/src/termy/crates/engine)", [path("/home/lasse/src/termy/crates/engine")])
+    check("thread 'main' panicked at src/main.rs:4:5:", [at("src/main.rs:4:5", "src/main.rs", 4, .Some(5))])
+    check("    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.52s", [])
+    check("     Running unittests src/lib.rs (target/debug/deps/termy-1f2e)", [path("src/lib.rs"), path("target/debug/deps/termy-1f2e")])
+    check("note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace", [])
+    // tsc, MSBuild
+    check("src/index.ts(12,5): error TS2322: Type 'string' is not assignable to type 'number'.", [at("src/index.ts(12,5)", "src/index.ts", 12, .Some(5))])
+    check("src/app.tsx(3): error TS1005", [at("src/app.tsx(3)", "src/app.tsx", 3, .None)])
+    check("src/index.ts:12:5 - error TS2322: Type 'string' is not assignable.", [at("src/index.ts:12:5", "src/index.ts", 12, .Some(5))])
+    check("C:\\src\\app\\Program.cs(42,13): error CS0103", [at("C:\\src\\app\\Program.cs(42,13)", "C:\\src\\app\\Program.cs", 42, .Some(13))])
+    // eslint
+    check("/home/lasse/web/src/App.jsx", [path("/home/lasse/web/src/App.jsx")])
+    check("  12:5  error  'x' is defined but never used  no-unused-vars", [])
+    check("✖ 3 problems (3 errors, 0 warnings)", [])
+    // go
+    check("./main.go:12:3: undefined: foo", [at("./main.go:12:3", "./main.go", 12, .Some(3))])
+    check("--- FAIL: TestAdd (0.00s)", [])
+    check("    math_test.go:15: got 3, want 4", [at("math_test.go:15", "math_test.go", 15, .None)])
+    check("FAIL\tgithub.com/lasse/termy/pkg\t0.004s", [path("github.com/lasse/termy/pkg")])
+    // pytest / python
+    check("tests/test_parser.py:42: AssertionError", [at("tests/test_parser.py:42", "tests/test_parser.py", 42, .None)])
+    check("FAILED tests/test_parser.py::test_empty - assert 1 == 2", [path("tests/test_parser.py")])
+    check("  File \"/usr/lib/python3.12/json/decoder.py\", line 337, in decode", [at("/usr/lib/python3.12/json/decoder.py\", line 337", "/usr/lib/python3.12/json/decoder.py", 337, .None)])
+    check("  File \"app/main.py\", line 7, in <module>", [at("app/main.py\", line 7", "app/main.py", 7, .None)])
+    check("E       AssertionError: assert 'a' == 'b'", [])
+    // gcc / clang
+    check("main.c:12:5: error: expected ';' before 'return'", [at("main.c:12:5", "main.c", 12, .Some(5))])
+    check("In file included from include/termy.h:3,", [at("include/termy.h:3", "include/termy.h", 3, .None)])
+    // java / kotlin stack traces
+    check("\tat com.example.Foo.bar(Foo.java:42)", [at("Foo.java:42", "Foo.java", 42, .None)])
+    check("e: /work/app/src/Main.kt: (10, 5): Unresolved reference", [path("/work/app/src/Main.kt")])
+    // swift
+    check("/Users/lasse/App/Sources/App.swift:10:15: error: cannot find 'x'", [at("/Users/lasse/App/Sources/App.swift:10:15", "/Users/lasse/App/Sources/App.swift", 10, .Some(15))])
+    // node stack
+    check("    at Object.<anonymous> (/srv/app/index.js:3:9)", [at("/srv/app/index.js:3:9", "/srv/app/index.js", 3, .Some(9))])
+    check("    at node:internal/main:1:1", [])
+    // zig, nim, elixir, ruby
+    check("src/main.zig:5:9: error: use of undeclared identifier", [at("src/main.zig:5:9", "src/main.zig", 5, .Some(9))])
+    check("lib/app.ex:10: warning: variable unused", [at("lib/app.ex:10", "lib/app.ex", 10, .None)])
+    check("app/models/user.rb:23:in `save'", [at("app/models/user.rb:23", "app/models/user.rb", 23, .None)])
+    // shellcheck, mypy, ruff
+    check("In deploy.sh line 4:", [path("deploy.sh")])
+    check("app/core.py:18: error: Incompatible types", [at("app/core.py:18", "app/core.py", 18, .None)])
+    check("app/core.py:18:1: F401 `os` imported but unused", [at("app/core.py:18:1", "app/core.py", 18, .Some(1))])
+}
+
+test "grep git and listings" {
+    check("src/main.rs:42:fn main() {", [at("src/main.rs:42", "src/main.rs", 42, .None)])
+    check("crates/app/src/view.rs:118:    let x = 1;", [at("crates/app/src/view.rs:118", "crates/app/src/view.rs", 118, .None)])
+    check("README.md:3:A fast terminal", [at("README.md:3", "README.md", 3, .None)])
+    check("Binary file target/debug/termy matches", [path("target/debug/termy")])
+    check("\tmodified:   src/main.rs", [path("src/main.rs")])
+    check("\tnew file:   docs/guide.md", [path("docs/guide.md")])
+    check("\trenamed:    old.txt -> new.txt", [path("old.txt"), path("new.txt")])
+    check("?? scratch.log", [path("scratch.log")])
+    check(" M Cargo.toml", [path("Cargo.toml")])
+    check("diff --git a/src/lib.rs b/src/lib.rs", [path("a/src/lib.rs"), path("b/src/lib.rs")])
+    check("--- a/src/lib.rs", [path("a/src/lib.rs")])
+    check("+++ b/src/lib.rs", [path("b/src/lib.rs")])
+    check("@@ -1,4 +1,5 @@ fn main() {", [])
+    check("index 83db48f..bf269f4 100644", [])
+    check(" src/main.rs | 12 ++++++------", [path("src/main.rs")])
+    check(" 2 files changed, 7 insertions(+), 5 deletions(-)", [])
+    check("-rw-r--r--  1 lasse staff  1310 Dec 11 09:12 Cargo.toml", [path("Cargo.toml")])
+    check("drwxr-xr-x  5 lasse staff   160 Dec 10 20:17 crates", [])
+    check("lrwxr-xr-x  1 lasse staff    11 Dec 10 20:17 latest -> crates/app", [path("crates/app")])
+    check("-rwxr-xr-x  1 lasse staff  2190 Dec 10 20:17 build.sh", [path("build.sh")])
+    check("Makefile  README.md  src/  .gitignore", [path("Makefile"), path("README.md"), path("src/"), path(".gitignore")])
+    check("find: './private': Permission denied", [path("./private")])
+    check("/etc/hosts", [path("/etc/hosts")])
+    check("cat ~/.config/termy/config.toml", [path("~/.config/termy/config.toml")])
+    check("cd ../termy-old && ls", [path("../termy-old")])
+    check("rm -rf node_modules/ dist/", [path("node_modules/"), path("dist/")])
+    check("cp a.txt b.txt", [path("a.txt"), path("b.txt")])
+    check("tar -xzf release.tar.gz", [path("release.tar.gz")])
+    check("cargo build --manifest-path=crates/app/Cargo.toml", [path("crates/app/Cargo.toml")])
+}
+
+test "urls in text" {
+    check("see https://example.com", [url("https://example.com")])
+    check("https://example.com/path?q=1&r=2#frag", [url("https://example.com/path?q=1&r=2#frag")])
+    check("Visit https://example.com.", [url("https://example.com")])
+    check("(see https://example.com/a)", [url("https://example.com/a")])
+    check("https://en.wikipedia.org/wiki/Rust_(programming_language)", [url("https://en.wikipedia.org/wiki/Rust_(programming_language)")])
+    check("(https://en.wikipedia.org/wiki/Rust_(programming_language))", [url("https://en.wikipedia.org/wiki/Rust_(programming_language)")])
+    check("[docs](https://docs.rs/termy/latest/termy/)", [url("https://docs.rs/termy/latest/termy/")])
+    check("<https://example.com/x>", [url("https://example.com/x")])
+    check("\"https://example.com/q\"", [url("https://example.com/q")])
+    check("'https://example.com/q'", [url("https://example.com/q")])
+    check("`https://example.com/code`", [url("https://example.com/code")])
+    check("https://example.com/a, https://example.com/b; done", [url("https://example.com/a"), url("https://example.com/b")])
+    check("http://[::1]:8080/health", [url("http://[::1]:8080/health")])
+    check("http://127.0.0.1:3000/", [url("http://127.0.0.1:3000/")])
+    check("  Local:   http://localhost:5173/", [url("http://localhost:5173/")])
+    check("ftp://ftp.example.org/pub/file.tar.gz", [url("ftp://ftp.example.org/pub/file.tar.gz")])
+    check("file:///home/lasse/report.html", [url("file:///home/lasse/report.html")])
+    check("mailto:lasse@example.com", [url("mailto:lasse@example.com")])
+    check("ssh://git@github.com:22/lasse/termy.git", [url("ssh://git@github.com:22/lasse/termy.git")])
+    check("git://github.com/lasse/termy", [url("git://github.com/lasse/termy")])
+    check("go to www.example.com now", [Want { text: "www.example.com", kind: .Url, target: "https://www.example.com" }])
+    check("HTTPS://EXAMPLE.COM/UP", [url("HTTPS://EXAMPLE.COM/UP")])
+    check("https://", [])
+    check("xhttps://example.com", [])
+    check("https://example.com/söme/päth", [url("https://example.com/söme/päth")])
+    check("│ https://example.com │", [url("https://example.com")])
+    check("https://example.com/a...", [url("https://example.com/a")])
+    check("Is it https://example.com?", [url("https://example.com")])
+    check("https://github.com/lassejlv/termy/pull/489#issuecomment-1", [url("https://github.com/lassejlv/termy/pull/489#issuecomment-1")])
+    check("remote: https://github.com/lassejlv/termy/pull/new/rewrite", [url("https://github.com/lassejlv/termy/pull/new/rewrite")])
+    check("[2026-12-11T09:12:00Z INFO server] listening on http://0.0.0.0:8080", [url("http://0.0.0.0:8080")])
+    check("GET https://api.example.com/v1/users?id=42 200 12ms", [url("https://api.example.com/v1/users?id=42")])
+    check("magnet:?xt=urn:btih:abc123", [url("magnet:?xt=urn:btih:abc123")])
+    check("wss://stream.example.com/socket", [url("wss://stream.example.com/socket")])
+    check("Download: https://example.com/file.zip!", [url("https://example.com/file.zip")])
+}
+
+test "quoted paths logs and prose" {
+    check("open \"My Documents/report final.pdf\"", [path("My Documents/report final.pdf")])
+    check("'/Volumes/Backup Disk/photos'", [path("/Volumes/Backup Disk/photos")])
+    check("\"src/main.rs\":10:2", [at("src/main.rs\":10:2", "src/main.rs", 10, .Some(2))])
+    check("\"hello world\"", [])
+    check("2026-12-11 09:12:00 ERROR [db] failed to open /var/lib/app/data.db: permission denied", [path("/var/lib/app/data.db")])
+    check("INFO loaded config from ~/.config/app/config.yaml", [path("~/.config/app/config.yaml")])
+    check("Dec 11 09:12:00 host sshd[123]: Accepted key for lasse", [])
+    check("wrote 12 bytes to out/result.json.", [path("out/result.json")])
+    check("see docs/README.md, then src/lib.rs!", [path("docs/README.md"), path("src/lib.rs")])
+    check("and/or the I/O layer w/o tests", [])
+    check("ratio 1/2 and 2024/01/02", [])
+    check("version 1.2.3 and v2.0", [])
+    check("example.com is a domain", [])
+    check("e.g. this, i.e. that", [])
+    check("the end.", [])
+    check("// a comment", [])
+    check("/", [])
+    check("/1/2", [])
+    check("TCP/IP stack", [])
+    check("client/server model", [path("client/server")])
+    check("Saved to ./build/output.bin", [path("./build/output.bin")])
+    check("~", [])
+    check("..", [])
+    check("fn main() -> Result<(), Box<dyn Error>> {", [])
+    check("let path = \"/tmp/x\";", [path("/tmp/x")])
+    check("import { a } from './lib/a.js';", [path("./lib/a.js")])
+    check("use crate::config::Config;", [])
+    check("#include <stdio.h>", [path("stdio.h")])
+    check("  ⏺ Update(src/main.rs)", [path("src/main.rs")])
+    check("  ⎿  Wrote 12 lines to crates/app/src/view.rs", [path("crates/app/src/view.rs")])
+    check("Read(~/notes/todo.md)", [path("~/notes/todo.md")])
+    check("├── src/main.rs", [path("src/main.rs")])
+    check("│   └── lib.rs", [path("lib.rs")])
+    check("docs: https://termy.dev/docs and file docs/index.md", [url("https://termy.dev/docs"), path("docs/index.md")])
+    check("C:/Users/lasse/project/main.go:5", [at("C:/Users/lasse/project/main.go:5", "C:/Users/lasse/project/main.go", 5, .None)])
+    check("PATH=/usr/local/bin", [path("/usr/local/bin")])
+    check("@lasse/termy-ui@1.0.0 build /home/lasse/ui", [path("/home/lasse/ui")])
+    check("src/😀/emoji.txt", [path("src/😀/emoji.txt")])
+    check("日本語/ファイル.txt を開く", [path("日本語/ファイル.txt")])
+}
+
+test "only what is asked for" {
+    let chars = engine.text.scalars("https://example.com src/main.rs")
+    let urls_only = scan(chars, true, false)
+    assert urls_only.len() == 1 && urls_only[0].kind == .Url
+    let paths_only = scan(chars, false, true)
+    assert paths_only.len() == 1 && paths_only[0].target == "src/main.rs"
+}
+
+test "candidates resolve against the shell directory" {
+    assert candidates("/etc/hosts", .Some("/home/u")) == ["/etc/hosts"]
+    assert candidates("~/x", .None) == ["~/x"]
+    assert candidates("src/main.rs", .None) == []
+    assert candidates("src/main.rs", .Some("/home/u/p")) == ["/home/u/p/src/main.rs"]
+    assert candidates("../q/./r.rs", .Some("/home/u/p")) == ["/home/u/q/r.rs"]
+    assert candidates("../../../../x", .Some("/a")) == ["/x"]
+    assert candidates("dist/", .Some("/w")) == ["/w/dist/"]
+    assert candidates("a/src/lib.rs", .Some("/w")) == ["/w/a/src/lib.rs", "/w/src/lib.rs"]
+    assert candidates("C:\\x\\y.cs", .Some("/w")) == ["C:\\x\\y.cs"]
+    assert candidates("src/a.cs", .Some("/C:/Users/me")) == ["C:/Users/me/src/a.cs"]
+}

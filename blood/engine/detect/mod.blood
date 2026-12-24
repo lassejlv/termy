@@ -1,0 +1,67 @@
+/// Link detection: URLs and file paths in plain text, found on demand (under the pointer, or
+/// across the viewport while a modifier is held), never while output is fed.
+///
+/// A line is read as the logical line its row belongs to (soft-wrapped rows joined; a cell
+/// gives its character or grapheme cluster, wide spacers nothing), at most [`MAX_CHARS`]
+/// around the row asked about, and scanned by hand ([`scan`]): no regular expressions.
+/// OSC 8 hyperlinks win: a span touching a hyperlinked cell is dropped. Paths are only
+/// candidates: the engine does no file system I/O, so the embedder checks they exist.
+namespace engine.detect
+
+/// The most characters of a logical line read around the row asked about.
+pub const MAX_CHARS: u64 = 4096
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Kind { Url, Path }
+
+/// What to look for.
+@derive(Copy, Eq, Show, Default)
+pub struct DetectOptions { urls: bool = true, paths: bool = true }
+
+/// A detected link.
+@derive(Eq, Show)
+pub struct Detected {
+    kind: Kind,
+    /// Its first and last cell, inclusive (a wide character ends on its first column).
+    start: engine.search.Point,
+    end: engine.search.Point,
+    /// The URL to open, or the path as written (no quotes, no `:line:col`).
+    target: str,
+    /// Paths: where it may be, most likely first: as written when absolute or `~/`, else
+    /// joined to the shell's directory (OSC 7) and normalized; `a/` and `b/` prefixes of diff
+    /// headers also without them. Empty for a relative path with no known directory.
+    candidates: Vec<str>,
+    line: Option<u32>,
+    column: Option<u32>,
+}
+
+pub fn Detected.contains(d: Detected, p: engine.search.Point) -> bool { d.start <= p && p <= d.end }
+
+/// The places a path may be, given the shell's directory.
+pub fn candidates(path: str, cwd: Option<view str>) -> Vec<str> {
+    let drive = path.len() > 1 && path.byte(1) == ':' && std.text.is_ascii_alpha(path.byte(0))
+    if path.starts_with("/") || path.starts_with("~") || drive { return [path.clone()] }
+    let .Some(dir) = cwd else { return [] }
+    let out: Vec<str> = [normalize(dir, path)]
+    if path.starts_with("a/") || path.starts_with("b/") { out.push(normalize(dir, path[2..])) }
+    out
+}
+
+/// `cwd` joined with relative `path`, with `.` and `..` resolved lexically.
+priv fn normalize(cwd: str, path: str) -> str {
+    let parts: Vec<str> = []
+    for p in move cwd.split("/") { if !p.is_empty() { parts.push(move p) } }
+    for part in move path.split("/") {
+        if part == ".." {
+            let _ = parts.try_pop()
+        } else if !part.is_empty() && part != "." {
+            parts.push(move part)
+        }
+    }
+    // A Windows directory arrives from OSC 7 as `/C:/Users/me`.
+    let drive = !parts.is_empty() && parts[0].len() == 2 && parts[0].ends_with(":")
+    let out: str = if drive { "" } else { "/" }
+    out.push(std.text.join(parts, "/"))
+    if path.ends_with("/") && out.len() > 1 { out.push("/") }
+    out
+}

@@ -1,0 +1,89 @@
+/// One logical line of the grid as text, each character mapped back to its cell.
+namespace engine.detect
+
+pub struct LogicalLine {
+    chars: Vec<u32>,
+    /// The cell each character comes from.
+    cells: Vec<engine.search.Point>,
+    /// Characters from cells with an OSC 8 hyperlink.
+    linked: Vec<bool>,
+    /// Grid index of the line's first and last row read.
+    rows: (u64, u64),
+}
+
+/// The logical line around grid row `index`, at most [`MAX_CHARS`] of it around that row.
+pub fn LogicalLine.read(grid: engine.grid.Grid, graphemes: engine.intern.Interner<str>, index: u64) -> LogicalLine {
+    let total = grid.total_lines()
+    let cols = grid.cols().to_u64()
+    let budget = std.num.max(MAX_CHARS / std.num.max(cols, 1), 1)
+    let first = index
+    while first > 0 && index - first < budget / 2 && grid.meta(first - 1).wrapped() { first -= 1 }
+    let last = index
+    while last + 1 < total && last - first + 1 < budget && grid.meta(last).wrapped() { last += 1 }
+    let room = (last - first + 1) * cols
+    let line = LogicalLine {
+        chars: Vec.with_capacity(room), cells: Vec.with_capacity(room), linked: Vec.with_capacity(room), rows: (first, last),
+    }
+    for i in first..last + 1 {
+        let row = grid.line(i)
+        let continues = row.wrapped() && i + 1 < total
+        line.read_row(row, continues, grid.first_line() + i, graphemes)
+    }
+    line
+}
+
+/// Adds the row with the absolute number `number`, all its columns when the line `continues` on
+/// the next.
+priv fn LogicalLine.read_row(mut line: LogicalLine, row: engine.grid.RowView, continues: bool, number: u64, graphemes: engine.intern.Interner<str>) {
+    let spacer = engine.cell.CellFlags.WIDE_SPACER.union(engine.cell.CellFlags.WRAP_SPACER)
+    let cells = row.cells()
+    let n = if continues { row.cols().to_u64() } else { cells.len() }
+    for x in 0..n {
+        let at = engine.search.Point { line: number, col: x.to_u16() }
+        let cell = if x < cells.len() { cells[x] } else { engine.cell.Cell.BLANK }
+        let flags = cell.flags()
+        if !flags.intersects(spacer) {
+            let linked = flags.contains(engine.cell.CellFlags.HYPERLINK)
+            let content = cell.content()
+            if flags.contains(engine.cell.CellFlags.GRAPHEME) {
+                if graphemes.try_get(content) is .Some(cluster) {
+                    for c in cluster.chars() { line.push(c, at, linked) }
+                } else {
+                    line.push(0xfffd, at, linked)
+                }
+            } else {
+                line.push(if content == 0 { ' ' } else if engine.text.is_scalar(content) { content } else { 0xfffd }, at, linked)
+            }
+        }
+    }
+}
+
+priv fn LogicalLine.push(mut line: LogicalLine, c: u32, at: engine.search.Point, linked: bool) {
+    line.chars.push(c)
+    line.cells.push(at)
+    line.linked.push(linked)
+}
+
+/// The index of the first character from the cell at `p` (or the wide cell `p` is the
+/// spacer of).
+pub fn LogicalLine.index_of(line: LogicalLine, p: engine.search.Point) -> Option<u64> {
+    for i in 0..line.cells.len() { if line.cells[i] == p { return .Some(i) } }
+    for i in 0..line.cells.len() {
+        let c = line.cells[i]
+        if c.line == p.line && c.col.to_u32() + 1 == p.col.to_u32() { return .Some(i) }
+    }
+    .None
+}
+
+/// `span` as a detection, or `.None` when it touches an OSC 8 hyperlink.
+pub fn LogicalLine.detected(line: LogicalLine, move span: Span, cwd: Option<view str>) -> Option<Detected> {
+    for i in span.start..span.end { if line.linked[i] { return .None } }
+    let found: Vec<str> = match span.kind {
+        .Path => candidates(span.target, cwd),
+        .Url => [],
+    }
+    let start = line.cells[span.start]
+    let end = line.cells[span.end - 1]
+    let Span { kind, target, line, column, .. } = move span
+    .Some(Detected { kind, start, end, target, candidates: found, line, column })
+}
