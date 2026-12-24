@@ -262,7 +262,10 @@ pub fn view(s: app.app.Term, picker: Picker, top: f32, blur: app.backdrop.Blur, 
     let look = v.style(ui.Style { clip_children: true, ..app.overlay.raised(s, blur, 14.0, app.overlay.LIFT) })
     app.view.at(mut v, "themes-layer", std.num.max((s.size.0 - width) / 2.0, 0.0), down) { mut v =>
         v.access("themes-layer", "")
-        v.col("themes", ui.Box { w: ui.Sizing.fixed(width), style: look }) { mut v =>
+        // Its own height, so a window too short for it cuts it off instead of squeezing it.
+        let rows = std.num.clamp(picker.shown.len(), 1, ROWS)
+        let height = BAR + 1.0 + 8.0 + rows.to_f32() * ROW + FOOTER
+        v.col("themes", ui.Box { w: ui.Sizing.fixed(width), h: ui.Sizing.fixed(height), style: look }) { mut v =>
             v.access("themes", "Themes")
             v.row("themes-bar", ui.Box { h: ui.Sizing.fixed(BAR), gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
                 v.access("themes-bar", "")

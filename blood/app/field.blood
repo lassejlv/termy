@@ -139,7 +139,7 @@ pub fn view(mut v: ui.View<app.app.Msg>, f: ui.TextField, which: Which, key: str
             })
         }
         if lo != hi {
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(from, 0.0, to - from, h), fill: ui.Color { a: 0.25, ..look.ink } })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(from, 0.0, to - from, h), fill: ui.Color { a: 0.25, ..look.ink }, radius: 2.0 })
         }
         if f.value.is_empty() {
             let _ = v.paint_text(placeholder, ui.PaintText { at: ui.Rect.new(0.0, 0.0, look.width, h), color: look.placeholder_ink, font })
