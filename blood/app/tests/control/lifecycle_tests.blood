@@ -156,3 +156,29 @@ test "a lost handshake does not redirect shutdown to a new host" {
         assert rt.ok(["status", "--json"]) == replacement
     }
 }
+
+/// The resident memory of process `pid` in KiB.
+priv fn resident(pid: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let status = std.sys.Fs.read_text("/proc/$pid/status")?
+    let at = (std.text.find_from(status, "RssAnon:", 0) ?? 0) + 8
+    std.num.parse_u64(status[at..std.text.find_from(status, "kB", at) ?? at].trim())?
+}
+
+test "the memory of closed panes goes back to the system" {
+    provide { app.tests.control.Sys } {
+        let .Some(rt) = app.tests.control.runtime() else { return }
+        if !std.os.linux() { return }
+        let _ = rt.ok(["session", "new", "--", "/bin/cat"])
+        let status = server_run(rt, ["status", "--json"]).out
+        let at = (std.text.find_from(status, "\"pid\":", 0) ?? 0) + 6
+        let end = at
+        while end < status.len() && std.text.is_ascii_digit(status.byte(end)) { end += 1 }
+        let pid = status[at..end].clone()
+        let before = resident(pid)?
+        for _ in 0..4 {
+            let pane = rt.ok(["run", "--wait", "--", "/bin/sh", "-c", "yes $(printf %0150d 7) | head -20000"])
+            let _ = rt.ok(["pane", "close", "$pane"])
+        }
+        assert resident(pid)? < before + (6 << 10)
+    }
+}

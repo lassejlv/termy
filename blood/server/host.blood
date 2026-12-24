@@ -168,6 +168,7 @@ pub fn client_thread(state: u64) {
 }
 
 pub fn serve(mode: server.local.Mode) needs { Host, std.sys.Stdio } fails { server.wire.Error } {
+    server.identity.Sys.give_memory_back()
     let (listener, guard) = server.local.unix.Listener.bind()?
     if (try server.local.report_bound()) is .Err(e) {
         listener.close()

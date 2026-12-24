@@ -1,4 +1,7 @@
-/* The one process-wide value of the server: which build this process started from. */
+/* What is one for the whole process: which build it started from, and how its heap behaves. */
+#ifdef __linux__
+#include <malloc.h>
+#endif
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -25,4 +28,13 @@ int64_t termy_server_build_kept(uint8_t *out, size_t len) {
   if (kept > 0) memcpy(out, build, (size_t)kept);
   pthread_mutex_unlock(&lock);
   return kept;
+}
+
+/* glibc raises the free memory each thread's heap may keep to twice the largest block ever freed,
+ * so a host held tens of megabytes of history long after its panes had closed. A fixed limit also
+ * stops the raising. */
+void termy_server_give_memory_back(void) {
+#ifdef __GLIBC__
+  mallopt(M_TRIM_THRESHOLD, 1 << 20);
+#endif
 }

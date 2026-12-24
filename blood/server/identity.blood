@@ -6,12 +6,14 @@ namespace server.identity
 
 pub const VERSION: str = engine.VERSION
 
-/// The `OnceLock`: Blood has no globals, so the value lives in shim.c.
+/// What is one for the whole process: Blood has no globals, so Rust's `OnceLock` lives in shim.c.
 pub shareable extern service Sys {
     /// Keeps the first value it is given.
     fn keep(build: [u8]) = "termy_server_build_keep";
     /// The length of the kept value, or -1 before `keep`.
     fn kept(mut out: [u8]) -> i64 = "termy_server_build_kept";
+    /// Has the C allocator return freed memory to the system, instead of keeping it for later.
+    fn give_memory_back() = "termy_server_give_memory_back";
 }
 
 /// this executable's size and modification time, read on first use
