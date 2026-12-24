@@ -421,6 +421,7 @@ test "shared state" {
 - **A long wait** is a `poll` with a timeout: `std.time.sleep` wakes twice a second for its task pool. `sleep` in `app/updates/mod.blood` does it.
 - `Mutex`, `Shared`, `Channel` and `std.os.Fd` are **linear**: each must be released exactly once on every path. Write the `defer` on the next line. A plain `struct` that holds one becomes linear by itself; do not write `linear struct` for shared state, because then it is not `Shareable`.
 - `assert` in ordinary code counts as an exit that skips `defer`, so it is refused while a linear local is alive. Tests are fine.
+- **`Mutex.with` copies the guarded value out and back.** A `Terminal` is 14 KB: guard a `Vec` of one, `m.with { mut all => f(mut all[0]) }`, as `engine.session.Shared.screen` does.
 - `std.hot.with_box` is exclusive: a second caller traps while the first is inside. Box a `Shared` and take a `.share()` of it, and never hold the box across a callback.
 - `box_new` traps on another thread. Use `box_new_shared`, or `try_box_new_shared` for linear values.
 - Threads of `engine.thread` are kept and reused, because Blood's runtime leaks some 12 KiB when a thread it did not start ends. `join` waits for the body, not for the thread.

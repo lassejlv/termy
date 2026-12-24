@@ -55,7 +55,9 @@ pub struct Session {
 
 /// State shared between the session handle and its IO thread.
 pub struct Shared {
-    screen: std.sync.Mutex<Screen>,
+    /// One screen. `Mutex.with` moves the value it guards out and back, and a `Terminal` is kilobytes
+    /// of tables: behind a `Vec` it moves three words.
+    screen: std.sync.Mutex<Vec<Screen>>,
     /// Bytes for the pty that it has not accepted yet.
     pending: std.sync.Mutex<Pending>,
     /// A wake was delivered and the consumer has not looked at the terminal since.
@@ -172,7 +174,7 @@ const MAX_PENDING_REPLIES: u64 = 16 << 20
 
 pub fn Shared.new(move terminal: engine.terminal.Terminal, observer: Option<Observer>) -> Shared {
     Shared {
-        screen: std.sync.Mutex.new(Screen { terminal: move terminal }),
+        screen: std.sync.Mutex.new([Screen { terminal: move terminal }]),
         pending: std.sync.Mutex.new(Pending {}),
         woken: std.sync.Atomic.new(false),
         exit: std.sync.Atomic.new(RUNNING),
@@ -269,7 +271,7 @@ struct Look<R> { result: R, reply: Option<Vec<u8>>, poke: bool }
 
 priv fn Shared.look<R: ?Discard>(s: Shared, f: (mut engine.terminal.Terminal) -> R) -> Look<R> {
     s.woken.store(false, .Release)
-    s.screen.with { mut screen => screen.look(f) }
+    s.screen.with { mut all => all[0].look(f) }
 }
 
 priv fn Screen.look<R: ?Discard>(mut s: Screen, f: (mut engine.terminal.Terminal) -> R) -> Look<R> {
@@ -336,7 +338,7 @@ priv fn Session.resize_locked(s: Session, cols: u16, rows: u16, px_w: u16, px_h:
 }
 
 priv fn Shared.resize_terminal(s: Shared, cols: u16, rows: u16) -> Look<(u16, u16)> needs { Sys } {
-    s.screen.with { mut screen => s.resize_locked(mut screen, cols, rows) }
+    s.screen.with { mut all => s.resize_locked(mut all[0], cols, rows) }
 }
 
 priv fn Shared.resize_locked(s: Shared, mut screen: Screen, cols: u16, rows: u16) -> Look<(u16, u16)> needs { Sys } {
@@ -402,7 +404,7 @@ pub fn feed(shared: Shared, bytes: [u8], wake: engine.callback.Callback) -> bool
 priv fn Shared.pump(shared: Shared, bytes: [u8]) -> bool needs { Sys, engine.image.file.Sys } {
     let at: u64 = 0
     loop {
-        let part = shared.screen.with { mut screen => shared.feed_locked(mut screen, bytes, at) }
+        let part = shared.screen.with { mut all => shared.feed_locked(mut all[0], bytes, at) }
         match move part {
             // Decoded without the lock, so a large image does not hold up the renderer.
             .Upload { taken, upload } => {
@@ -416,7 +418,7 @@ priv fn Shared.pump(shared: Shared, bytes: [u8]) -> bool needs { Sys, engine.ima
 
 /// Reads the images a caller of [`Session.with_terminal`] left. Returns as [`feed`] does.
 pub fn read_images(shared: Shared, wake: engine.callback.Callback) -> bool needs { Sys, engine.callback.Sys, engine.image.file.Sys } {
-    if !shared.screen.with({ mut s => s.terminal.wants_image_files() }) { return false }
+    if !shared.screen.with({ mut all => all[0].terminal.wants_image_files() }) { return false }
     let work = shared.pump(b"")
     shared.fire(wake)
     work
@@ -440,13 +442,13 @@ enum Fed {
 priv fn Shared.commit_upload(s: Shared, move decoded: engine.image.Decoded) {
     // The closure cannot move a local of ours, but it can open a box.
     let handle = std.hot.box_new<engine.image.Decoded>(move decoded)
-    s.screen.with { mut screen =>
-        screen.terminal.commit_upload(std.hot.box_into_inner<engine.image.Decoded>(handle))
-        screen.resync = true
+    s.screen.with { mut all =>
+        all[0].terminal.commit_upload(std.hot.box_into_inner<engine.image.Decoded>(handle))
+        all[0].resync = true
         // What a caller of `with_terminal` fed behind the image comes before what the child writes.
-        if !screen.terminal.wants_image_files() && !screen.terminal.unread.is_empty() {
-            let rest = std.mem.take(mut screen.terminal.unread)
-            screen.terminal.feed(rest)
+        if !all[0].terminal.wants_image_files() && !all[0].terminal.unread.is_empty() {
+            let rest = std.mem.take(mut all[0].terminal.unread)
+            all[0].terminal.feed(rest)
         }
     }
 }
@@ -475,7 +477,7 @@ priv fn Shared.feed_locked(s: Shared, mut screen: Screen, bytes: [u8], from: u64
 /// Shows a held synchronized update (mode 2026) whose deadline passed, queues the replies it
 /// caused and wakes. Returns whether there are replies to send.
 pub fn commit_sync(shared: Shared, wake: engine.callback.Callback) -> bool needs { Sys, engine.callback.Sys, engine.image.file.Sys } {
-    let done = shared.screen.with { mut screen => shared.commit_locked(mut screen) }
+    let done = shared.screen.with { mut all => shared.commit_locked(mut all[0]) }
     if !done.committed { return false }
     let replied = shared.queue_reply(done.reply)
     if done.files && shared.pump(b"") { replied = true }
@@ -510,7 +512,7 @@ priv fn sync_timeout(t: engine.terminal.Terminal) -> Option<u64> {
 
 /// How long the IO thread may sleep without output: until a held update's deadline, or one
 /// quiet wait while scrollback waits to be packed; without a timeout otherwise.
-pub fn io_timeout(shared: Shared) -> Option<u64> { shared.screen.with { mut s => s.timeout() } }
+pub fn io_timeout(shared: Shared) -> Option<u64> { shared.screen.with { mut all => all[0].timeout() } }
 
 priv fn Screen.timeout(s: Screen) -> Option<u64> {
     let sync = sync_timeout(s.terminal)
@@ -522,9 +524,9 @@ priv fn Screen.timeout(s: Screen) -> Option<u64> {
 /// Packs what is left of the scrollback, publishes the exit (after all output has been fed)
 /// and wakes one last time.
 pub fn finish(shared: Shared, status: engine.pty.ExitStatus, wake: engine.callback.Callback) needs { Sys, engine.callback.Sys, engine.image.file.Sys } {
-    while shared.screen.with({ mut s => s.terminal.compact(BATCH) }) {}
+    while shared.screen.with({ mut all => all[0].terminal.compact(BATCH) }) {}
     // An unfinished update may stop at an image file.
-    while shared.screen.with({ mut s => shared.program_exited(mut s) }) { let _ = shared.pump(b"") }
+    while shared.screen.with({ mut all => shared.program_exited(mut all[0]) }) { let _ = shared.pump(b"") }
     shared.exit.store(status.raw.to_i64() & 0xffff_ffff, .Release)
     shared.pending.with { mut p => p = Pending {} }
     shared.woken.store(true, .Release)
@@ -574,7 +576,7 @@ pub fn Compaction.timeout(c: Compaction) -> Option<u64> { if c.state != NONE { .
 
 /// A [`QUIET`] wait passed without output: packs a batch if the one before did too.
 pub fn quiet(shared: Shared, wake: engine.callback.Callback) needs { Sys, engine.callback.Sys } {
-    if shared.screen.with({ mut s => shared.quiet_locked(mut s) }) { shared.fire(wake) }
+    if shared.screen.with({ mut all => shared.quiet_locked(mut all[0]) }) { shared.fire(wake) }
 }
 
 /// Whether packing ended and an observer was told.
