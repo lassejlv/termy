@@ -1,0 +1,172 @@
+/// The find panel: typing, moving between matches, the highlights, the field's own editing
+/// chords, and closing.
+namespace app.tests
+
+priv fn open_search(mut rt: Runtime) needs { app.tx.Sys } { rt.press(.Command('f'), SHORTCUT) }
+
+/// The text searched for, the count, and the current match's column.
+priv fn search_state(rt: Runtime) -> (str, (u64, u64), Option<u16>) {
+    let .Some(s) = rt.state.term.pane().search else { assert false; return ("", (0, 0), .None) }
+    (s.text.clone(), s.count, if s.current is .Some(m) { .Some(m.start.col) } else { .None })
+}
+
+priv fn count(rt: Runtime) -> (u64, u64) { search_state(rt).1 }
+
+priv fn current_line(rt: Runtime) -> u64 {
+    if rt.state.term.pane().search is .Some(s) && s.current is .Some(m) { m.start.line } else { assert false; 0 }
+}
+
+priv fn type_each(mut rt: Runtime, word: str) needs { app.tx.Sys } {
+    for i in 0..word.len() {
+        let c = word[i..i + 1].clone()
+        rt.press(.Text(move c), NONE)
+    }
+}
+
+priv fn steps(n: u64) -> str {
+    let out = ""
+    for i in 0..n { out.push("step $i done\r\n") }
+    out
+}
+
+test "output updates search even when the viewport stays put" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        open_search(mut rt)
+        rt.press(text("x"), NONE)
+        assert count(rt) == (0, 0)
+        rt.feed("x")
+        assert search_state(rt) == ("x", (1, 1), .Some(0))
+        rt.feed("xx")
+        assert count(rt) == (3, 3)
+        rt.feed("\ry")
+        assert search_state(rt) == ("x", (1, 2), .Some(2))
+        rt.feed("\r\u{1b}[2K")
+        assert search_state(rt) == ("x", (0, 0), .None)
+    }
+}
+
+test "typing searches history and enter walks older matches" {
+    provide { app.tx.Sys } {
+        let rt = runtime(steps(200))
+        open_search(mut rt)
+        type_each(mut rt, "step 19")
+        // Typing goes to the bar, not the shell.
+        assert rt.typed() == ""
+        // "step 19", "step 190".."step 199": the newest is current.
+        assert count(rt) == (1, 11)
+        let newest = current_line(rt)
+        rt.press(.Enter, NONE)
+        assert count(rt) == (2, 11) && current_line(rt) + 1 == newest
+        rt.press(.Enter, SHIFT)
+        assert count(rt) == (1, 11)
+        // Newer than the newest wraps to the oldest ("step 19").
+        rt.press(.Enter, SHIFT)
+        assert count(rt) == (11, 11)
+        let line = current_line(rt)
+        let row: Option<u16> = rt.with_terminal({ mut t => t.line_viewport_row(line) }) ?? .None
+        // Scrolled clear of the bar.
+        assert row is .Some(r) && r >= 2
+        rt.press(.Backspace, NONE)
+        assert search_state(rt).0 == "step 1"
+        rt.press(.Escape, NONE)
+        assert rt.state.term.pane().search is .None
+        rt.press(text("x"), NONE)
+        assert rt.typed() == "x"
+    }
+}
+
+test "matches on screen are highlighted and the bar shows the count" {
+    provide { app.tx.Sys } {
+        let rt = runtime("alpha beta\r\nbeta gamma\r\n")
+        let plain = rt.state.term.pane().screen.row(0).id
+        open_search(mut rt)
+        rt.update { mut s, mut tx => app.app.on(mut s, .Paste { text: "beta" }, mut tx) }
+        rt.frame(FRAME)
+        // A paste goes into the field.
+        assert search_state(rt).0 == "beta" && count(rt) == (1, 2)
+        assert rt.state.term.pane().screen.row(0).id != plain
+        assert rt.find("search-layer/search/count") is .Some(_)
+        rt.press(text("x"), NONE)
+        assert count(rt) == (0, 0)
+        // The search chord closes an open bar.
+        open_search(mut rt)
+        assert rt.state.term.pane().search is .None && rt.find("search-layer") is .None
+    }
+}
+
+test "editing chords stay with the find field" {
+    provide { app.tx.Sys } {
+        let rt = runtime("hello there\r\n$$ ")
+        open_search(mut rt)
+        type_each(mut rt, "there")
+        assert search_state(rt).0 == "there"
+        rt.press(.Command('a'), SHORTCUT)
+        assert rt.state.term.selection() is .None
+        assert rt.state.term.pane().search is .Some(s) && (s.field.selection.start(), s.field.selection.end()) == (0, 5)
+        rt.press(.Command('c'), SHORTCUT)
+        assert rt.clipboard == .Some("there")
+        rt.press(.Backspace, NONE)
+        // The selection goes in one keystroke, and nothing reaches the shell.
+        assert search_state(rt).0 == "" && rt.typed() == ""
+        rt.press(.Escape, NONE)
+        rt.press(.Command('a'), SHORTCUT)
+        // Without the field, select_all is the terminal's.
+        assert rt.state.term.selection() is .Some(_)
+    }
+}
+
+test "search chords act only while the panel is open" {
+    provide { app.tx.Sys } {
+        let rt = runtime(steps(20))
+        rt.press(.Escape, NONE)
+        assert rt.typed() == "\u{1b}"
+        rt.press(.Function(3), NONE)
+        assert rt.typed() == "\u{1b}OR"
+        open_search(mut rt)
+        type_each(mut rt, "done")
+        assert count(rt) == (1, 20)
+        let (key, mods, back): (app.keys.Key, app.keys.Mods, app.keys.Mods) = if std.os.macos() { (.Command('g'), OPEN, OPEN_SHIFT) } else { (.Function(3), NONE, SHIFT) }
+        rt.press(key, mods)
+        assert count(rt) == (2, 20)
+        rt.press(key, back)
+        assert count(rt) == (1, 20)
+        rt.press(.Escape, NONE)
+        assert rt.state.term.pane().search is .None && rt.typed() == ""
+    }
+}
+
+test "the regex toggle searches by pattern and says when it isnt one" {
+    provide { app.tx.Sys } {
+        let rt = runtime(steps(30))
+        open_search(mut rt)
+        rt.press(.Command('r'), app.keys.Mods { alt: true, ..SHORTCUT })
+        assert rt.state.term.pane().search is .Some(s) && s.regex
+        type_each(mut rt, "step 1\\d ")
+        // "step 10" to "step 19".
+        assert count(rt) == (1, 10)
+        rt.press(text("("), NONE)
+        assert rt.state.term.pane().search is .Some(s) && s.error is .Some(_) && s.count == (0, 0)
+    }
+}
+
+test "the panel's buttons step, toggle and close" {
+    provide { app.tx.Sys } {
+        let rt = runtime(steps(20))
+        open_search(mut rt)
+        type_each(mut rt, "DONE")
+        assert count(rt) == (0, 0)
+        rt.press(.Command('a'), SHORTCUT)
+        type_each(mut rt, "done")
+        for (button, want) in [("find-prev", (2u64, 20u64)), ("find-next", (1u64, 20u64))] {
+            let .Some(r) = rt.find("search-layer/search/$button") else { assert false; return }
+            press_at(mut rt, r.x + 14.0, r.y + 14.0)
+            release_at(mut rt, r.x + 14.0, r.y + 14.0)
+            assert count(rt) == want
+        }
+        let .Some(r) = rt.find("search-layer/search/find-close") else { assert false; return }
+        press_at(mut rt, r.x + 14.0, r.y + 14.0)
+        release_at(mut rt, r.x + 14.0, r.y + 14.0)
+        assert rt.state.term.pane().search is .None
+    }
+}

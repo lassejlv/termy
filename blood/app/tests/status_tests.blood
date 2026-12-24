@@ -1,0 +1,117 @@
+/// What programs report: OSC 9;4 progress on the tab (lapsing after 15 s), OSC 7501 status
+/// marks and the background notice, and OSC 22 pointer shapes.
+namespace app.tests
+
+/// Two tabs, the first shown.
+priv fn two_tabs(mut rt: Runtime) needs { app.tx.Sys } {
+    rt.press(.Command('t'), SHORTCUT)
+    rt.press(.Tab, CTRL)
+}
+
+priv fn marked(rt: Runtime, i: u64) -> bool { rt.find("$TABS/slot-$i/tab-$i/label/mark") is .Some(_) }
+
+test "programs style their own pane and tab" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        two_tabs(mut rt)
+        rt.feed("\u{1b}]1337;SetBadgeFormat=YnVpbGQ=\u{7}\u{1b}]6;1;bg;red;brightness;255\u{7}")
+        assert rt.state.term.pane().badge == "build" && rt.in_pane("pane-badge") is .Some(_)
+        assert rt.state.term.pane().tab_color is .Some(c) && c.r == 255
+        rt.feed("\u{1b}]21337;indicator=#ff8000;status=Busy;status-color=rgb:00/80/ff\u{7}")
+        assert rt.state.term.pane().work.indicator == .Some(engine.terminal.Rgb { r: 255, g: 128, b: 0 })
+        assert rt.state.term.pane().work.title_color == .Some(engine.terminal.Rgb { r: 0, g: 128, b: 255 })
+        assert marked(rt, 0)
+        rt.press(.Tab, CTRL)
+        assert rt.in_pane("pane-badge") is .None && rt.state.term.pane().tab_color is .None
+        rt.press(.Tab, CTRL)
+        rt.feed("\u{1b}]1337;SetBadgeFormat=\u{7}\u{1b}]6;1;bg;*;default\u{7}")
+        assert rt.in_pane("pane-badge") is .None && rt.state.term.pane().tab_color is .None
+    }
+}
+
+test "font queries track the program font and zoom" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        let config = rt.state.term.config.clone()
+        config.security.allow_font_change = true
+        rt.update { mut s, mut tx => s.apply_config(config.clone(), tx.scale) }
+        let initial = rt.state.term.pane().metrics
+        rt.feed("\u{1b}]50;Iosevka:size=21\u{7}")
+        assert rt.state.term.pane().family == .Some("Iosevka") && rt.state.term.pane().metrics.style.size == 21.0
+        rt.feed("\u{1b}]50;#+\u{7}")
+        rt.feed("\u{1b}]50;?\u{7}")
+        assert rt.typed() == "\u{1b}]50;Iosevka:size=22\u{7}"
+        rt.feed("\u{1b}]50;#0\u{7}")
+        assert rt.state.term.pane().metrics == initial
+    }
+}
+
+test "progress shows on the tab until it lapses" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        two_tabs(mut rt)
+        assert rt.state.term.active == 0
+        rt.feed("\u{1b}]9;4;1;40\u{7}")
+        assert rt.state.term.pane().work.progress is .Some((p, _)) && p.state == .Normal && p.value == 40
+        assert rt.find("$TABS/slot-0/tab-0/progress-slot/progress") is .Some(_)
+        rt.frame(16.0)
+        rt.frame(FRAME)
+        assert rt.state.term.pane().work.progress is .None
+        assert rt.find("$TABS/slot-0/tab-0/progress-slot/progress") is .None
+    }
+}
+
+test "a blocked program marks its tab and speaks up in the background" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        two_tabs(mut rt)
+        rt.update { mut s, mut tx => s.focused = false; s.window = .Some(app.handle.Window {}) }
+        // The title is "Run tests?" in base64.
+        rt.feed("\u{1b}]7501;state=blocked:kind=permission:app=claude:title=UnVuIHRlc3RzPw==\u{7}")
+        assert rt.state.term.pane().work.status == .Some(.Blocked) && rt.state.term.pane().work.blocked == 1
+        assert marked(rt, 0)
+        assert rt.state.term.window is .Some(w) && w.flash == .Some(true) && w.taskbar is .Some(bar) && bar.badge == 1
+        // Nothing shows in the window.
+        assert rt.state.term.notice is .None
+        rt.feed("\u{1b}]7501;state=working\u{7}")
+        assert rt.state.term.pane().work.blocked == 0 && !marked(rt, 0)
+    }
+}
+
+test "a program picks the pointer shape" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        rt.feed("\u{1b}]22;pointer\u{7}")
+        assert rt.state.term.pane().pointer_shape == .Some(.Pointer)
+        rt.feed("\u{1b}]22;\u{7}")
+        assert rt.state.term.pane().pointer_shape is .None
+    }
+}
+
+priv fn feed_second(mut rt: Runtime, output: str) needs { app.tx.Sys } {
+    let _ = rt.state.term.tabs[1].panes[0].backend.with_terminal { mut t => t.feed(std.bytes.of_str(output)) }
+    rt.frame(FRAME)
+}
+
+test "a desktop notification marks a tab in the background and its program can close it" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        two_tabs(mut rt)
+        feed_second(mut rt, "\u{1b}]99;i=7:c=1;Build done\u{1b}\\")
+        assert rt.state.term.notice is .None
+        assert rt.state.term.tabs[1].attention && !rt.state.term.tabs[0].attention && marked(rt, 1)
+        feed_second(mut rt, "\u{1b}]99;i=7:p=close;\u{1b}\\")
+        assert !rt.state.term.tabs[1].attention
+    }
+}
+
+test "an unfocused only notification waits for the background" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        rt.feed("\u{1b}]99;i=1:o=unfocused;Hidden\u{1b}\\")
+        assert !rt.state.term.tab().attention
+        rt.update { mut s, mut tx => s.focused = false }
+        rt.feed("\u{1b}]99;i=2:o=unfocused;Shown\u{1b}\\")
+        assert rt.state.term.tab().attention && rt.state.term.notice is .None
+    }
+}

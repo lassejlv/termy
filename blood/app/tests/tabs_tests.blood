@@ -202,3 +202,461 @@ test "a tab put away keeps only inactive tab lines of history" {
         assert (s.with_terminal({ mut t => t.history_len() }) ?? 0) > 50
     }
 }
+
+/// The same through the window: real chords, clicks and drags.
+namespace app.tests
+
+const ALT: app.keys.Mods = if std.os.macos() { app.keys.Mods { logo: true } } else { app.keys.Mods { alt: true } }
+const OPEN_ALT: app.keys.Mods = if std.os.macos() { app.keys.Mods { logo: true, alt: true } } else { app.keys.Mods { ctrl: true, alt: true } }
+const OPEN_SHIFT: app.keys.Mods = if std.os.macos() { app.keys.Mods { logo: true, shift: true } } else { app.keys.Mods { ctrl: true, shift: true } }
+const ALL: app.keys.Mods = if std.os.macos() { app.keys.Mods { logo: true, shift: true } } else { app.keys.Mods { ctrl: true, shift: true, alt: true } }
+const RESIZE: app.keys.Mods = if std.os.macos() { app.keys.Mods { logo: true, ctrl: true } } else { app.keys.Mods { ctrl: true, shift: true, alt: true } }
+
+/// The band's height with one tab.
+priv fn titlebar() -> f32 { if std.os.macos() { app.chrome.BAND } else { 0.0 } }
+
+/// The centre of tab `i`.
+priv fn tab_at(rt: Runtime, i: u64) -> (f32, f32) {
+    let .Some(r) = rt.find("$TABS/slot-$i/tab-$i") else { assert false; return (0.0, 0.0) }
+    (r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+/// What the app wrote to pane `id` of the current tab since the last call.
+priv fn typed_to(mut rt: Runtime, id: u32) -> str {
+    let t = rt.state.term.active
+    let p = rt.state.term.tabs[t].place(id) ?? 0
+    let bytes = std.mem.take(mut rt.state.term.tabs[t].panes[p].backend.local[0].sent)
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn first_panes(rt: Runtime) -> Vec<u32> { [t.panes[0].id for t in rt.state.term.tabs] }
+
+priv fn pane_ids(rt: Runtime) -> Vec<u32> { [p.id for p in rt.state.term.tab().panes] }
+
+priv fn rects(rt: Runtime) -> Vec<[f32; 4]> { [p.rect for p in rt.state.term.tab().panes if rt.state.term.tab().shows(p.id)] }
+
+priv fn tab_title(rt: Runtime) -> str { app.title.tab(rt.state.term.tab(), rt.state.term.config.tabs, rt.state.term.home) }
+
+priv fn three_tabs(mut rt: Runtime) -> Vec<u32> needs { app.tx.Sys } {
+    rt.press(.Command('t'), SHORTCUT)
+    rt.press(.Command('t'), SHORTCUT)
+    first_panes(rt)
+}
+
+priv fn drag_to(mut rt: Runtime, x: f32, y: f32) needs { app.tx.Sys } {
+    rt.pointer_move(x, y)
+    rt.frame(FRAME)
+}
+
+priv fn press_at(mut rt: Runtime, x: f32, y: f32) needs { app.tx.Sys } {
+    rt.pointer_down(x, y)
+    rt.frame(FRAME)
+}
+
+priv fn release_at(mut rt: Runtime, x: f32, y: f32) needs { app.tx.Sys } {
+    rt.pointer_up(x, y)
+    rt.frame(FRAME)
+}
+
+test "a new tab opens below a tab bar and each keeps its typing" {
+    provide { app.tx.Sys } {
+        let rt = runtime("first tab")
+        // No bar with one tab under a native frame.
+        assert rt.state.term.area_top == titlebar()
+        let rows = rt.state.term.pane().size.1
+        rt.press(.Command('t'), SHORTCUT)
+        rt.frame(FRAME)
+        assert (rt.state.term.tabs.len(), rt.state.term.active) == (2, 1) && rt.state.term.area_top == app.chrome.BAND
+        assert if titlebar() == 0.0 { rt.state.term.pane().size.1 < rows } else { rt.state.term.pane().size.1 == rows }
+        rt.press(text("x"), NONE)
+        assert rt.typed() == "x"
+        rt.press(text("1"), ALT)
+        assert rt.state.term.active == 0 && rt.typed() == ""
+    }
+}
+
+test "the chords cycle, move and pick tabs" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        let order = three_tabs(mut rt)
+        assert rt.state.term.active == 2
+        rt.press(.Tab, CTRL)
+        assert rt.state.term.active == 0
+        rt.press(.Tab, app.keys.Mods { ctrl: true, shift: true })
+        assert rt.state.term.active == 2
+        rt.press(if std.os.macos() { .Left } else { .PageUp }, OPEN_SHIFT)
+        assert first_panes(rt) == [order[0], order[2], order[1]] && rt.state.term.active == 1
+        // select_tab_9 is the last tab.
+        rt.press(text("9"), ALT)
+        assert rt.state.term.active == 2
+    }
+}
+
+test "the bar goes with the second tab and the window with the last" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        rt.press(.Command('t'), SHORTCUT)
+        rt.press(.Command('w'), SHORTCUT)
+        assert rt.state.term.tabs.len() == 1 && rt.take_asked() is .None
+        rt.frame(FRAME)
+        assert rt.state.term.area_top == titlebar()
+        rt.press(.Command('w'), SHORTCUT)
+        assert rt.take_asked() == .Some(.Close)
+    }
+}
+
+test "keys and clicks reach the focused pane" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        rt.press(.Command('d'), SHORTCUT)
+        // A split is still one tab.
+        assert rt.find("$TABS/slot-0/tab-0") is .None
+        let ids = pane_ids(rt)
+        assert ids.len() == 2
+        let (left, right) = (ids[0], ids[1])
+        rt.press(text("r"), NONE)
+        rt.press(.Left, OPEN_ALT)
+        assert rt.state.term.tab().focus == left
+        rt.press(text("l"), NONE)
+        assert typed_to(mut rt, right) == "r" && typed_to(mut rt, left) == "l"
+        let r = rects(rt)[1]
+        let y = rt.state.term.area_top + r[1] + 40.0
+        press_at(mut rt, r[0] + 40.0, y)
+        release_at(mut rt, r[0] + 40.0, y)
+        assert rt.state.term.tab().focus == right
+        // Nothing further right.
+        rt.press(.Right, OPEN_ALT)
+        assert rt.state.term.tab().focus == right
+    }
+}
+
+test "the chords resize, even out and zoom panes" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        rt.press(.Command('d'), SHORTCUT)
+        let before = rects(rt)
+        let cols = rt.state.term.tab().panes[1].size.0
+        rt.press(.Left, RESIZE)
+        assert rects(rt)[0][2] < before[0][2] && rt.state.term.tab().panes[1].size.0 > cols
+        rt.press(.Command('='), RESIZE)
+        assert rects(rt) == before
+        rt.press(.Enter, OPEN_SHIFT)
+        assert rects(rt) == [rt.state.term.area]
+        rt.press(.Enter, OPEN_SHIFT)
+        assert rects(rt) == before
+    }
+}
+
+test "dragging a divider moves it" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        rt.press(.Command('d'), SHORTCUT)
+        let before = rects(rt)
+        let cols = rt.state.term.tab().panes[0].size.0
+        let (x, y) = (before[1][0] - 0.5, rt.state.term.area_top + 100.0)
+        press_at(mut rt, x, y)
+        drag_to(mut rt, x + 60.0, y)
+        release_at(mut rt, x + 120.0, y)
+        assert rects(rt)[0][2] == before[0][2] + 120.0 && rt.state.term.tab().panes[0].size.0 > cols
+    }
+}
+
+priv fn framed(mut rt: Runtime, state: ui.WindowState) needs { app.tx.Sys } {
+    rt.update { mut s, mut tx => app.app.on(mut s, .Frame { state }, mut tx) }
+    rt.frame(FRAME)
+}
+
+test "a titlebar band keeps the panes clear of the window controls" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        framed(mut rt, ui.WindowState { right: 138.0, top: app.chrome.BAND })
+        assert rt.state.term.area_top == app.chrome.BAND
+        let rows = rt.state.term.pane().size.1
+        rt.press(.Command('='), OPEN)
+        // The band keeps its height at any font size.
+        assert rt.state.term.area_top == app.chrome.BAND && rt.state.term.pane().size.1 < rows
+        // One tab: the window's title; the second brings the tabs.
+        assert rt.find("$TABS/title") is .Some(_) && rt.find("$TABS/slot-0/tab-0") is .None
+        rt.press(.Command('t'), SHORTCUT)
+        assert rt.find("$TABS/slot-1/tab-1") is .Some(_) && rt.state.term.area_top == app.chrome.BAND
+    }
+}
+
+test "a revealed full screen menu bar pushes the panes down" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        framed(mut rt, ui.WindowState { full_screen: true, top: 24.0 })
+        assert rt.state.term.area_top == 24.0
+    }
+}
+
+test "a close to confirm follows its tab and a late answer authorizes nothing else" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        let order = three_tabs(mut rt)
+        rt.update { mut s, mut tx => s.confirm = .Some(.Close(.Tab(s.tabs[2].id), .Some("cat"))) }
+        rt.frame(FRAME)
+        rt.update { mut s, mut tx => s.remove_tab(0, mut tx) }
+        rt.answer(.Some(1))
+        assert first_panes(rt) == [order[1]]
+        rt.press(.Command('t'), SHORTCUT)
+        rt.update { mut s, mut tx => s.confirm = .Some(.Close(.Tab(s.tabs[1].id), .Some("cat"))) }
+        rt.frame(FRAME)
+        rt.update { mut s, mut tx =>
+            s.remove_tab(1, mut tx)
+            assert s.confirm is .None
+            s.clipboard_read(s.tab().focus, 'c', true, mut tx)
+        }
+        rt.answer(.Some(1))
+        assert rt.state.term.confirm is .Some(.ClipboardRead(_, _))
+        rt.answer(.Some(0))
+        assert rt.state.term.confirm is .None
+    }
+}
+
+test "a close to confirm asks in a dialog that keys don't answer" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        rt.update { mut s, mut tx => s.confirm = .Some(.Close(.Pane(s.tab().focus), .Some("cat"))) }
+        rt.frame(FRAME)
+        let .Some(asked) = rt.state.term.extras.asking else { assert false; return }
+        assert asked.message == "Close this pane?" && asked.detail == "cat is still running. Closing ends it."
+        assert asked.buttons == ["Cancel", "Close"]
+        rt.press(.Enter, NONE)
+        assert rt.state.term.confirm is .Some(_)
+        rt.answer(.Some(0))
+        assert rt.state.term.confirm is .None && rt.take_asked() is .None
+        rt.update { mut s, mut tx => s.confirm = .Some(.Close(.Pane(s.tab().focus), .Some("cat"))) }
+        rt.frame(FRAME)
+        rt.answer(.Some(1))
+        assert rt.take_asked() == .Some(.Close)
+    }
+}
+
+test "warn on quit asks before every close of the window" {
+    provide { app.tx.Sys } {
+        let rt = runtime_with("", { mut s => s.config.general.warn_on_quit = true })
+        rt.update { mut s, mut tx => { let _ = app.app.on_close_request(mut s, mut tx) } }
+        rt.frame(FRAME)
+        assert rt.state.term.confirm == .Some(.Close(.Window, .None))
+        assert rt.state.term.extras.asking is .Some(a) && a.message == "Close this window?"
+        // Nothing drawn in the window.
+        assert rt.find("confirm") is .None
+    }
+}
+
+test "the splits scene shows both panes" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        rt.update { mut s, mut tx => assert s.scene("splits", mut tx) }
+        rt.frame(FRAME)
+        assert rt.state.term.active == 1 && rt.state.term.tab().panes.len() == 2
+        for (i, want) in [(0u64, "build.sh"), (1u64, "count_lines")] {
+            assert rt.state.term.tab().panes[i].rect[2] > 0.0
+            assert (rt.state.term.tabs[1].panes[i].backend.with_terminal({ mut t => t.text() }) ?? "").contains(want)
+        }
+    }
+}
+
+test "explicit titles name the tab and close buttons follow the config" {
+    provide { app.tx.Sys } {
+        let rt = runtime_with("", { mut s => s.config.tabs.tab_close_visibility = .Always })
+        rt.feed("\u{1b}]2;termy:tab:Build\u{7}")
+        assert tab_title(rt) == "Build"
+        assert rt.find("$TABS/slot-0/tab-0/close-slot/close") is .None
+        rt.press(.Command('t'), SHORTCUT)
+        let .Some(r) = rt.find("$TABS/slot-1/tab-1/close-slot/close") else { assert false; return }
+        press_at(mut rt, r.x + r.w / 2.0, r.y + r.h / 2.0)
+        release_at(mut rt, r.x + r.w / 2.0, r.y + r.h / 2.0)
+        assert rt.state.term.tabs.len() == 1 && tab_title(rt) == "Build"
+    }
+}
+
+test "holding the tab switch modifier numbers the tabs" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        rt.press(.Command('t'), SHORTCUT)
+        let modifier: app.keys.Modifier = if std.os.macos() { .SuperLeft } else { .AltLeft }
+        rt.key(app.keys.KeyEvent { key: .Modifier { modifier, pressed: true }, mods: ALT }, true)
+        assert rt.state.term.tab_hints && rt.find("$TABS/slot-0/tab-0/label/hint") is .Some(_)
+        rt.key(app.keys.KeyEvent { key: .Modifier { modifier, pressed: false } }, true)
+        assert rt.find("$TABS/slot-0/tab-0/label/hint") is .None
+    }
+}
+
+test "the pointer drags a tab along the row and a click only selects" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        let ids = three_tabs(mut rt)
+        let (a, y) = tab_at(rt, 0)
+        let step = tab_at(rt, 1).0 - a
+        press_at(mut rt, a, y)
+        drag_to(mut rt, a + 2.0, y)
+        release_at(mut rt, a + 2.0, y)
+        // Within the slop: a click, which shows the tab.
+        assert first_panes(rt) == ids && rt.state.term.active == 0
+        press_at(mut rt, a, y)
+        for i in 1u64..9 { drag_to(mut rt, a + step * 2.0 * i.to_f32() / 8.0, y) }
+        release_at(mut rt, a + step * 2.0, y)
+        assert first_panes(rt) == [ids[1], ids[2], ids[0]] && rt.state.term.active == 2
+    }
+}
+
+test "a tab dragged past the end clamps and escape cancels" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        let ids = three_tabs(mut rt)
+        let (c, y) = tab_at(rt, 2)
+        press_at(mut rt, c, y)
+        drag_to(mut rt, 1.0, y)
+        release_at(mut rt, 1.0, y)
+        assert first_panes(rt) == [ids[2], ids[0], ids[1]]
+        let (a, y) = tab_at(rt, 0)
+        press_at(mut rt, a, y)
+        drag_to(mut rt, a + 300.0, y)
+        rt.press(.Escape, NONE)
+        release_at(mut rt, a + 300.0, y)
+        // Cancelled, and Escape stayed with the drag.
+        assert first_panes(rt) == [ids[2], ids[0], ids[1]] && rt.typed() == ""
+    }
+}
+
+test "the font size chords zoom the focused pane only" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        rt.press(.Command('d'), SHORTCUT)
+        let (l0, r0) = (rt.state.term.tab().panes[0].size.0, rt.state.term.tab().panes[1].size.0)
+        rt.press(.Command('='), OPEN)
+        rt.press(.Command('='), OPEN)
+        let panes: view Vec<app.pane.Pane> = rt.state.term.tab().panes
+        assert panes[1].size.0 < r0 && panes[0].size.0 == l0
+        assert panes[1].metrics.cell_w > panes[0].metrics.cell_w
+        assert rt.state.term.font_size() == rt.state.term.config.font.size + 2.0
+        // Its pty follows.
+        assert rt.with_terminal({ mut t => (t.cols(), t.rows()) }) == .Some(rt.state.term.pane().size)
+        let config = rt.state.term.config.clone()
+        config.font.size += 4.0
+        rt.update { mut s, mut tx => s.apply_config(config.clone(), tx.scale) }
+        rt.frame(FRAME)
+        // The zoom is kept over the new size, and a new tab starts without it.
+        assert rt.state.term.font_size() == config.font.size + 2.0
+        rt.press(.Command('t'), SHORTCUT)
+        assert rt.state.term.font_size() == config.font.size
+    }
+}
+
+test "moving the keyboard rebuilds only the panes whose look changes" {
+    provide { app.tx.Sys } {
+        let effects: [engine.config.PaneFocusEffect; 2] = [.SoftSpotlight, .Off]
+        for effect in effects {
+            let rt = runtime_with("", { mut s => s.config.window.pane_focus_effect = effect })
+            rt.press(.Command('d'), SHORTCUT)
+            let before = [p.screen.row(0).id for p in rt.state.term.tab().panes]
+            rt.press(.Left, OPEN_ALT)
+            assert rt.state.term.tab().focus == rt.state.term.tab().panes[0].id
+            let after = [p.screen.row(0).id for p in rt.state.term.tab().panes]
+            // With no effect there is nothing to rebuild; else both panes step forward or back.
+            if effect is .Off { assert before == after } else { assert before[0] != after[0] && before[1] != after[1] }
+        }
+    }
+}
+
+test "pane focus actions walk the layout order" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        rt.press(.Command('d'), SHORTCUT)
+        rt.press(.Command('d'), ALL)
+        let order = pane_ids(rt)
+        assert order.len() == 3 && rt.state.term.tab().focus == order[2]
+        rt.press(.Command(']'), SHORTCUT)
+        assert rt.state.term.tab().focus == order[0]
+        rt.press(.Command('['), SHORTCUT)
+        assert rt.state.term.tab().focus == order[2]
+        let by_number = if std.os.macos() { OPEN_ALT } else { SHORTCUT }
+        rt.press(.Command('2'), by_number)
+        assert rt.state.term.tab().focus == order[1]
+        // 9 is the last pane.
+        rt.press(.Command('9'), by_number)
+        assert rt.state.term.tab().focus == order[2]
+    }
+}
+
+test "the rename chord turns the title into a field" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        rt.press(.Command('t'), SHORTCUT)
+        let automatic = tab_title(rt)
+        let field = "$TABS/slot-1/tab-1/label/${app.rename.FIELD}"
+        rt.press(.Command('i'), ALL)
+        assert rt.find(field) is .Some(_)
+        rt.press(text("Deploy"), NONE)
+        assert rt.typed() == ""
+        rt.press(.Enter, NONE)
+        assert rt.find(field) is .None && tab_title(rt) == "Deploy" && rt.state.term.title.starts_with("Deploy")
+        rt.press(.Command('i'), ALL)
+        rt.press(text("x"), NONE)
+        rt.press(.Escape, NONE)
+        assert tab_title(rt) == "Deploy"
+        rt.press(.Command('i'), ALL)
+        rt.press(.Command('a'), SHORTCUT)
+        rt.press(.Backspace, NONE)
+        rt.press(.Enter, NONE)
+        // An empty name gives the title back.
+        assert rt.state.term.tab().name is .None && tab_title(rt) == automatic
+    }
+}
+
+test "a double click on a tab renames it and a click away keeps the name" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        let _ = three_tabs(mut rt)
+        let (x, y) = tab_at(rt, 1)
+        for _i in 0u64..2 {
+            rt.pointer_down(x, y)
+            rt.frame(0.02)
+            rt.pointer_up(x, y)
+            rt.frame(0.02)
+        }
+        assert rt.state.term.active == 1 && rt.state.term.tabs[1].rename is .Some(_)
+        rt.press(text("Logs"), NONE)
+        let y = rt.state.term.area_top + 40.0
+        press_at(mut rt, 40.0, y)
+        release_at(mut rt, 40.0, y)
+        assert rt.state.term.tabs[1].rename is .None && rt.state.term.tabs[1].name == .Some("Logs")
+    }
+}
+
+test "the tab bar toggles over the config until it changes" {
+    provide { app.tx.Sys } {
+        let rt = runtime("")
+        assert !bar(rt, 0).0
+        rt.press(.Command('t'), ALL)
+        assert bar(rt, 0).0
+        rt.press(.Command('t'), SHORTCUT)
+        rt.press(.Command('t'), ALL)
+        // Hidden with two tabs too, until a new setting wins.
+        assert !bar(rt, 0).0
+        let config = rt.state.term.config.clone()
+        config.window.tab_bar = .Always
+        rt.update { mut s, mut tx => s.apply_config(config.clone(), tx.scale) }
+        rt.frame(FRAME)
+        assert bar(rt, 0).0
+    }
+}
+
+test "a marked shell titles its tab by directory then command on either screen" {
+    provide { app.tx.Sys } {
+        let prompt = "\u{1b}]7;file://box/home/tester\u{7}\u{1b}]0;user@box: ~\u{7}\u{1b}]133;A\u{7}$$ \u{1b}]133;B\u{7}"
+        let rt = runtime(prompt)
+        // The prompt's directory, not the shell's title.
+        assert tab_title(rt) == "~"
+        rt.feed("\u{1b}]2;vim notes.txt\u{7}\u{1b}]133;C;cmdline=vim\\ notes.txt\u{7}")
+        assert tab_title(rt) == "vim notes.txt"
+        // A full-screen program is still the command.
+        rt.feed("\u{1b}[?1049h\u{1b}]2;notes.txt - VIM\u{7}")
+        assert tab_title(rt) == "vim notes.txt"
+        rt.feed("\u{1b}[?1049l\u{1b}]133;D;0\u{7}")
+        rt.feed(prompt)
+        assert tab_title(rt) == "~"
+    }
+}
