@@ -532,6 +532,8 @@ pub extern service WindowHost {
     /// `focus_changed != 0` signals a focus transition (including `focus_id == 0` for blur); `0` preserves prior focus.
     fn a11y_update(host: u64, nodes: [ui.engine.A11yNode], removed: [u64], text_bytes: [u8], focus_id: u64, focus_changed: u64) -> u64 = "blood_ui_a11y_update"
     fn a11y_announce(host: u64, text: [u8], polite: u64) -> u64 = "blood_ui_a11y_announce"
+    /// Termy: what a screen reader wants now, one of `ui.engine.READING_*`. The host wakes the windows when it changes.
+    fn a11y_wanted() -> u64 = "blood_ui_a11y_wanted"
     fn set_ime_cursor(host: u64, cursor: [ui.ImeCursor]) -> u64 = "blood_ui_set_ime_cursor"
     fn ime_preedit(host: u64, mut out: [u8]) -> u64 = "blood_ui_ime_preedit"
     fn ime_commit(host: u64, mut out: [u8]) -> u64 = "blood_ui_ime_commit"

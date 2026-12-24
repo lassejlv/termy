@@ -100,12 +100,13 @@ pub fn fallback_view(s: app.app.Term, menu: Fallback, blur: app.backdrop.Blur, m
     // root, so a node over the whole window takes the clicks beside the menu.
     let layer = v.style(ui.Style { overlay: true, blocks_input: false })
     v.stack("menu-layer", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        v.access_button("menu-layer", "")
         v.stack("beside", ui.Box { w: .Fill, h: .Fill }) { mut v => {} }
         v.on_input() { move e => if e.kind is .Down { .. } { .Send(app.app.Msg.Menus { press: Press { at: .None } }) } else { .Pass } }
         v.stack("menu-slot", app.el.at(x, y)) { mut v =>
             let look = v.style(app.overlay.raised(s, blur, 8.0, app.overlay.LIFT))
             v.col("menu", ui.Box { w: ui.Sizing.fixed(width), h: ui.Sizing.fixed(height), pad: ui.Insets.all(PAD), style: look }) { mut v =>
-                v.describe(0u8, "Menu")
+                v.access("menu", "Menu")
                 for i in 0..menu.menu.entries.len() {
                     match menu.menu.entries[i] {
                         .Separator => {
@@ -127,7 +128,7 @@ priv fn row(mut v: ui.View<app.app.Msg>, item: PopupItem, i: u64, on: bool, styl
     let hover: Option<ui.Color> = if item.enabled { .Some(app.view.alpha(fg, 0.06)) } else { .None }
     let look = v.style(ui.Style { bg: .Some(app.view.alpha(fg, if on { 0.06 } else { 0.0 })), hover_bg: hover, radius: 5.0 })
     v.row("menu-${item.id}", ui.Box { h: ui.Sizing.fixed(ROW), align: .Center, pad: ui.Insets.xy(INSET, 0.0), style: look }) { mut v =>
-        v.describe(0u8, item.title)
+        if item.enabled { v.access_button("menu-${item.id}", item.title) } else { v.access("menu-${item.id}", item.title) }
         app.el.text_in(mut v, "title", item.title, style, ink, .Fill)
         if keycaps(item) is .Some(keys) {
             app.el.text(mut v, "keys", keys, hint_style, if item.enabled { app.view.alpha(fg, quiet) } else { ink })

@@ -58,6 +58,8 @@ pub struct View<Msg> {
     priv measure_fill_rev: u64 = 0u64
     /// Wrapping counter incremented whenever a `View` mutator edits this declaration.
     edit_gen: u64 = 0u64
+    /// Termy: what a screen reader wants (`Scene.set_reading`). Kept from draw to draw.
+    reading: u8 = 0u8
     /// Smallest node index passed to `View.memo_edit` during this scope (or `u64.MAX`).
     priv memo_edit_floor: u64 = std.u64.MAX
     /// Set when `View.begin_memo` or `View.editor_in` runs so an enclosing scoped memo cancels recording.
@@ -1070,6 +1072,7 @@ priv fn scope_enter<Msg, Child>(mut v: ui.View<Msg>, key: str, start_open: u64, 
         measure_font_epoch: v.measure_font_epoch
         measure_fill_rev: v.measure_fill_rev
         edit_gen: v.edit_gen
+        reading: v.reading
         memo_uncached: true
         group_gen: next_group_gen()
     }
@@ -2733,6 +2736,8 @@ pub struct Mark {
     flags: u8
     value_at: u32
     value_len: u32
+    /// Termy: `View.access`.
+    access: Option<ui.engine.AccessMark> = .None
 }
 
 namespace ui

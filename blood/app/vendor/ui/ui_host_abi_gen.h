@@ -60,8 +60,16 @@ typedef struct A11yNode {
     uint8_t flags;
     uint16_t reserved;
     uint32_t pad;
+    uint32_t key_at;
+    uint32_t key_len;
+    uint32_t places_at;
+    uint32_t places_len;
+    int32_t caret;
+    int32_t anchor;
+    float line_h;
+    uint32_t pad2;
 } A11yNode;
-_Static_assert(sizeof(A11yNode) == 64, "A11yNode: size");
+_Static_assert(sizeof(A11yNode) == 96, "A11yNode: size");
 _Static_assert(_Alignof(A11yNode) == 8, "A11yNode: align");
 _Static_assert(offsetof(A11yNode, id) == 0, "A11yNode.id: offset");
 _Static_assert(offsetof(A11yNode, parent) == 8, "A11yNode.parent: offset");
@@ -79,6 +87,14 @@ _Static_assert(offsetof(A11yNode, role) == 56, "A11yNode.role: offset");
 _Static_assert(offsetof(A11yNode, flags) == 57, "A11yNode.flags: offset");
 _Static_assert(offsetof(A11yNode, reserved) == 58, "A11yNode.reserved: offset");
 _Static_assert(offsetof(A11yNode, pad) == 60, "A11yNode.pad: offset");
+_Static_assert(offsetof(A11yNode, key_at) == 64, "A11yNode.key_at: offset");
+_Static_assert(offsetof(A11yNode, key_len) == 68, "A11yNode.key_len: offset");
+_Static_assert(offsetof(A11yNode, places_at) == 72, "A11yNode.places_at: offset");
+_Static_assert(offsetof(A11yNode, places_len) == 76, "A11yNode.places_len: offset");
+_Static_assert(offsetof(A11yNode, caret) == 80, "A11yNode.caret: offset");
+_Static_assert(offsetof(A11yNode, anchor) == 84, "A11yNode.anchor: offset");
+_Static_assert(offsetof(A11yNode, line_h) == 88, "A11yNode.line_h: offset");
+_Static_assert(offsetof(A11yNode, pad2) == 92, "A11yNode.pad2: offset");
 
 typedef struct ImeCursor {
     float x;
@@ -165,6 +181,7 @@ extern uint64_t blood_ui_reload_shaders(uint64_t host, const uint8_t *msl_ptr, u
 extern uint64_t blood_ui_shader_reload_status(uint64_t host, uint8_t *msg_out_ptr, uint64_t msg_out_len);
 extern uint64_t blood_ui_a11y_update(uint64_t host, const A11yNode *nodes_ptr, uint64_t nodes_len, const uint64_t *removed_ptr, uint64_t removed_len, const uint8_t *text_bytes_ptr, uint64_t text_bytes_len, uint64_t focus_id, uint64_t focus_changed);
 extern uint64_t blood_ui_a11y_announce(uint64_t host, const uint8_t *text_ptr, uint64_t text_len, uint64_t polite);
+extern uint64_t blood_ui_a11y_wanted(void);
 extern uint64_t blood_ui_set_ime_cursor(uint64_t host, const ImeCursor *cursor_ptr, uint64_t cursor_len);
 extern uint64_t blood_ui_ime_preedit(uint64_t host, uint8_t *out_ptr, uint64_t out_len);
 extern uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out_ptr, uint64_t out_len);

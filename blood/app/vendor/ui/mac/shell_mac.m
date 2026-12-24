@@ -4513,6 +4513,8 @@ uint64_t blood_ui_a11y_update(
     return ok;
 }
 
+// Termy: the tree always, as upstream builds it. The text on screen is not in it yet.
+uint64_t blood_ui_a11y_wanted(void) { return UI_A11Y_WANTED_TREE; }
 uint64_t blood_ui_a11y_announce(uint64_t host, const uint8_t *text, uint64_t text_len, uint64_t polite) {
     BORROW_SHELL(s, host);
     if (!s || !text || text_len == 0u) return 0u;

@@ -52,6 +52,8 @@ pub struct Look {
     width: f32
     /// It has the keyboard: the caret shows.
     focused: bool
+    /// It has the keyboard, whether its caret shows now or not.
+    keyboard: bool
 }
 
 /// Half a cycle of a field's caret, in seconds: AppKit's default on macOS, Rune's elsewhere.
@@ -144,7 +146,10 @@ pub fn view(mut v: ui.View<app.app.Msg>, f: ui.TextField, which: Which, key: str
                 v.rect("ink", ui.Box { w: ui.Sizing.fixed(CARET), h: ui.Sizing.fixed(tall), style: v.style(ui.Style { bg: .Some(look.ink) }) })
             }
         }
-        v.describe(0u8, f.value)
+        v.access_text(key, "", ui.AccessText {
+            role: .TextField, text: f.value.clone(), places: if v.reads_text() { places(f.value, stops, left) } else { [] }, line_h: h
+            caret: .Some(chars_to(f.value, f.selection.caret)), anchor: .Some(chars_to(f.value, f.selection.anchor)), focused: look.keyboard
+        })
     }
     v.on_input() { move e =>
         let at = hit(f.value, stops, e.x - left)
@@ -171,6 +176,44 @@ priv fn stops(mut v: ui.View<app.app.Msg>, text: str, font: ui.Font) -> Vec<f32>
     out
 }
 
+/// Characters of `text` before byte `at`.
+priv fn chars_to(text: str, at: u64) -> u64 { std.text.char_count(text[..at]) }
+
+/// Sets the field's text, or selects characters `from..to`, the caret at `to`.
+pub fn access(mut f: ui.TextField, text: Option<str>, from: u64, to: u64) {
+    if text is .Some(text) { f.set(text); return }
+    f.select(byte_of(f.value, from), byte_of(f.value, to))
+}
+
+/// The byte character `n` of `text` starts at, its end past the last.
+priv fn byte_of(text: str, n: u64) -> u64 {
+    let at: u64 = 0
+    for _i in 0..n { if at < text.len() { at = ui.next_char(text, at) } }
+    at
+}
+
+test "characters and bytes of a field's text" {
+    assert byte_of("aéz", 2) == 3 && byte_of("aéz", 9) == 4
+    assert chars_to("aéz", 3) == 2
+}
+
+/// Where each character of `text` is, `left` being where the text starts; the marks of a cluster
+/// take no room.
+priv fn places(text: str, stops: [f32], left: f32) -> Vec<ui.AccessPlace> {
+    let out: Vec<ui.AccessPlace> = []
+    let x = left
+    let at: u64 = 0
+    for stop in stops {
+        let next = text.next_grapheme(at)
+        for k in 0..std.text.char_count(text[at..next]) {
+            out.push(ui.AccessPlace { x: std.num.max(x, 0.0), w: if k == 0 { left + stop - x } else { 0.0 }, line: 0u32 })
+        }
+        x = left + stop
+        at = next
+    }
+    out
+}
+
 /// The place in `text` nearest `x`.
 priv fn hit(text: str, stops: [f32], x: f32) -> u64 {
     let at: u64 = 0
@@ -184,6 +227,27 @@ priv fn hit(text: str, stops: [f32], x: f32) -> u64 {
 }
 
 namespace app.app
+
+/// A screen reader sets the text of the field `key`, or selects characters `from..to` of it.
+pub fn Term.field_access(mut s: Term, key: str, text: Option<str>, from: u64, to: u64) needs { app.tx.Sys } {
+    let t = s.active
+    if key == app.rename.FIELD {
+        if s.tabs[t].rename.take() is .Some(f) {
+            let f = move f
+            app.field.access(mut f, text, from, to)
+            s.tabs[t].rename = .Some(move f)
+        }
+        return
+    }
+    let i = s.here()
+    if s.tabs[t].panes[i].search.take() is .Some(found) {
+        let found = move found
+        found.focused = true
+        app.field.access(mut found.field, text, from, to)
+        s.tabs[t].panes[i].search = .Some(move found)
+    }
+    let _ = s.sync_search()
+}
 
 /// A press, drag or release in one of the window's fields.
 pub fn Term.field_press(mut s: Term, p: app.field.Press) {

@@ -1176,9 +1176,9 @@ priv fn can_reuse_shown_pose<Msg>(
         && w.slab.v.edit_gen == w.last_commit_edit_gen
         && w.slab.v.decl.styles.len() == w.last_commit_styles_len
         && w.slab.v.decl.palette_gen == w.last_commit_palette_gen
-        && w.a11y.diffs > 0u64
+        && (w.a11y.deferred() || w.a11y.diffs > 0u64)
         && decl_style_sig(w.slab.v.decl) == w.last_commit_style_sig
-        && ui.engine.mark_signature(w.slab.v.decl) == w.a11y.marks
+        && (w.a11y.deferred() || ui.engine.mark_signature(w.slab.v.decl) == w.a11y.marks)
 }
 
 @budget(max_heap_allocs: 0)
@@ -1229,9 +1229,9 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
             && !w.slab.prev.cancel_ime
             && !w.slab.prev.has_hover_effects
             && w.last_projects_paint == projects_paint
-            && w.eph.voice == w.a11y.voice
-            && w.eph.focus == w.a11y.focus
-            && w.a11y.scroll_clock == w.eph.scroll_clock
+            && (w.a11y.deferred() || (w.eph.voice == w.a11y.voice
+                && w.eph.focus == w.a11y.focus
+                && w.a11y.scroll_clock == w.eph.scroll_clock))
             && !w.a11y.moving
             && !w.a11y.scrolling
         if fast_hover {

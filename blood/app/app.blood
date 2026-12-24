@@ -488,6 +488,7 @@ priv fn on_note(mut s: Term, move note: ui.Note, mut tx: app.tx.Tx) needs { app.
         .TabShown { shown } => s.native_bar = shown,
         .Menu { id } => s.menu_picked(id, mut tx),
         .Alert { button } => if s.extras.sheets.pop_front() is .Some(then) { s.answered(move then, button, mut tx) },
+        .Access { key, text, from, to } => s.field_access(key, text, from, to),
         _ => {}
     }
 }

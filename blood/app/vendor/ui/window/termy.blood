@@ -49,6 +49,9 @@ pub enum Note {
     NotificationClick { id: str, action: str }
     /// The answer to `alert_sheet`: the button's place.
     Alert { button: Option<u64> }
+    /// A screen reader sets the text of the field `key`, or selects characters `from..to` of it, the
+    /// caret at `to`.
+    Access { key: str, text: Option<str>, from: u64, to: u64 }
 }
 
 priv const ORIGIN: (i32, i32) = (0i32, 0i32)
@@ -423,6 +426,8 @@ priv fn word(b: [u8], at: u64) -> u32 {
     b[at].to_u32() | b[at + 1u64].to_u32() << 8 | b[at + 2u64].to_u32() << 16 | b[at + 3u64].to_u32() << 24
 }
 
+priv fn count(v: i32) -> u64 { if v < 0i32 { 0u64 } else { v.to_u64() } }
+
 priv fn note_of(b: [u8]) -> Option<ui.Note> {
     let (x, y) = (word(b, 4u64).to_i32(), word(b, 8u64).to_i32())
     let all: Vec<str> = []
@@ -445,6 +450,7 @@ priv fn note_of(b: [u8]) -> Option<ui.Note> {
         8u32 => .Some(.OpenUrls { urls: move all }),
         9u32 => .Some(.OpenFiles { paths: move all }),
         10u32 => .Some(.NotificationClick { id: move first, action: move second }),
+        12u32 => .Some(.Access { key: move first, text: if all.len() < 2u64 { .None } else { .Some(move second) }, from: count(x), to: count(y) }),
         11u32 => .Some(.Alert { button: if x < 0i32 { .None } else { .Some(x.to_u64()) } }),
         _ => .None,
     }

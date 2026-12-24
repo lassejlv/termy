@@ -35,16 +35,17 @@ pub fn view(s: app.app.Term, mut v: ui.View<app.app.Msg>) {
     let bg = app.colors.color(s.tab().focused().screen.window_bg)
     let ground = v.style(ui.Style { bg: .Some(alpha(bg, see)), vibrancy: blur is .Tinted })
     v.stack(ROOT, ui.Box { w: .Fill, h: .Fill, style: ground }) { mut v =>
+        v.access(ROOT, "")
         v.col("rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             if band.height > 0.0 { app.tabbar.tab_row(s, band, mut v) } else { v.spacer("band", .Fill, .Fixed { pt: band.bottom() }) }
-            v.stack("panes", ui.Box { w: .Fill, h: .Fill }) { mut v => panes(s, see, mut v) }
+            v.stack("panes", ui.Box { w: .Fill, h: .Fill }) { mut v => v.access("panes", ""); panes(s, see, mut v) }
         }
         let pane = s.tab().focused()
         if pane.search is .Some(search) { app.searchbar.find_panel(s, pane, band.bottom(), search, blur, mut v) }
         if s.notice is .Some(notice) { notice_box(s, notice, mut v) }
         if s.bell is .Some(_) {
             let tint = v.style(ui.Style { bg: .Some(alpha(app.colors.color(s.theme().foreground), 0.08)), overlay: true, blocks_input: false })
-            v.stack("bell", ui.Box { w: .Fill, h: .Fill, style: tint }) { mut v => {} }
+            v.stack("bell", ui.Box { w: .Fill, h: .Fill, style: tint }) { mut v => v.access("bell", "") }
         }
         app.overlay.view(s, band.bottom(), blur, mut v)
     }
@@ -98,6 +99,7 @@ priv fn pane_view(s: app.app.Term, p: app.pane.Pane, focused: bool, many: bool, 
     at(mut v, "place-$id", if placed { x } else { 0.0 }, if placed { y } else { 0.0 }) { mut v =>
         let ground = v.style(style)
         v.stack("pane-$id", if placed { sized(w, h, ground) } else { ui.Box { w: .Fill, h: .Fill, style: ground } }) { mut v =>
+            v.access("pane-$id", "")
             pane_content(s, p, focused, mut v)
         }
         v.on_input() { move e => pane_input(id, move e) }
@@ -121,6 +123,7 @@ priv fn pane_content(s: app.app.Term, p: app.pane.Pane, focused: bool, mut v: ui
     if split {
         at(mut v, "grid-bg", m.pad.0, m.pad.1) { mut v =>
             v.col("rows", ui.Box { w: .Fixed { pt: width }, h: .Hug }) { mut v =>
+                v.access_text("grid-bg", "", ui.AccessText { role: .Terminal })
                 for i in 0..p.screen.backgrounds.len() { p.screen.background(i).draw(mut v, "r$i", width, m, true, false) }
             }
         }
@@ -131,9 +134,9 @@ priv fn pane_content(s: app.app.Term, p: app.pane.Pane, focused: bool, mut v: ui
     }
     at(mut v, "grid", m.pad.0, m.pad.1) { mut v =>
         v.col("rows", ui.Box { w: .Fixed { pt: width }, h: .Hug }) { mut v =>
+            v.access_text("grid", "Terminal", if v.reads_text() { screen_text(p, focused) } else { ui.AccessText { role: .Terminal } })
             for i in 0..p.screen.len() { p.screen.row(i).draw(mut v, "r$i", width, m, !split, true) }
         }
-        v.describe(0u8, "Terminal")
     }
     for d in p.screen.doubles { double_row(m, width, d, p.screen.stored(d.grid), !split, true, "double-${d.row}", mut v) }
     p.images.draw(mut v, .Over, m.pad, (m.cell_w, m.cell_h), s.scale, w, h)
@@ -144,6 +147,17 @@ priv fn pane_content(s: app.app.Term, p: app.pane.Pane, focused: bool, mut v: ui
     }
     if !p.badge.is_empty() { badge(s, p, mut v) }
     app.scrollbar.scrollbar(s, p, mut v)
+}
+
+/// The text on screen for a screen reader, the cursor its caret where the keyboard is.
+priv fn screen_text(p: app.pane.Pane, focused: bool) -> ui.AccessText {
+    let out = ui.AccessText { role: .Terminal, line_h: p.metrics.cell_h }
+    let rows = p.screen.len()
+    for i in 0..rows {
+        let caret: Option<u16> = if focused && p.screen.caret is .Some(c) && c.row.to_u64() == i { .Some(c.col) } else { .None }
+        p.screen.row(i).read(mut out, i.to_u32(), p.size.0, p.metrics.cell_w, i + 1 == rows, caret)
+    }
+    out
 }
 
 /// The badge a program set, large in the pane's top right corner.
@@ -171,6 +185,7 @@ priv fn divider(s: app.app.Term, d: server.layout.Divider, mut v: ui.View<app.ap
     at(mut v, "place-divider-$split", gx, gy) { mut v =>
         let grab = v.style(ui.Style {})
         v.stack("divider-$split", sized(gw, gh, grab)) { mut v =>
+            v.access("divider-$split", "")
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - gx, y - gy, w, h), fill: line })
         }
         v.on_input() { move e =>
@@ -217,6 +232,7 @@ priv fn caret(m: app.metrics.Metrics, c: app.caret.Caret, keyboard: bool, p: app
     at(mut v, "caret", x, y) { mut v =>
         let clip = v.style(ui.Style { clip_children: true, blocks_input: false })
         v.stack("shape", sized(w, m.cell_h, clip)) { mut v =>
+            v.access("caret", "")
             match c.shape {
                 .Block => if keyboard {
                     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, m.cell_h), fill: ink })
@@ -256,6 +272,7 @@ priv fn composing(s: app.app.Term, p: app.pane.Pane, x: f32, y: f32, preedit: st
     at(mut v, "preedit", x, y) { mut v =>
         let ground = v.style(ui.Style { bg: .Some(app.colors.color(p.screen.window_bg)), color: .Some(fg), font: m.style.font(), blocks_input: false })
         v.stack("text", ui.Box { w: .Hug, h: .Fixed { pt: m.cell_h }, style: ground }) { mut v =>
+            v.access("preedit", "")
             v.text_box("t", preedit, .Hug, .Fixed { pt: m.cell_h }, ground)
             let under = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: m.underline, right: 0.0, bottom: 0.0 }, blocks_input: false })
             v.stack("line", ui.Box { w: .Fill, h: .Fill, style: under }) { mut v =>
@@ -281,7 +298,9 @@ priv fn notice_box(s: app.app.Term, notice: app.reload.Notice, mut v: ui.View<ap
             pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0 }, radius: 12.0
             shadow_dy: 6.0, shadow_blur: 20.0, shadow_alpha: 0.28
         })
+        v.access("notice-layer", "")
         v.row("notice", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: raised }) { mut v =>
+            v.access("notice", "")
             if notice.alert {
                 let dot = v.style(ui.Style { bg: .Some(app.colors.color(theme.palette[1])), radius: 3.0 })
                 v.stack("dot", sized(6.0, 6.0, dot)) { mut v => {} }
@@ -300,6 +319,7 @@ priv fn double_row(m: app.metrics.Metrics, w: f32, d: app.screen.Double, content
         let clip = v.style(ui.Style { clip_children: true, blocks_input: false })
         let k = scaling(d.size, m)
         v.stack("row", sized(w, m.cell_h, clip)) { mut v =>
+            v.access(key, "")
             if fills { content.paint_fills(mut v, m, k) }
             if text {
                 content.paint_text(mut v, m, k)

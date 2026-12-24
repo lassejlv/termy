@@ -261,9 +261,11 @@ pub fn view(s: app.app.Term, picker: Picker, top: f32, blur: app.backdrop.Blur, 
     let down = top + std.f32.clamp(s.area[3] * 0.12, 48.0, 96.0)
     let look = v.style(ui.Style { clip_children: true, ..app.overlay.raised(s, blur, 14.0, app.overlay.LIFT) })
     app.view.at(mut v, "themes-layer", std.num.max((s.size.0 - width) / 2.0, 0.0), down) { mut v =>
+        v.access("themes-layer", "")
         v.col("themes", ui.Box { w: ui.Sizing.fixed(width), style: look }) { mut v =>
-            v.describe(0u8, "Themes")
+            v.access("themes", "Themes")
             v.row("themes-bar", ui.Box { h: ui.Sizing.fixed(BAR), gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                v.access("themes-bar", "")
                 app.icons.view(mut v, s.icons, .Search, 16.0, quiet)
                 let big = app.el.sized(ui_style, 17.0, BAR, 400.0)
                 v.row("themes-query", ui.Box { w: .Fill, h: ui.Sizing.fixed(BAR), align: .Center }) { mut v =>
@@ -280,6 +282,7 @@ pub fn view(s: app.app.Term, picker: Picker, top: f32, blur: app.backdrop.Blur, 
             }
             app.el.fill(mut v, "rule", .Fill, ui.Sizing.fixed(1.0), 0.0, app.view.alpha(fg, 0.06))
             v.col("themes-list", ui.Box { pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                v.access("themes-list", "")
                 let first = picker.first()
                 for at in first..std.num.min(first + ROWS, picker.shown.len()) {
                     theme_row(mut v, s, picker, picker.shown[at], at == picker.at)
@@ -292,6 +295,7 @@ pub fn view(s: app.app.Term, picker: Picker, top: f32, blur: app.backdrop.Blur, 
             }
             let foot = v.style(ui.Style { bg: .Some(app.view.alpha(fg, 0.03)) })
             v.row("themes-footer", ui.Box { h: ui.Sizing.fixed(FOOTER), gap: 16.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: foot }) { mut v =>
+                v.access("themes-footer", "")
                 hint(mut v, "↑↓", "Preview", ui_style, fg, muted)
                 hint(mut v, "↩", "Apply", ui_style, fg, muted)
                 hint(mut v, "esc", "Cancel", ui_style, fg, muted)
@@ -319,7 +323,7 @@ priv fn theme_row(mut v: ui.View<app.app.Msg>, s: app.app.Term, picker: Picker, 
     let name: view str = picker.all[i].1
     let look = v.style(ui.Style { bg: .Some(app.view.alpha(fg, if on { 0.08 } else { 0.0 })), radius: 8.0 })
     v.row("theme-$id", ui.Box { h: ui.Sizing.fixed(ROW), gap: 12.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: look }) { mut v =>
-        v.describe(0u8, name)
+        v.access("theme-$id", name)
         if engine.config.Theme.named(id) is .Some(t) {
             let square = v.style(ui.Style { bg: .Some(app.colors.color(t.background)), radius: 6.0, shadow_blur: 1.0, shadow_alpha: 0.25 })
             v.row("swatch", ui.Box { w: ui.Sizing.fixed(24.0), h: ui.Sizing.fixed(24.0), gap: 2.0, align: .Center, pad: ui.Insets.all(4.0), style: square }) { mut v =>

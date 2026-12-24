@@ -49,6 +49,7 @@ pub fn tab_row(s: app.app.Term, band: app.chrome.Band, mut v: ui.View<app.app.Ms
     let quiet = app.view.quiet(s)
     let style = app.el.sized(s.metrics.ui, LABEL, app.view.CONTROL, 400.0)
     v.col("band", ui.Box { w: .Fill, h: ui.Sizing.fixed(band.bottom()) }) { mut v =>
+        v.access("band", "")
         v.spacer("top", .Fill, ui.Sizing.fixed(band.top))
         let titled = !band.tabs && !s.native_bar
         let side = std.num.max(band.left, band.right)
@@ -56,7 +57,9 @@ pub fn tab_row(s: app.app.Term, band: app.chrome.Band, mut v: ui.View<app.app.Ms
         let right = if titled { side } else { band.right }
         let room = std.num.max(s.size.0 - left - right, 0.0)
         v.row("tab-row", ui.Box { w: .Fill, h: ui.Sizing.fixed(band.height), align: .Center, pad: ui.Insets { left, right } }) { mut v =>
+            v.access("tab-row", "")
             v.stack("tabs", ui.Box { w: ui.Sizing.fixed(room), h: ui.Sizing.fixed(app.view.CONTROL) }) { mut v =>
+                v.access("tabs", "")
                 if titled {
                     let title = app.title.tab(s.tab(), s.config.tabs, s.home)
                     let wide = std.num.min(app.el.advance(mut v, title, style), room)
@@ -86,6 +89,7 @@ priv fn new_tab(mut v: ui.View<app.app.Msg>, s: app.app.Term, x: f32, quiet: f32
     v.stack("new-slot", app.el.at(x, 0.0)) { mut v =>
         let size = ui.Sizing.fixed(app.view.CONTROL)
         v.row("new-tab", ui.Box { w: size, h: size, align: .Center, justify: .Center }) { mut v =>
+            v.access("new-tab", "")
             v.on_click(app.app.Msg.Tabbar { press: .New })
             app.icons.view(mut v, s.icons, .Plus, 14.0, quiet)
         }
@@ -139,11 +143,13 @@ priv fn tab(mut v: ui.View<app.app.Msg>, s: app.app.Term, i: u64, x: f32, wide: 
     let key = if s.client is .Some(_) { "tab-t$id" } else { "tab-$i" }
     v.stack("slot-$i", app.el.at(x, 0.0)) { mut v =>
         v.stack(key, ui.Box { w: ui.Sizing.fixed(wide), h: ui.Sizing.fixed(app.view.CONTROL), style: look }) { mut v =>
+            v.access(key, "")
             title_row(mut v, s, tab, i, active, wide, style, fg, quiet)
             if s.config.window.progress_indicator { progress_bar(mut v, s, tab, wide) }
             if close {
                 v.stack("close-slot", app.el.at(close_x, (app.view.CONTROL - CLOSE) / 2.0)) { mut v =>
                     v.row("close", ui.Box { w: ui.Sizing.fixed(CLOSE), h: ui.Sizing.fixed(CLOSE), align: .Center, justify: .Center }) { mut v =>
+                        v.access_button("close", "")
                         app.icons.view(mut v, s.icons, .X, 12.0, quiet)
                     }
                 }
@@ -186,7 +192,10 @@ priv fn title_row(mut v: ui.View<app.app.Msg>, s: app.app.Term, tab: app.tabs.Ta
     room = std.num.max(room, 0.0)
     v.row("label", ui.Box { w: .Fill, h: ui.Sizing.fixed(app.view.CONTROL), gap: GAP, align: .Center, justify: .Center }) { mut v =>
         if !number.is_empty() { app.el.text(mut v, "hint", number, hint_style, muted) }
-        if mark is .Some(c) { app.el.fill(mut v, "mark", ui.Sizing.fixed(MARK), ui.Sizing.fixed(MARK), MARK / 2.0, app.colors.color(c)) }
+        if mark is .Some(c) {
+            app.el.fill(mut v, "mark", ui.Sizing.fixed(MARK), ui.Sizing.fixed(MARK), MARK / 2.0, app.colors.color(c))
+            v.access("mark", "")
+        }
         if tab.rename is .Some(field) {
             app.rename.field(mut v, field, style, fg, room, s.focused && s.extras.caret.shown)
         } else {
@@ -235,6 +244,7 @@ priv fn progress_bar(mut v: ui.View<app.app.Msg>, s: app.app.Term, tab: app.tabs
     let .Some((share, ink)) = progress_of(tab, s.theme().palette) else { return }
     v.stack("progress-slot", app.el.at(0.0, app.view.CONTROL - 2.0)) { mut v =>
         app.el.fill(mut v, "progress", ui.Sizing.fixed(wide * std.f32.clamp(share, 0.0, 1.0)), ui.Sizing.fixed(2.0), 1.0, ink)
+        v.access("progress", "")
     }
 }
 

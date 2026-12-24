@@ -13,7 +13,7 @@ pub const MAX_CHARS: u64 = 96
 /// The field in place of a tab's title, in at most `room` points.
 pub fn field(mut v: ui.View<app.app.Msg>, edit: ui.TextField, style: app.metrics.TextStyle, ink: ui.Color, room: f32, focused: bool) {
     let width = std.num.min(app.el.advance(mut v, edit.value, style) + app.field.CARET, room)
-    app.field.view(mut v, edit, .TabName, FIELD, "", app.field.Look { style, ink, placeholder_ink: ink, width, focused })
+    app.field.view(mut v, edit, .TabName, FIELD, "", app.field.Look { style, ink, placeholder_ink: ink, width, focused, keyboard: true })
 }
 
 namespace app.app

@@ -127,6 +127,59 @@ priv fn stroke_lines(mut c: ui.canvas.Ctx, shape: app.boxdraw.Shape, from: u64, 
     }
 }
 
+priv fn put_place(mut out: ui.AccessText, line: u32, col: u16, w: u16, cell_w: f32) {
+    out.places.push(ui.AccessPlace { x: col.to_f32() * cell_w, w: w.to_f32() * cell_w, line })
+}
+
+/// Adds what the row says to `out`, as line `line` of it: its text up to the last character that is
+/// no space, pinned cells in their columns, then a line break unless the row wraps or is the `last`.
+/// A wrapped row keeps the spaces at its end, which stand between its words and the next row's.
+/// `caret` is the cursor's column, when it is on this row.
+pub fn GridRow.read(r: GridRow, mut out: ui.AccessText, line: u32, cols: u16, cell_w: f32, last: bool, caret: Option<u16>) {
+    let marks: Vec<(u64, u64, u16, bool)> = []
+    let at: u64 = 0
+    while at < r.text.len() {
+        let next = ui.next_char(r.text, at)
+        marks.push((at, next, 1, false))
+        at = next
+    }
+    for c in r.cells {
+        let end = (c.col + c.width).to_u64()
+        while marks.len() < end { marks.push((0, 0, 1, false)) }
+        marks[c.col.to_u64()] = (c.start, c.end, c.width, true)
+        for i in (c.col.to_u64() + 1)..end { marks[i] = (0, 0, 0, true) }
+    }
+    let shown: u64 = 0
+    for i in 0..marks.len() {
+        let (from, to, _, pinned) = marks[i]
+        let text = if pinned { r.pinned[from..to] } else { r.text[from..to] }
+        if !std.text.trim(text).is_empty() { shown = i + 1 }
+    }
+    let end: u16 = 0
+    for i in 0..shown {
+        let (from, to, width, pinned) = marks[i]
+        let col = i.to_u16()
+        if width > 0 && caret is .Some(c) && out.caret is .None && col + width > c { out.caret = .Some(out.places.len()) }
+        if from == to && !pinned { out.text.push(" "); put_place(mut out, line, col, 1, cell_w); end = col + 1; continue }
+        let text = if pinned { r.pinned[from..to] } else { r.text[from..to] }
+        let k: u64 = 0
+        for ch in text.chars() {
+            out.text.push_char(ch)
+            // Marks that combine with a cell's first character take no room of their own.
+            put_place(mut out, line, col, if k == 0 { width } else { 0 }, cell_w)
+            k += 1
+        }
+        if k > 0 { end = col + std.num.max(width, 1) }
+    }
+    if caret is .Some(_) && out.caret is .None { out.caret = .Some(out.places.len()) }
+    if r.wraps {
+        for col in end..cols { out.text.push(" "); put_place(mut out, line, col, 1, cell_w) }
+    } else if !last {
+        out.text.push("\n")
+        put_place(mut out, line, end, 0, cell_w)
+    }
+}
+
 /// Draws the row as one cached node `w` points wide: built again only when its number changes.
 pub fn GridRow.draw<Msg: std.Clone>(r: GridRow, mut v: ui.View<Msg>, key: str, w: f32, m: app.metrics.Metrics, fills: bool, text: bool) {
     let box = ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: m.cell_h } }
@@ -138,4 +191,31 @@ pub fn GridRow.draw<Msg: std.Clone>(r: GridRow, mut v: ui.View<Msg>, key: str, w
             if !r.over.is_empty() { v.stack("over", box) { mut v => r.paint_over(mut v, ui.Size { w, h: m.cell_h }, k) } }
         }
     }
+}
+
+test "a row reads as its text, wide cells and marks in their columns" {
+    let row = GridRow { text: "aé  z   " }
+    row.pinned = "漢e\u{301}"
+    row.cells.push(PinnedCell { start: 0, end: 3, col: 2, width: 2, style: app.metrics.TextStyle {}, color: ui.Color.clear() })
+    row.cells.push(PinnedCell { start: 3, end: 6, col: 6, width: 1, style: app.metrics.TextStyle {}, color: ui.Color.clear() })
+    let out = ui.AccessText { role: .Terminal }
+    row.read(mut out, 0, 8, 10.0, false, .Some(3))
+    assert out.text == "aé漢z e\u{301}\n"
+    assert out.places.len() == 8
+    assert out.places[2].x == 20.0 && out.places[2].w == 20.0
+    assert out.places[3].x == 40.0
+    assert out.places[6].w == 0.0
+    // The wide cell's second column is still that character.
+    assert out.caret == .Some(2)
+}
+
+test "a cursor past the text stands at the row's end, and a wrapped row keeps its spaces" {
+    let out = ui.AccessText { role: .Terminal }
+    let row = GridRow { text: "ab  " }
+    row.read(mut out, 0, 4, 1.0, false, .Some(3))
+    assert out.text == "ab\n" && out.caret == .Some(2)
+    row.wraps = true
+    out = ui.AccessText { role: .Terminal }
+    row.read(mut out, 0, 4, 1.0, false, .None)
+    assert out.text == "ab  " && out.caret is .None
 }

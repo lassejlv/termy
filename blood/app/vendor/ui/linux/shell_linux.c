@@ -1691,6 +1691,8 @@ uint64_t blood_ui_a11y_update(
     return 0u;
 #endif
 }
+// Termy: until the adapter is written nobody is served, so no tree is built.
+uint64_t blood_ui_a11y_wanted(void) { return UI_A11Y_WANTED_NONE; }
 uint64_t blood_ui_a11y_announce(uint64_t host, const uint8_t *text, uint64_t text_len, uint64_t polite) {
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
     BORROW_SHELL(s, host);
@@ -2057,6 +2059,8 @@ uint64_t blood_ui_a11y_update(
     errno = ENOSYS;
     return 0u;
 }
+// Termy: until the adapter is written nobody is served, so no tree is built.
+uint64_t blood_ui_a11y_wanted(void) { return UI_A11Y_WANTED_NONE; }
 uint64_t blood_ui_a11y_announce(uint64_t host, const uint8_t *text, uint64_t text_len, uint64_t polite) {
     (void)host; (void)text; (void)text_len; (void)polite;
     errno = ENOSYS;

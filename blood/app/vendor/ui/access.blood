@@ -1,0 +1,143 @@
+/// Termy: what a screen reader is told of the app beyond kinds and text: the id and name of an
+/// element, and the text of one with a caret in it. The ids are Rune's element keys, so both apps
+/// show the same tree. Without a reader every call here does nothing.
+namespace ui
+
+/// Bit of `Mark.flags`: the keyboard is in this node, though the engine's own focus is not.
+pub const FOCUSED: u8 = 64u8
+
+/// Bit of `Mark.flags`: a button that takes the pointer itself, so a reader's press is a click on it.
+pub const BY_POINTER: u8 = 128u8
+
+/// Where a character of an `AccessText` is, from the element's left edge, in points.
+@derive(Copy)
+pub struct AccessPlace { x: f32, w: f32, line: u32 }
+
+/// A text with a place for each of its characters (Unicode scalars).
+pub struct AccessText {
+    role: ui.engine.Role
+    text: str = ""
+    places: Vec<AccessPlace> = []
+    line_h: f32 = 0.0
+    /// Characters before the caret, and before the other end of the selection. `None`: no caret.
+    caret: Option<u64> = .None
+    anchor: Option<u64> = .None
+    focused: bool = false
+}
+
+namespace ui.engine
+
+/// What `View.access` said about a node: spans of `Decl.bytes`.
+@derive(Copy)
+pub struct AccessMark {
+    key_at: u32
+    key_len: u32
+    name_at: u32
+    name_len: u32
+    role: Option<Role> = .None
+    places_at: u32 = 0u32
+    places_len: u32 = 0u32
+    caret: i32 = -1i32
+    anchor: i32 = -1i32
+    line_h: f32 = 0.0
+    /// Hash of the text's places, caret and selection, which the diff compares.
+    sig: u64 = 0u64
+}
+
+/// The host asked for nothing, for the tree, or for the tree with the text of what is on screen.
+pub const READING_NONE: u8 = 0u8
+pub const READING_TREE: u8 = 1u8
+pub const READING_TEXT: u8 = 2u8
+
+/// Points in the host's fixed point: 64 to one.
+const PLACE_SCALE: f32 = 64.0
+
+priv fn fixed(v: f32, most: f32) -> u32 { (std.f32.clamp(v, 0.0, most) * PLACE_SCALE).round().to_u32() }
+
+/// One character's place as the host reads it: x (32 bits), width and line (16 bits each).
+priv fn put_place(mut out: Vec<u8>, p: ui.AccessPlace) {
+    let x = fixed(p.x, 60000.0)
+    let w = fixed(p.w, 1000.0)
+    let line = if p.line > 65535u32 { 65535u32 } else { p.line }
+    let word = (line << 16u32) | w
+    for half in [x, word] {
+        for k in 0u32..4u32 { out.push(((half >> (k * 8u32)) & 255u32).to_u8()) }
+    }
+}
+
+namespace ui
+
+priv fn put_str<Msg>(mut v: ui.View<Msg>, text: str) -> (u32, u32) {
+    let at = v.decl.bytes.len().to_u32()
+    std.buf.push_str(mut v.decl.bytes.items, text)
+    (at, text.len().to_u32())
+}
+
+priv fn push_access<Msg>(mut v: ui.View<Msg>, node: u32, flags: u8, value: (u32, u32), access: ui.engine.AccessMark) {
+    v.decl.marks.push(ui.engine.Mark { node, flags, value_at: value.0, value_len: value.1, access: .Some(access) })
+    v.edit_gen = v.edit_gen.wrapping_add(1u64)
+}
+
+/// Where the character after the one at byte `at` starts, or the end of `text`.
+@budget(max_heap_allocs: 0)
+pub fn next_char(text: str, at: u64) -> u64 {
+    let next = at + 1
+    while next < text.len() && (text.byte(next) & 0xC0) == 0x80 { next += 1 }
+    if next > text.len() { text.len() } else { next }
+}
+
+/// Whether a reader wants the text on screen, which costs time to gather.
+@inline
+pub fn View.reads_text<Msg>(v: ui.View<Msg>) -> bool { v.reading == ui.engine.READING_TEXT }
+
+/// Shows the node declared last to a screen reader as `key`, named `name` (empty: no name).
+pub fn View.access<Msg>(mut v: ui.View<Msg>, key: str, name: str) {
+    if v.reading == ui.engine.READING_NONE { return }
+    let .Some(node) = last_scoped_node(v) else { return }
+    let k = put_str(mut v, key)
+    let n = put_str(mut v, name)
+    push_access(mut v, node, 0u8, (0u32, 0u32), ui.engine.AccessMark { key_at: k.0, key_len: k.1, name_at: n.0, name_len: n.1 })
+}
+
+/// `View.access` for a button made with `on_input` rather than `on_click`.
+pub fn View.access_button<Msg>(mut v: ui.View<Msg>, key: str, name: str) {
+    if v.reading == ui.engine.READING_NONE { return }
+    let .Some(node) = last_scoped_node(v) else { return }
+    let k = put_str(mut v, key)
+    let n = put_str(mut v, name)
+    push_access(mut v, node, ui.BY_POINTER, (0u32, 0u32), ui.engine.AccessMark {
+        key_at: k.0, key_len: k.1, name_at: n.0, name_len: n.1, role: .Some(ui.engine.Role.Button)
+    })
+}
+
+/// `View.access` for an element with a caret in its text. Call it only when `reads_text`.
+pub fn View.access_text<Msg>(mut v: ui.View<Msg>, key: str, name: str, t: AccessText) {
+    if v.reading == ui.engine.READING_NONE { return }
+    let .Some(node) = last_scoped_node(v) else { return }
+    let k = put_str(mut v, key)
+    let n = put_str(mut v, name)
+    let value = put_str(mut v, t.text)
+    let places_at = v.decl.bytes.len()
+    for p in t.places { ui.engine.put_place(mut v.decl.bytes, p) }
+    let places_len = v.decl.bytes.len() - places_at
+    let caret: i32 = if t.caret is .Some(c) { c.to_i32() } else { -1i32 }
+    let anchor: i32 = if t.anchor is .Some(c) { c.to_i32() } else { caret }
+    let sig = std.hash.fnv1a_from(std.hash.FNV_BASIS, v.decl.bytes.items.slice_u8(places_at, places_at + places_len))
+    sig = (sig ^ (caret + 1i32).to_u64()).wrapping_mul(std.hash.FNV_PRIME)
+    sig = (sig ^ (anchor + 1i32).to_u64()).wrapping_mul(std.hash.FNV_PRIME)
+    push_access(mut v, node, if t.focused { ui.FOCUSED } else { 0u8 }, value, ui.engine.AccessMark {
+        key_at: k.0, key_len: k.1, name_at: n.0, name_len: n.1, role: .Some(t.role)
+        places_at: places_at.to_u32(), places_len: places_len.to_u32(), caret, anchor, line_h: t.line_h, sig
+    })
+}
+
+/// Starts or stops building the accessibility tree as the host wants it. With none wanted a frame
+/// spends nothing on it. A change draws the window again, and a tree that starts is sent whole.
+pub fn Scene.set_reading<Msg>(mut w: ui.Scene<Msg>, reading: u8) {
+    if w.slab.v.reading == reading && w.draft.reading == reading { return }
+    w.slab.v.reading = reading
+    w.draft.reading = reading
+    let _ = w.a11y.swap_defer_sync(reading == ui.engine.READING_NONE)
+    w.a11y.restart()
+    w.invalidate()
+}

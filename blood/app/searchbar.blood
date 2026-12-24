@@ -44,13 +44,15 @@ pub fn find_panel(s: app.app.Term, p: app.pane.Pane, top: f32, search: app.searc
     let field_w = std.num.max(width - 2.0 * PAD - (CONTROL - 4.0) - 5.0 * CONTROL - 6.0 * GAP - count_w, 0.0)
     let left = p.rect[0] + p.rect[2] - INSET - width
     app.view.at(mut v, "search-layer", left, top + p.rect[1] + INSET) { mut v =>
+        v.access("search-layer", "")
         let look = v.style(app.overlay.raised(s, blur, 14.0, 0.06))
         v.row("search", ui.Box { w: ui.Sizing.fixed(width), h: ui.Sizing.fixed(CONTROL + 2.0 * PAD), gap: GAP, align: .Center, pad: ui.Insets.all(PAD), style: look }) { mut v =>
+            v.access("search", "")
             v.row("glass", ui.Box { w: ui.Sizing.fixed(CONTROL - 4.0), h: ui.Sizing.fixed(CONTROL), align: .Center, justify: .Center }) { mut v =>
                 app.icons.view(mut v, s.icons, .Search, 14.0, quiet)
             }
             app.field.view(mut v, search.field, .Find, FIELD, "Find", app.field.Look {
-                style, ink: fg, placeholder_ink: muted, width: field_w, focused: search.focused && s.focused && s.extras.caret.shown
+                style, ink: fg, placeholder_ink: muted, width: field_w, focused: search.focused && s.focused && s.extras.caret.shown, keyboard: search.focused
             })
             if count is .Some((text, wrong)) {
                 let ink = if wrong { app.view.alpha(app.colors.color(theme.palette[1]), 0.85) } else { muted }
@@ -73,6 +75,7 @@ priv fn button(mut v: ui.View<app.app.Msg>, icons: app.icons.Icons, key: str, ic
         bg: .Some(app.view.alpha(fg, if on { 0.12 } else { 0.0 })), hover_bg: .Some(app.view.alpha(fg, if on { 0.16 } else { 0.06 })), radius: 10.0
     })
     v.row(key, ui.Box { w: ui.Sizing.fixed(CONTROL), h: ui.Sizing.fixed(CONTROL), align: .Center, justify: .Center, style: look }) { mut v =>
+        v.access(key, "")
         v.on_click(app.app.Msg.Searchbar { press })
         app.icons.view(mut v, icons, icon, 16.0, if on { 1.0 } else { quiet })
     }

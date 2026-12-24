@@ -26,6 +26,8 @@ pub enum Role {
     Switch
     Dialog
     Embed
+    /// Termy: a screen of text with a cursor in it.
+    Terminal
 }
 
 /// Wire discriminant of `Role` matching `UI_A11Y_ROLE_*` in `ui_host_abi.h`.
@@ -44,11 +46,14 @@ pub fn Role.raw(r: ui.engine.Role) -> u8 {
         ui.engine.Role.Switch => 9u8
         ui.engine.Role.Dialog => 10u8
         ui.engine.Role.Embed => 11u8
+        ui.engine.Role.Terminal => 12u8
     }
 }
 
 /// C ABI semantic node matching `UiA11yNode` in `ui_host_abi.h`:
-/// 64 bytes, align 8, zero implicit padding. `label_at`/`value_at` index the sibling UTF-8 slice.
+/// 96 bytes, align 8, zero implicit padding. `label_at`/`value_at` index the sibling UTF-8 slice.
+/// Termy: from `key_at` on. `places` are 8 bytes for each character of the value (`put_place`);
+/// `caret` and `anchor` count characters, -1 for none.
 @repr(C, nopad) @derive(Eq, Show, abi.C, Copy)
 pub struct A11yNode {
     id: u64
@@ -67,6 +72,14 @@ pub struct A11yNode {
     flags: u8
     reserved: u16
     pad: u32
+    key_at: u32 = 0u32
+    key_len: u32 = 0u32
+    places_at: u32 = 0u32
+    places_len: u32 = 0u32
+    caret: i32 = -1i32
+    anchor: i32 = -1i32
+    line_h: f32 = 0.0
+    pad2: u32 = 0u32
 }
 
 @budget(max_heap_allocs: 0)
@@ -106,12 +119,25 @@ pub struct Sem {
     pos_in_set: u64
     set_size: u64
     bounds: ui.Rect
+    /// Termy: `View.access`, its spans moved into this tree's `bytes`.
+    access: Option<ui.engine.AccessMark> = .None
 }
 
 @budget(max_heap_allocs: 0)
 priv fn same_sem(a: ui.engine.Sem, b: ui.engine.Sem) -> bool {
     a.parent == b.parent && a.role == b.role && a.label == b.label && a.value == b.value && a.flags == b.flags
         && a.pos_in_set == b.pos_in_set && a.set_size == b.set_size && a.bounds == b.bounds
+        && access_sig(a) == access_sig(b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn access_sig(s: ui.engine.Sem) -> u64 { if s.access is .Some(a) { a.sig } else { 0u64 } }
+
+/// Copies the key and places `a` names in `from` into `t`'s bytes. The name goes as the label.
+priv fn put_access(mut t: ui.engine.SemTree, from: Vec<u8>, a: ui.engine.AccessMark) -> ui.engine.AccessMark {
+    let (key_at, key_len) = put_text(mut t, from, a.key_at, a.key_len)
+    let (places_at, places_len) = put_text(mut t, from, a.places_at, a.places_len)
+    ui.engine.AccessMark { key_at, key_len, places_at, places_len, ..a }
 }
 
 /// FNV-1a over `len` bytes of `bytes` from `at`: what the diff compares labels and values by.
@@ -721,6 +747,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         let is_switch = false
         let is_dialog = false
         let field_label = Option<(u32, u32)>.None
+        let access: Option<ui.engine.AccessMark> = .None
         let flags: u8 = 0u8
         let vat: u32 = 0u32
         let vlen: u32 = 0u32
@@ -734,6 +761,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 is_switch = is_switch || mk.is_switch
                 is_dialog = is_dialog || mk.is_dialog
                 if mk.field_label is .Some(_) { field_label = mk.field_label }
+                if mk.access is .Some(_) { access = mk.access }
                 flags = flags | mk.flags
                 if mk.value_len > 0u32 {
                     vat = mk.value_at
@@ -794,7 +822,8 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         if origins.sp > 0u64 { origins.pop_to(i) }
         let role: Option<ui.engine.Role> = match role_of(k, seat, clickable) {
             .Some(v) => .Some(v),
-            .None => if !(k is ui.engine.Kind.Scroll) && decl.has_routes && ui.engine.is_input_handler_node(decl, i) && (k is ui.engine.Kind.Spacer | ui.engine.Kind.Icon) { .Some(ui.engine.Role.Group) } else { .None }
+            // Termy: what `View.access` names is shown whatever it is.
+            .None => if access is .Some(_) { .Some(ui.engine.Role.Group) } else if !(k is ui.engine.Kind.Scroll) && decl.has_routes && ui.engine.is_input_handler_node(decl, i) && (k is ui.engine.Kind.Spacer | ui.engine.Kind.Icon) { .Some(ui.engine.Role.Group) } else { .None }
         }
         if role is .Some(value) {
             let p = decl.parent[i]
@@ -812,7 +841,9 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 a11y_emitted_ancestor_overflow(decl, shown, a.curr.ids, p, origins)
             }
             let raw_llen = if k is ui.engine.Kind.Text || k is ui.engine.Kind.Button { decl.text_len[i] } else { 0u32 }
-            let (label_at, label_len) = field_label ?? (decl.text_at[i], raw_llen)
+            let (label_at, label_len) = if access is .Some(m) && m.name_len > 0u32 { (m.name_at, m.name_len) } else { field_label ?? (decl.text_at[i], raw_llen) }
+            let told: Option<ui.engine.Role> = if access is .Some(m) { m.role } else { .None }
+            let kept: Option<ui.engine.AccessMark> = if access is .Some(m) { .Some(put_access(mut a.curr, decl.bytes, m)) } else { .None }
             let (lat, llen) = if label_len == 0u32 { (0u32, 0u32) } else { put_text(mut a.curr, decl.bytes, label_at, label_len) }
             let (vstart, vcopied) = if vlen == 0u32 { (0u32, 0u32) } else { put_text(mut a.curr, decl.bytes, vat, vlen) }
             let pos: u64 = if seat is ui.engine.Seat.Row { pos, of: _ } { pos } else { 0 }
@@ -823,7 +854,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
             a.curr.nodes.push(ui.engine.Sem {
                 id
                 parent: sem_parent
-                role: if field_label is .Some(_) { ui.engine.Role.TextField } else if is_switch { ui.engine.Role.Switch } else if is_dialog { ui.engine.Role.Dialog } else { value }
+                role: if told is .Some(r) { r } else if field_label is .Some(_) { ui.engine.Role.TextField } else if is_switch { ui.engine.Role.Switch } else if is_dialog { ui.engine.Role.Dialog } else { value }
                 label_at: lat
                 label_len: llen
                 label: if llen == 0u32 { std.hash.FNV_BASIS } else { text_hash(decl.bytes, label_at, llen) }
@@ -834,6 +865,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 pos_in_set: pos
                 set_size: of
                 bounds: ui.Rect { x: r.x - o.x, y: r.y - o.y, w: r.w, h: r.h }
+                access: kept
             })
             let end = decl.end[i].to_u64()
             if end > i + 1u64 {
@@ -859,6 +891,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
             s.label_len = llen
             s.value_at = vat
             s.value_len = vlen
+            if s.access is .Some(m) { s.access = .Some(put_access(mut a.curr, a.was.bytes, m)) }
             a.curr.ids.push(voice)
             a.curr.nodes.push(s)
         }
@@ -915,6 +948,24 @@ pub fn Access.swap_defer_sync(mut a: ui.engine.Access, deferred: bool) -> bool {
     prev
 }
 
+/// Termy: whether no tree is built, so nothing in it can be out of date.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn Access.deferred(a: ui.engine.Access) -> bool { a.defer_sync }
+
+/// Termy: forgets both trees and the focus, so the next `sync` reports everything as new.
+@budget(max_heap_allocs: 0)
+pub fn Access.restart(mut a: ui.engine.Access) {
+    a.begin()
+    clear_tree(mut a.curr)
+    a.curr.index.fill(a.curr.ids)
+    clear_tree(mut a.was)
+    a.was.index.fill(a.was.ids)
+    a.focus = ui.Id.none()
+    a.marks = 0u64
+    a.vis_sig = 0u64
+}
+
 /// Empties the update at the start of every frame, so an idle frame reports nothing.
 @budget(max_heap_allocs: 0)
 pub fn Access.begin(mut a: ui.engine.Access) {
@@ -937,6 +988,7 @@ fn mark_signature(decl: Decl) -> u64 {
             | (if mark.field_label is .Some(_) { 16u64 } else { 0u64 })
             | (if mark.draggable { 32u64 } else { 0u64 })
             | (if mark.input_handler { 64u64 } else { 0u64 })
+            | (if mark.access is .Some(_) { 128u64 } else { 0u64 })
         h = (h ^ mark.node.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
         h = (h ^ ((mark.flags.to_u64() << 8u64) | bits)).wrapping_mul(std.hash.FNV_PRIME)
         if mark.field_label is .Some((lat, llen)) {
@@ -944,6 +996,11 @@ fn mark_signature(decl: Decl) -> u64 {
             if llen != 0u32 {
                 h = (h ^ text_hash(decl.bytes, lat, llen)).wrapping_mul(std.hash.FNV_PRIME)
             }
+        }
+        if mark.access is .Some(m) {
+            h = (h ^ text_hash(decl.bytes, m.key_at, m.key_len)).wrapping_mul(std.hash.FNV_PRIME)
+            h = (h ^ text_hash(decl.bytes, m.name_at, m.name_len)).wrapping_mul(std.hash.FNV_PRIME)
+            h = (h ^ m.sig).wrapping_mul(std.hash.FNV_PRIME)
         }
         if mark.value_len != 0 {
             h = (h ^ text_hash(decl.bytes, mark.value_at, mark.value_len)).wrapping_mul(std.hash.FNV_PRIME)
@@ -1028,7 +1085,13 @@ priv fn pack_slice(src_nodes: Vec<ui.engine.Sem>, src_bytes: Vec<u8>, mut nodes:
         let (lat, llen) = pack_bytes(mut bytes, src_bytes, s.label_at, s.label_len)
         let (vat, vlen) = pack_bytes(mut bytes, src_bytes, s.value_at, s.value_len)
         let node = s.to_abi(lat, vat)
-        nodes.push(ui.engine.A11yNode { label_len: llen, value_len: vlen, ..node })
+        let node = ui.engine.A11yNode { label_len: llen, value_len: vlen, ..node }
+        if s.access is .Some(a) {
+            let (key_at, key_len) = pack_bytes(mut bytes, src_bytes, a.key_at, a.key_len)
+            let (places_at, places_len) = pack_bytes(mut bytes, src_bytes, a.places_at, a.places_len)
+            node = ui.engine.A11yNode { key_at, key_len, places_at, places_len, caret: a.caret, anchor: a.anchor, line_h: a.line_h, ..node }
+        }
+        nodes.push(node)
     }
 }
 

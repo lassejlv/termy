@@ -2160,6 +2160,11 @@ pub fn Runner.poll_and_begin_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut
     r.ev_i = 0u64
     r.ev_n = 0u64
     if use_host_clock { let _ = sample_host_clock(mut r) }
+    // Termy: a screen reader that came or went has woken the windows; the next draw knows.
+    if !r.headless {
+        let reading = ui.WindowHost.a11y_wanted().to_u8()
+        for i in 0u64..r.live.len() { r.live[i].session.scene.set_reading(reading) }
+    }
     let wait_ms = compute_wait_ms(r)
     r.wake_now_flag = false
     let wn = r.live.len()

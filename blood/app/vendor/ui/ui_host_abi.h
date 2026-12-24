@@ -127,6 +127,7 @@
 #define UI_A11Y_ROLE_SWITCH      9u
 #define UI_A11Y_ROLE_DIALOG      10u
 #define UI_A11Y_ROLE_EMBED       11u
+#define UI_A11Y_ROLE_TERMINAL    12u // Termy
 // UiA11yNode.flags bits matching pkg/ui/a11y.blood's CHECKED/EXPANDED/SELECTED/DISABLED/SELECTABLE/READ_ONLY.
 #define UI_A11Y_FLAG_CHECKED  1u
 #define UI_A11Y_FLAG_EXPANDED 2u
@@ -134,6 +135,12 @@
 #define UI_A11Y_FLAG_DISABLED 8u
 #define UI_A11Y_FLAG_SELECTABLE 16u
 #define UI_A11Y_FLAG_READ_ONLY 32u
+#define UI_A11Y_FLAG_FOCUSED 64u // Termy: the app's own keyboard focus
+#define UI_A11Y_FLAG_BY_POINTER 128u // Termy: pressed by a click at its centre
+// Termy: blood_ui_a11y_wanted.
+#define UI_A11Y_WANTED_NONE 0u
+#define UI_A11Y_WANTED_TREE 1u
+#define UI_A11Y_WANTED_TEXT 2u
 
 // Per-window UTF-8 IME preedit/commit staging buffer capacity in bytes (matches pkg/ui/ui_ime.h).
 #ifndef UI_IME_BUF_CAP
@@ -232,6 +239,7 @@
 #define UI_NOTE_OPEN_URLS   8u  // the URLs
 #define UI_NOTE_OPEN_FILES  9u  // the paths
 #define UI_NOTE_CLICK      10u  // a notification: its id, the action's id (empty for the body)
+#define UI_NOTE_ACCESS     12u  // a screen reader edits a field: its id, then the text to set, or none to select a..b
 #define UI_NOTE_ALERT      11u  // a: the button's place, -1 when dismissed
 
 // Prototype contracts for ui_host_abi_gen.h (59 WindowHost functions + Blood-side callback

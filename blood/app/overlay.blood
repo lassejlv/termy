@@ -76,9 +76,10 @@ priv fn link_preview(s: app.app.Term, p: app.pane.Pane, top: f32, blur: app.back
     let width = std.num.min(app.el.advance(mut v, target, style) + 17.0, w - 16.0)
     let (x, y) = tip_place(m.pad.0 + col.to_f32() * m.cell_w, m.pad.1 + row.to_f32() * m.cell_h, m.cell_h, width, w, h)
     app.view.at(mut v, "link-preview-${p.id}", p.rect[0] + x, top + p.rect[1] + y) { mut v =>
+        v.access("link-preview-${p.id}", "")
         let look = v.style(ui.Style { blocks_input: false, ..raised(s, blur, 6.0, LIFT) })
         v.row("link-preview", ui.Box { w: ui.Sizing.fixed(width), h: ui.Sizing.fixed(TIP), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: look }) { mut v =>
-            v.describe(0u8, "Link")
+            v.access("link-preview", "Link")
             app.el.text_in(mut v, "text", target, style, app.colors.color(s.theme().foreground), .Fill)
         }
     }
@@ -132,9 +133,10 @@ priv fn update_notice(s: app.app.Term, notice: app.updates.Notice, blur: app.bac
         left: 0.0, top: 0.0, right: std.num.max(m.pad.0, 12.0), bottom: std.num.max(m.pad.1, 12.0)
     } })
     v.col("update-layer", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, style: layer }) { mut v =>
+        v.access("update-layer", "")
         let look = v.style(raised(s, blur, 14.0, LIFT))
         v.col("update", ui.Box { w: ui.Sizing.fixed(NOTICE_W), h: .Hug, gap: 10.0, pad: ui.Insets.all(NOTICE_PAD), style: look }) { mut v =>
-            v.describe(0u8, "Update")
+            v.access("update", "Update")
             v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                 v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                     // Rune draws a title wider than the notice past its column rather than cut it.
@@ -147,7 +149,7 @@ priv fn update_notice(s: app.app.Term, notice: app.updates.Notice, blur: app.bac
                 }
                 let hover = v.style(ui.Style { bg: .Some(app.view.alpha(fg, 0.0)), hover_bg: .Some(app.view.alpha(fg, 0.06)), radius: 7.0 })
                 v.row("update-close", ui.Box { w: ui.Sizing.fixed(22.0), h: ui.Sizing.fixed(22.0), align: .Center, justify: .Center, style: hover }) { mut v =>
-                    v.describe(0u8, "Close")
+                    v.access("update-close", "Close")
                     v.on_click(app.app.Msg.Overlay { press: .Dismiss })
                     app.icons.view(mut v, s.icons, .X, 13.0, quiet)
                 }
@@ -170,7 +172,7 @@ priv fn button(mut v: ui.View<app.app.Msg>, s: app.app.Term, key: str, label: st
         else { (app.view.alpha(fg, 0.08), app.view.alpha(fg, 0.13), fg) }
     let look = v.style(ui.Style { bg: .Some(fill), hover_bg: .Some(hover), radius: 8.0 })
     v.row(key, ui.Box { w: .Hug, h: ui.Sizing.fixed(app.view.CONTROL), align: .Center, justify: .Center, pad: ui.Insets.xy(12.0, 0.0), style: look }) { mut v =>
-        v.describe(0u8, label)
+        v.access(key, label)
         v.on_click(app.app.Msg.Overlay { press })
         app.el.text(mut v, "label", label, app.el.sized(s.metrics.ui, 12.0, app.view.CONTROL, 500.0), ink)
     }

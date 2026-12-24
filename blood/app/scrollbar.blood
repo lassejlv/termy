@@ -99,11 +99,13 @@ pub fn scrollbar(s: app.app.Term, p: app.pane.Pane, mut v: ui.View<app.app.Msg>)
     app.view.at(mut v, "scrollbar-place", w - STRIP, 0.0) { mut v =>
         let strip = v.style(ui.Style {})
         v.stack("scrollbar-strip", app.view.sized(STRIP, h, strip)) { mut v =>
+            v.access("scrollbar-strip", "")
             if shown {
                 let width = if held { THUMB_WIDE } else { THUMB }
                 app.view.at(mut v, "thumb-place", STRIP - INSET - width, INSET + top) { mut v =>
                     let look = v.style(ui.Style { bg: .Some(ink), radius: width / 2.0, fade_enter: true, fade_exit: true, blocks_input: false })
                     v.rect("scrollbar", app.view.sized(width, length, look))
+                    v.access("scrollbar", "")
                 }
             }
         }
