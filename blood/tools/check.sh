@@ -25,5 +25,7 @@ step blood build ffi --emit staticlib -o .out/libtermy.a
 step ffi/tests/run.sh
 step examples/cabi/run.sh
 step examples/session/run.sh
+step examples/server/run.sh
 step blood build session.main --target macos-arm64 --emit ir -o .out/macos-ir
+step blood build control.main --target macos-arm64 --emit ir -o .out/macos-server-ir
 echo 'blood: all checks passed'

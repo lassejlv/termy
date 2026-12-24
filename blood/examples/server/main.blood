@@ -1,9 +1,89 @@
 namespace control
 
+/// `control` is `termy` without a desktop: `ctl`, `server` and the host. `control view TEXT MS`
+/// attaches as a window does, types TEXT and prints what it shows after MS milliseconds.
 pub fn main() -> u8 needs { std.sys.Stdio } {
-    provide { server.host.Host } {
+    if false { on_wake(.None) }
+    provide { server.host.Host, Symbols } {
         if server.cli.dispatch() is .Some(status) { return status }
+        let args = std.os.args()
+        if args.len() == 3 && args[0] == "view" {
+            view(args[1], (std.num.parse_u64(args[2]) ?? 1000) * 1_000_000) catch {
+                e => {
+                    std.sys.Stdio.eprintln("control: ${std.text.show(e)}")
+                    return 1
+                }
+            }
+            return 0
+        }
     }
     std.sys.Stdio.eprintln("control: only the command line; try `control ctl --help`")
     2
+}
+
+extern service Symbols {
+    @c_symbol("ex_server_wake") fn wake() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+}
+
+@c_fn("ex_server_wake")
+pub fn on_wake(data: Option<std.ffi.Ptr<u8>>) {
+    std.hot.with_box<std.sync.Sink<()>, ()>(engine.callback.handle(data)) { s => { let _ = s.try_send(()) } }
+}
+
+priv fn view(input: str, ns: u64) needs { server.host.Host, std.sys.Stdio, Symbols } fails { server.wire.Error } {
+    let wakes = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move wakes)
+    let handle = boxed(move wakes.sink())
+    defer std.sync.Sink.release(move std.hot.box_into_inner<std.sync.Sink<()>>(handle))
+    let launch = server.desktop.Launch { grid: .Some((60, 12)), input: if input.is_empty() { .None } else { .Some(input.clone()) } }
+    let client = server.desktop.Client.attach(launch, engine.callback.Callback { f: Symbols.wake(), data: handle })?
+    let end = engine.time.Instant.now().plus(ns)
+    let shown: Option<server.desktop.View> = .None
+    loop {
+        let left = end.since(engine.time.Instant.now())
+        if left == 0 { break }
+        let _ = wakes.recv_timeout(left)
+        for event in client.poll() { show(event.clone(), mut shown) }
+    }
+    if shown is .Some(v) {
+        v.panes.for_each { id, pane => pane.with_terminal { mut t => print(id, t) } }
+        v.close()
+    }
+    client.close()
+}
+
+priv fn boxed(move s: std.sync.Sink<()>) -> u64 {
+    match move std.hot.try_box_new_shared(move s) {
+        .Ok(handle) => handle,
+        .Err(s) => { std.sync.Sink.release(move s); 0 }
+    }
+}
+
+priv fn line(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$text\n") }
+
+priv fn show(move event: server.desktop.DisplayEvent, mut shown: Option<server.desktop.View>) needs { std.os.Libc, std.sys.Stdio } {
+    match move event {
+        .Layout(view) => {
+            line("layout s${view.session} active ${view.active} tabs ${view.tabs.len()}")
+            if std.mem.replace(mut shown, .Some(view)) is .Some(old) { old.close() }
+        }
+        .Type(id, text) => {
+            line("type p$id ${server.output.debug(text)}")
+            if shown is .Some(v) { if v.panes.get_view(id) is .Some(pane) { pane.write(text) } }
+        }
+        .Error(why) => line("error $why"),
+        .Disconnected(why) => line("disconnected $why"),
+        .Closed => line("closed"),
+    }
+}
+
+priv fn print(id: u32, t: engine.terminal.Terminal) needs { std.sys.Stdio } {
+    line("p$id ${t.cols()}x${t.rows()} cursor ${t.cursor().x},${t.cursor().y} snapshot ${t.encode_snapshot().len()}")
+    let (first, end) = t.lines()
+    for at in first..end {
+        let .Some(row) = t.line_row(at) else { continue }
+        let text = ""
+        for cell in row.cells() { if cell.char() is .Some(c) { std.text.push_scalar(mut text, c) } }
+        if !text.trim().is_empty() { line("|$text") }
+    }
 }

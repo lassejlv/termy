@@ -302,6 +302,7 @@ priv fn Monitor.close(move m: Monitor) needs { server.host.Host } {
 pub fn monitor_thread(state: u64) {
     let m = std.hot.box_into_inner<Monitor>(state)
     provide { server.host.Host } {
+        engine.thread.set_name(c"termy-cancel")
         let _ = try server.wire.read_byte(m.socket)
         m.host.with { s => cancel(s, m.cancelled) }
         m.close()

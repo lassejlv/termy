@@ -88,7 +88,10 @@ extern service Symbols {
 @c_fn("termy_server_reap")
 pub fn reap_thread(state: u64) {
     let pid = std.hot.box_into_inner<i32>(state)
-    provide { server.local.unix.Sys } { let _ = server.local.unix.exited_cleanly(pid) }
+    provide { server.local.unix.Sys, engine.thread.Sys } {
+        engine.thread.set_name(c"termy-server-wa")
+        let _ = server.local.unix.exited_cleanly(pid)
+    }
 }
 
 priv fn launch(mode: Mode) -> std.os.Fd needs { Host } fails { server.wire.Error } {

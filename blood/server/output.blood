@@ -41,9 +41,10 @@ pub fn escape_debug(value: str) -> str {
     s
 }
 
-/// The marks Rust shows inside a text: `Grapheme_Extend` without the format characters.
+/// The marks Rust shows inside a text: `Grapheme_Extend` without what is never drawn.
 priv fn combining(c: u32) -> bool {
-    engine.width.props(c).class() is .Extend | .Linker && !(c >= 0xe0020 && c <= 0xe007f)
+    if c == 0x34f || c == 0x17b4 || c == 0x17b5 || c >= 0x180b && c <= 0x180f || c >= 0xfe00 && c <= 0xfe0f || c >= 0xe0000 { return false }
+    engine.width.props(c).class() is .Extend | .Linker
 }
 
 @derive(Eq, Show)

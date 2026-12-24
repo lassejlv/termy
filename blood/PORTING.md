@@ -380,6 +380,7 @@ A function that touches the system says so: `needs { std.os.Libc }` after the re
 | `Arc<Mutex<T>>` | `Shared.new_mutex(x)`, `Shared.with_mutex(s) { mut x => .. }`, `Shared.release_mutex(move s)` |
 | `AtomicBool`, `AtomicU64` | `std.sync.Atomic<bool>`, `Atomic<u64>` with `.AcqRel` and the rest |
 | `mpsc::channel`, `sync_channel(n)` | `std.sync.Channel.new(0)`, `Channel.new(n)`; `send`, `try_send`, `recv`, `recv_timeout` |
+| `Condvar` with many waiters | a list of `WaitFlag`s, registered before looking: `Changed` in `server/host.blood` |
 | `Condvar` as a wake-up | `Channel<()>` of size 1 with `try_send` and `recv_timeout`; one-shot: `std.sync.WaitFlag` |
 | `thread::Builder::spawn`, `JoinHandle` | `engine.thread.spawn`, `Thread.join`, `Thread.detach` |
 | `impl Drop` that stops a thread | `pub fn Session.close(move s: Session)` |
@@ -421,6 +422,9 @@ test "shared state" {
 - `assert` in ordinary code counts as an exit that skips `defer`, so it is refused while a linear local is alive. Tests are fine.
 - `std.hot.with_box` is exclusive: a second caller traps while the first is inside. Box a `Shared` and take a `.share()` of it, and never hold the box across a callback.
 - `box_new` traps on another thread. Use `box_new_shared`, or `try_box_new_shared` for linear values.
+- Threads of `engine.thread` are kept and reused, because Blood's runtime leaks some 12 KiB when a thread it did not start ends. `join` waits for the body, not for the thread.
+- A `Shared.with` closure cannot move what it captures: pass a `mut` `Option` and take the value out inside, or a raw descriptor.
+- A type many ordinary structs hold (`server.desktop.Client`) can keep its linear parts in a `std.hot` box and be a plain `u64`, with a `close`.
 - Nothing runs when a struct is dropped. A type that owns a thread, a descriptor or a child gets a `close(move x)`, and its owner calls it.
 
 ## Platform code and FFI
@@ -557,6 +561,13 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 | ``pattern bindings cannot be marked `mut` `` | a payload cannot be changed in its place: take it out with `std.mem.replace`, change it, put it back (`engine/config/toml.blood`, `descend`) |
 | `match try f() {` does not parse | `match (try f()) {`: `try {` starts a block |
 | a value printed as `3.0` or `1e21` | Rust's `Display` writes `3` and all the digits: `engine.config.toml.show_float`, `show_float32` |
+| `cannot_mutate_immutable_borrow` on a name from `match` | a pattern holds a copy: take the value out (`std.mem.replace`), `match move` it, put it back, as `server/layout.blood` does |
+| `type X needs a rule after where` | there are no type aliases: write the type out |
+| `unknown_field` on `server.x.y` or `engine.x.y` | a local or a parameter has the name of the package; rename it |
+| `malformed` from `blood build` alone | a closure returns an `Option` of a linear value: use a named function that consumes it |
+| `unbound_name: x.tests.y` from `blood build` alone | an inline test names something in a `*_tests.blood` file, which builds leave out: move the test there |
+| `match try f() {` does not parse | `match (try f()) {` |
+| `not_copyable` on a `for` over a `Vec` of linear values | loop over the index |
 
 Add a row when you lose time to something new. One broken file stops every package, so run `blood check` before each push, and not as `blood check | tail`: the pipe hides its exit status.
 

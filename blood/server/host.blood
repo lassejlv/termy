@@ -139,6 +139,7 @@ priv fn Listening.close(move l: Listening) needs { Host } {
 pub fn listen_thread(state: u64) {
     let l = std.hot.box_into_inner<Listening>(state)
     provide { Host } {
+        engine.thread.set_name(c"termy-listen")
         if (try listen(l)) is .Err(e) { let _ = l.host.with { s => s.signals.send(.Failed(e.clone())) } }
         l.close()
     }
@@ -160,6 +161,7 @@ priv fn Server.disconnected(s: Server) { s.world.with { mut w => w.disconnected(
 pub fn client_thread(state: u64) {
     let c = std.hot.box_into_inner<Connection>(state)
     provide { Host, std.sys.SystemStdio } {
+        engine.thread.set_name(c"termy-client")
         let _ = try connection(c.host, c.socket)
         c.close()
     }

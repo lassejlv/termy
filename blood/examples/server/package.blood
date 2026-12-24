@@ -5,5 +5,5 @@ Package {
     version: "1.5.0-alpha.4"
     entry: "control.main"
     deps: [Dep { name: "server", allow_ffi: true }, Dep { name: "engine", allow_ffi: true }]
-    ffi: Ffi { symbols: ["termy_server_*", "termy_engine_*"] }
+    ffi: Ffi { symbols: ["termy_server_*", "termy_engine_*", "ex_server_*"] }
 }

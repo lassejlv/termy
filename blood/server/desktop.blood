@@ -231,6 +231,7 @@ priv fn Display.close(move d: Display) needs { server.host.Host } {
 pub fn display_thread(state: u64) {
     let d = std.hot.box_into_inner<Display>(state)
     provide { server.host.Host } {
+        engine.thread.set_name(c"termy-display")
         if show(d) { let _ = try server.frame.closed(d.writer) }
         server.local.disconnect(d.writer)
         d.close()
@@ -729,6 +730,7 @@ priv fn Link.close(move l: Link) needs { server.host.Host } {
 pub fn view_thread(state: u64) {
     let link = std.hot.box_into_inner<Link>(state)
     provide { server.host.Host } {
+        engine.thread.set_name(c"termy-view")
         let result = try read_updates(link)
         link.input.with { o => o.close() }
         if result is .Err(e) {
@@ -801,6 +803,7 @@ priv fn Typist.close(move t: Typist) needs { server.host.Host } {
 pub fn input_thread(state: u64) {
     let t = std.hot.box_into_inner<Typist>(state)
     provide { server.host.Host, std.sys.SystemStdio } {
+        engine.thread.set_name(c"termy-input")
         while t.input.with({ o => o.next() }) is .Some(data) {
             if data[0] == LEGACY_TAB {
                 if (try server.tabs.legacy(server.wire.Reader { data, at: 1 })) is .Err(e) {
