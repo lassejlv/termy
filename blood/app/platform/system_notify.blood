@@ -57,7 +57,7 @@ pub fn on(mut s: app.app.Term, move msg: Msg, mut tx: app.tx.Tx) needs { app.tx.
     }
     tx.focus_window()
     if osc99 is .Some(id) && place is .Some(at) {
-        let _ = s.tabs[at.0].panes[at.1].backend.with_reply { mut t => t.notification_activated(id, button) }
+        let _ = s.tabs[at.0].panes[at.1].backend.with_reply { mut t => t.notification_activated(id, button); true }
     }
 }
 
