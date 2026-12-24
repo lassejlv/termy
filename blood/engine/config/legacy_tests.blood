@@ -1,0 +1,250 @@
+/// `config/legacy_tests.rs`. The samples are the Rust crate's.
+namespace engine.config.legacy
+
+priv fn sample(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    engine.tests.common.fixture_text("src/config/legacy_samples/$name")?
+}
+
+/// Migrated text as a config, which must load without a warning.
+priv fn load(toml: str) -> engine.config.Config fails { engine.config.ConfigError, engine.config.ConfigWarning } {
+    let (config, warnings) = engine.config.Config.from_toml_str(toml)?
+    for w in warnings { fail engine.config.ConfigWarning { pos: w.pos, message: w.message.clone() } }
+    config
+}
+
+test "the old default config migrates to the golden file" {
+    provide { std.sys.Host } {
+        let toml = migrate(sample("default_config.txt")?, "config.txt")
+        assert toml == sample("default_config.toml")?
+        let config = load(toml)?
+        assert config.theme == engine.config.built_in("termy")
+        assert config.light_theme is .None
+        assert (config.font.size, config.font.line_height) == (14.0, 1.4)
+        assert (config.window.padding.x, config.window.padding.y) == (12, 8)
+        assert config.scrollback.lines == 1000
+        assert config.shell.term_program is .Ghostty
+        assert config.window.tab_bar is .Auto
+        assert config.clipboard.read is .Ask
+    }
+}
+
+test "a customised config migrates to the golden file" {
+    provide { std.sys.Host } {
+        let toml = migrate(sample("custom_config.txt")?, "~/.config/termy/config.txt")
+        assert toml == sample("custom_config.toml")?
+        let c = load(toml)?
+        let dark = engine.config.built_in("dracula-plus")
+        let light = engine.config.built_in("catppuccin-latte")
+        assert (c.theme.cursor, c.theme.palette[2]) == (dark.cursor, dark.palette[2])
+        let .Some(migrated_light) = c.light_theme else { assert false; return }
+        assert (migrated_light.cursor, migrated_light.palette[2]) == (light.cursor, light.palette[2])
+        assert c.font.family == "JetBrains Mono"
+        assert c.font.ui_family == "Inter"
+        assert (c.font.size, c.font.line_height) == (15.5, 1.6)
+        assert c.cursor.shape is .Bar && !c.cursor.blink
+        assert (c.window.opacity, c.window.blur) == (0.85, true)
+        assert (c.window.padding.x, c.window.padding.y) == (20, 6)
+        assert c.window.pane_focus_effect is .Off
+        assert c.window.tab_bar is .Always
+        assert c.keyboard.option_as_alt is .Both
+        assert c.tabs.tab_bar_position is .Right
+        assert c.tabs.tab_width_mode is .ActiveGrow
+        assert c.tabs.tab_title_priority == [.Shell, .Manual]
+        assert c.tabs.tab_title_fallback == "Shell"
+        assert c.clipboard.read is .Allow
+        assert c.shell.program == .Some("/bin/zsh")
+        assert c.shell.working_dir == .Some("~/code")
+        assert c.shell.working_dir_fallback is .Process
+        assert c.shell.windows_shell is .PowerShellCore
+        assert c.shell.term_program is .Termy
+        assert c.shell.colorterm is .None
+        assert !c.shell.integration
+        assert c.scrollback.lines == 5000
+        assert c.scrollback.inactive_tab_lines is .None
+        assert c.mouse.scroll_multiplier == 1.5
+        assert c.selection.copy_on_select
+        assert c.theme.foreground == engine.terminal.Rgb.new(0xe0, 0xe0, 0xe0)
+        assert c.theme.background == engine.terminal.Rgb.new(0x10, 0x10, 0x10)
+        assert c.theme.palette[1] == engine.terminal.Rgb.new(0xff, 0, 0)
+        assert c.theme.palette[12] == engine.terminal.Rgb.new(0, 0, 0xff)
+        assert migrated_light.palette[12] == engine.terminal.Rgb.new(0, 0, 0xff)
+    }
+}
+
+const OLD_KEYS: [(str, str); 76] = [
+    ("theme", "nord"),
+    ("theme_mode", "system"),
+    ("theme_light", "termy-light"),
+    ("theme_dark", "termy"),
+    ("app_icon", "old"),
+    ("chrome_contrast", "true"),
+    ("auto_update", "false"),
+    ("multiplexer_enabled", "true"),
+    ("tmux_enabled", "true"),
+    ("tmux_persistence", "false"),
+    ("tmux_exclusive", "true"),
+    ("native_tab_persistence", "true"),
+    ("native_layout_autosave", "true"),
+    ("native_buffer_persistence", "true"),
+    ("show_debug_overlay", "true"),
+    ("simple_mode", "true"),
+    ("onboarding_complete", "false"),
+    ("tmux_binary", "/usr/bin/tmux"),
+    ("tmux_command_prefix", "ssh host"),
+    ("tmux_show_active_pane_border", "true"),
+    ("working_dir", "/tmp"),
+    ("working_dir_fallback", "home"),
+    ("default_working_dir", "home"),
+    ("warn_on_quit", "true"),
+    ("warn_on_quit_with_running_process", "false"),
+    ("tab_title_priority", "manual, shell"),
+    ("tab_title_mode", "static"),
+    ("tab_title_fallback", "T"),
+    ("tab_title_explicit_prefix", "x:"),
+    ("tab_title_shell_integration", "false"),
+    ("tab_title_prompt_format", "{cwd} $"),
+    ("tab_title_command_format", "> {command}"),
+    ("tab_close_visibility", "always"),
+    ("tab_width_mode", "stable"),
+    ("tab_bar_position", "top"),
+    ("tab_style", "custom"),
+    ("tab_switch_modifier_hints", "false"),
+    ("auto_hide_tabbar", "true"),
+    ("sidebar_enabled", "true"),
+    ("sidebar_width", "300"),
+    ("show_termy_in_titlebar", "false"),
+    ("windows_shell", "cmd"),
+    ("shell", "/bin/fish"),
+    ("term", "xterm-ghostty"),
+    ("colorterm", "24bit"),
+    ("term_program", "termy"),
+    ("macos_option_as_alt", "false"),
+    ("window_width", "1000"),
+    ("window_height", "700"),
+    ("inspector_height", "300"),
+    ("font_family", "Menlo"),
+    ("ui_font_family", "Menlo"),
+    ("font_size", "12"),
+    ("line_height", "1.2"),
+    ("cursor_style", "block"),
+    ("cursor_blink", "false"),
+    ("background_opacity", "0.5"),
+    ("background_opacity_cells", "true"),
+    ("background_blur", "true"),
+    ("padding_x", "4"),
+    ("padding_y", "4"),
+    ("mouse_scroll_multiplier", "2"),
+    ("scrollbar_visibility", "always"),
+    ("scrollbar_style", "theme"),
+    ("scrollback_history", "2000"),
+    ("scrollback", "2000"),
+    ("inactive_tab_scrollback", "100"),
+    ("pane_focus_effect", "cinematic"),
+    ("pane_focus_strength", "1.2"),
+    ("copy_on_select", "true"),
+    ("copy_on_select_toast", "false"),
+    ("clipboard_read", "deny"),
+    ("command_palette_show_keybinds", "false"),
+    ("shell_integration_enabled", "true"),
+    ("progress_indicator_enabled", "false"),
+    ("keybind", "ctrl-shift-x=copy"),
+]
+
+/// Every key of the old schema is recognised: none is reported unknown.
+test "every old key maps somewhere" {
+    for (key, value) in OLD_KEYS {
+        let toml = migrate("$key = $value\n", "config.txt")
+        if toml.contains("Not carried over") { assert key == "is carried over" }
+        let _ = load(toml)?
+    }
+    let colors = "[colors]\nforeground = #000000\nbackground = #000000\ncursor = #000000\n"
+    for name in [
+        "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+    ] {
+        colors.push("$name = #010203\nbright_$name = #010203\n")
+    }
+    let toml = migrate(colors, "config.txt")
+    let config = load(toml)?
+    for c in config.theme.palette { assert c == engine.terminal.Rgb.new(1, 2, 3) }
+}
+
+test "old triggers become chords" {
+    let secondary = if std.os.macos() { "super" } else { "ctrl" }
+    assert chord("secondary-shift-d") == .Some("$secondary+shift+d")
+    assert chord("cmd-=") == .Some("super+=")
+    assert chord("ctrl--") == .Some("ctrl+-")
+    assert chord("Command-Shift-T") == .Some("super+shift+t")
+    assert chord("Shift-Alt-Control-PageUp") == .Some("ctrl+alt+shift+page_up")
+    assert chord("meta-+") == .Some("super+plus")
+    assert chord("f5") == .Some("f5")
+    assert chord("ctrl-k ctrl-c") is .None
+    assert chord("fn-f1") is .None
+    assert chord("ctrl-nosuchkey") is .None
+}
+
+test "old pane tab and find actions keep their binds" {
+    for action in [
+        "focus_pane_next",
+        "focus_pane_previous",
+        "focus_pane_3",
+        "rename_tab",
+        "toggle_tab_bar_visibility",
+        "select_all",
+        "search_next",
+        "toggle_search_regex",
+        "close_search",
+    ] {
+        let toml = migrate("keybind = ctrl-shift-y=$action\n", "config.txt")
+        assert toml.contains("\"ctrl+shift+y\" = \"$action\"")
+        let _ = load(toml)?
+    }
+}
+
+test "migrate file writes once and keeps the old file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("termy-migrate")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let old = engine.config.join(dir.path(), "config.txt")
+        let new = engine.config.join(dir.path(), "sub/config.toml")
+        assert !migrate_file(old, new)?
+        std.sys.write_text(old, "font_size = 18\n")?
+        assert migrate_file(old, new)?
+        assert std.sys.Fs.read_text(old)? == "font_size = 18\n"
+        let (config, warnings) = engine.config.Config.from_path(new)?
+        assert warnings.is_empty()
+        assert config.font.size == 18.0
+        std.sys.write_text(new, "# mine\n")?
+        // An existing config.toml is never replaced.
+        assert !migrate_file(old, new)?
+        assert std.sys.Fs.read_text(new)? == "# mine\n"
+    }
+}
+
+test "a migrated file follows a symlink and is readable like any other" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("termy-migrate-link")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let old = engine.config.join(dir.path(), "config.txt")
+        let new = engine.config.join(dir.path(), "termy/config.toml")
+        let target = engine.config.join(dir.path(), "dotfiles.toml")
+        std.sys.write_text(old, "font_size = 18\n")?
+        std.sys.Fs.make_dir_all(engine.config.join(dir.path(), "termy"))?
+        std.sys.Fs.symlink(target, new)?
+        assert migrate_file(old, new)?
+        let mode = std.sys.Fs.stat(target)?.mode
+        assert mode & 0o400 != 0 && mode & 0o111 == 0
+        assert !migrate_file(old, new)?
+    }
+}
+
+/// Writes the golden files when `TERMY_WRITE_GOLDEN` names the samples' directory; otherwise it
+/// does nothing (`#[ignore]` in Rust).
+test "write golden files" {
+    provide { std.sys.Host } {
+        let .Some(dir) = std.sys.Env.var("TERMY_WRITE_GOLDEN") else { return }
+        std.sys.write_text(engine.config.join(dir, "default_config.toml"), migrate(sample("default_config.txt")?, "config.txt"))?
+        let custom = migrate(sample("custom_config.txt")?, "~/.config/termy/config.txt")
+        std.sys.write_text(engine.config.join(dir, "custom_config.toml"), custom)?
+    }
+}
+

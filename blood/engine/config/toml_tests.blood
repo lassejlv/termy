@@ -1,0 +1,205 @@
+/// `config/toml_tests.rs`.
+namespace engine.config.toml
+
+/// The value at a dotted path.
+priv fn get(t: Table, path: str) -> Value fails { std.NotFound } {
+    let parts = path.split(".")
+    let table = t.clone()
+    for i in 0..parts.len() {
+        let .Some(item) = table.get(parts[i]) else { fail std.NotFound {} }
+        if i + 1 == parts.len() { return item.value.clone() }
+        let .Table(next) = item.value else { fail std.NotFound {} }
+        table = next.clone()
+    }
+    fail std.NotFound {}
+}
+
+priv fn err(src: str) -> ParseError {
+    match (try parse(src)) {
+        .Ok(_) => ParseError { pos: Pos { line: 0, col: 0 }, message: "parsed" },
+        .Err(e) => e,
+    }
+}
+
+priv fn parses(src: str) -> bool { (try parse(src)).is_ok() }
+
+priv fn s(v: str) -> Value { .String(v.clone()) }
+
+test "parses scalars" {
+    let t = parse(
+        r#"
+# comment
+a = "basic \"q\" \\ \t \n \u00e9 \U0001F600"  # trailing comment
+b = 'C:\literal\path'
+c = 42
+d = -17
+e = +1_000
+f = 0xdead_BEEF
+g = 0o755
+h = 0b1010
+i = 3.25
+j = -1e-3
+k = 6.02E+23
+l = true
+m = false
+n = inf
+o = -inf
+p = 0
+q = 1_0.5_0
+"#,
+    )?
+    assert get(t, "a")? == s("basic \"q\" \\ \t \n é 😀")
+    assert get(t, "b")? == s("C:\\literal\\path")
+    assert get(t, "c")? == Value.Integer(42)
+    assert get(t, "d")? == Value.Integer(-17)
+    assert get(t, "e")? == Value.Integer(1000)
+    assert get(t, "f")? == Value.Integer(0xdead_beef)
+    assert get(t, "g")? == Value.Integer(0o755)
+    assert get(t, "h")? == Value.Integer(10)
+    assert get(t, "i")? == Value.Float(3.25)
+    assert get(t, "j")? == Value.Float(-1e-3)
+    assert get(t, "k")? == Value.Float(6.02e23)
+    assert get(t, "l")? == Value.Boolean(true)
+    assert get(t, "m")? == Value.Boolean(false)
+    assert get(t, "n")? == Value.Float(std.f64.INFINITY)
+    assert get(t, "o")? == Value.Float(std.f64.NEG_INFINITY)
+    assert get(t, "p")? == Value.Integer(0)
+    assert get(t, "q")? == Value.Float(10.5)
+    assert get(parse("x = nan")?, "x")? is .Float(f) && std.f64.is_nan(f)
+}
+
+test "parses keys and tables" {
+    let t = parse(
+        "top = 1\n\"quoted key\" = 2\n'lit' = 3\na.b . c = 4\n\n[font]\nsize = 14\n[window.padding]\nx = 1\n[ \"q\" . r ]\ny = 2\r\n",
+    )?
+    assert get(t, "top")? == Value.Integer(1)
+    assert get(t, "quoted key")? == Value.Integer(2)
+    assert get(t, "lit")? == Value.Integer(3)
+    assert get(t, "a.b.c")? == Value.Integer(4)
+    assert get(t, "font.size")? == Value.Integer(14)
+    assert get(t, "window.padding.x")? == Value.Integer(1)
+    assert get(t, "q.r.y")? == Value.Integer(2)
+    assert [e.0.clone() for e in t.entries] == ["top", "quoted key", "lit", "a", "font", "window", "q"]
+}
+
+test "parses arrays and inline tables" {
+    let t = parse(
+        "a = [1, 2, 3]\nb = [\n  \"x\", # first\n  'y',\n\n]\nc = []\nd = [[1], [\"mixed\", 2.5]]\ne = { x = 12, y.z = 10 }\nf = {}\ng = [{ k = true }]\n",
+    )?
+    assert get(t, "a")? is .Array(a) && [i.value.clone() for i in a] == [Value.Integer(1), Value.Integer(2), Value.Integer(3)]
+    let .Array(b) = get(t, "b")? else { assert false; return }
+    assert [i.value.clone() for i in b] == [s("x"), s("y")]
+    assert b[1].pos == Pos { line: 4, col: 3 }
+    assert get(t, "c")? == Value.Array([])
+    let .Array(d) = get(t, "d")? else { assert false; return }
+    assert d.len() == 2
+    assert get(t, "e.x")? == Value.Integer(12)
+    assert get(t, "e.y.z")? == Value.Integer(10)
+    assert get(t, "f")? is .Table(f) && f.entries.is_empty()
+    let .Array(g) = get(t, "g")? else { assert false; return }
+    assert g[0].value is .Table(k) && k.get("k") is .Some(_)
+}
+
+test "records positions" {
+    let t = parse("\n[font]\n  size =   14\n")?
+    let .Table(font) = get(t, "font")? else { assert false; return }
+    assert font.entries[0].1 == Pos { line: 3, col: 3 }
+    assert font.entries[0].2.pos == Pos { line: 3, col: 12 }
+}
+
+test "reports errors with line and column" {
+    let cases = [
+        ("a = ", 1u32, 5u32, "expected a value"),
+        ("a = 1\nb = \"open", 2, 10, "unterminated string"),
+        ("a = 'open\nb = 1", 1, 10, "unterminated string"),
+        ("a = 1 2", 1, 7, "expected end of line"),
+        ("a = 1\na = 2", 2, 1, "duplicate key `a`"),
+        ("[t]\n[t]", 2, 1, "defined twice"),
+        ("a = 1\n[a]", 2, 2, "already defined as a value"),
+        ("a = 1\na.b = 2", 2, 1, "already defined as a value"),
+        ("t = { x = 1 }\n[t]", 2, 2, "already defined as a value"),
+        ("t = { x = 1 }\nt.y = 2", 2, 1, "already defined as a value"),
+        ("[[t]]", 1, 2, "arrays of tables"),
+        ("a = \"\"\"x\"\"\"", 1, 5, "multi-line strings"),
+        ("a = '''x'''", 1, 5, "multi-line strings"),
+        ("a = 1979-05-27", 1, 5, "dates"),
+        ("a = 07:32:00", 1, 5, "dates"),
+        ("a = 1__0", 1, 5, "invalid number"),
+        ("a = _1", 1, 5, "expected a value"),
+        ("a = 1_", 1, 5, "invalid number"),
+        ("a = 01", 1, 5, "invalid number"),
+        ("a = 1.", 1, 5, "invalid number"),
+        ("a = .5", 1, 5, "expected a value"),
+        ("a = 0xg", 1, 5, "invalid number"),
+        ("a = -0x1", 1, 5, "invalid number"),
+        ("a = 99999999999999999999", 1, 5, "invalid number"),
+        ("a = \"\\q\"", 1, 8, "invalid escape"),
+        ("a = \"\\u12\"", 1, 8, "hex digits"),
+        ("a = \"\\uD800\"", 1, 8, "not a unicode scalar"),
+        ("a = [1, 2", 1, 10, "expected `]`"),
+        ("a = [1 2]", 1, 8, "expected `]`"),
+        ("a = { x = 1 y = 2 }", 1, 13, "expected `}`"),
+        ("= 1", 1, 1, "expected a key"),
+        ("a 1", 1, 3, "expected `=`"),
+        ("a = tru", 1, 5, "expected a value"),
+        ("a = \"x\u{1}\"", 1, 7, "control character"),
+        ("# \u{7f}", 1, 3, "control character in comment"),
+        ("é = 1", 1, 1, "expected a key"),
+        ("x = 'é' é", 1, 9, "expected end of line"),
+    ]
+    for (src, line, col, message) in cases {
+        let e = err(src)
+        assert e.message.contains(message)
+        assert e.pos == Pos { line, col }
+    }
+}
+
+test "deep nesting is an error not a stack overflow" {
+    let deep: u64 = 1_000_000
+    let dotted = "a${std.text.repeat(".a", deep - 1)}"
+    let sources: Vec<str> = [
+        "a = ${std.text.repeat("[", deep)}",
+        "a = ${std.text.repeat("{ b = ", deep)}",
+        "a = [${std.text.repeat("{ b = [", deep)}",
+        "$dotted = 1",
+        "[$dotted]\nx = 1",
+        "a = { $dotted = 1 }",
+    ]
+    for src in sources { assert err(src).message == "nested too deeply" }
+    assert parses(nested(MAX_DEPTH)) && !parses(nested(MAX_DEPTH + 1))
+    assert parses(dotted_key(MAX_DEPTH)) && !parses(dotted_key(MAX_DEPTH + 1))
+}
+
+priv fn nested(levels: u64) -> str { "a = ${std.text.repeat("[", levels)}1${std.text.repeat("]", levels)}" }
+
+priv fn dotted_key(n: u64) -> str { "k${std.text.repeat(".k", n - 1)} = 1" }
+
+/// Best of five, so a busy machine doesn't decide it.
+priv fn fastest(n: u64) -> u64 fails { ParseError, std.NotFound } {
+    let line = "a = [\"\u{e9}\"${std.text.repeat(",\"\u{e9}\"", n - 1)}] # \u{e9}"
+    let best = std.u64.MAX
+    for _ in 0..5u64 {
+        let start = engine.time.Instant.now()
+        let table = parse(line)?
+        let took = engine.time.Instant.now().since(start)
+        let .Array(items) = get(table, "a")? else { fail std.NotFound {} }
+        if items[n - 1].pos.col.to_u64() != 6 + 4 * (n - 1) { fail std.NotFound {} }
+        best = std.num.min(best, took)
+    }
+    best
+}
+
+priv fn many_keys(prefix: str, n: u64) -> str {
+    let out = ""
+    for i in 0..n { out.push("$prefix$i = 1\n") }
+    out
+}
+
+test "long lines and big tables parse in linear time" {
+    // Recounting the line for every position made this about 64 times slower.
+    assert fastest(80_000)? < fastest(10_000)? * 24
+    assert parses(many_keys("k", MAX_KEYS))
+    let e = err(many_keys("k", MAX_KEYS + 1))
+    assert (e.pos.line, e.message) == (1025u32, "more than 1024 keys in one table")
+    assert err(many_keys("t.k", MAX_KEYS + 1)).message.starts_with("more than")
+}

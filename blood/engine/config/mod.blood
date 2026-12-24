@@ -258,15 +258,19 @@ pub enum ConfigError {
 
 impl std.Show for ConfigError {
     fn show(x: Self, mut s: str) {
-        match x {
-            .Io(e) => s.push("cannot read config: ${io_text(e)}"),
-            .NotUtf8 => s.push("cannot read config: $NOT_UTF8"),
-            .Parse(e) => s.push("invalid config at $e"),
-        }
+        s.push(if x is .Parse(_) { "invalid config at " } else { "cannot read config: " })
+        s.push(x.cause())
     }
 }
 
-pub const NOT_UTF8: str = "stream did not contain valid UTF-8"
+/// The error without what it says about the config.
+pub fn ConfigError.cause(e: ConfigError) -> str {
+    match e {
+        .Io(io) => io_text(io),
+        .NotUtf8 => "stream did not contain valid UTF-8",
+        .Parse(p) => "$p",
+    }
+}
 
 /// An error as Rust's `io::Error` prints it. `std` folds EPERM into EACCES.
 pub fn io_text(e: std.sys.IoError) -> str {
@@ -287,12 +291,46 @@ pub fn io_text(e: std.sys.IoError) -> str {
     "${std.os.Errno { code }.message()} (os error $code)"
 }
 
+/// Loads [`Config.default_path`]. A missing file gives the defaults; an unreadable or
+/// invalid one gives the defaults plus a warning. When the file is missing but Termy's
+/// previous `config.txt` exists, it is first migrated into a new `config.toml` (the old
+/// file stays as it was), with a notice among the warnings.
+pub fn Config.load() -> (Config, Vec<ConfigWarning>) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = Config.default_path() else { return (std.Default.default(), []) }
+    let notices: Vec<ConfigWarning> = []
+    if engine.config.legacy.legacy_path() is .Some(old) {
+        match (try engine.config.legacy.migrate_file(old, path)) {
+            .Ok(true) => notices.push(ConfigWarning { pos: .None, message: "migrated $old to $path" }),
+            .Ok(false) => {}
+            .Err(e) => notices.push(ConfigWarning { pos: .None, message: "could not migrate $old: ${e.cause()}" }),
+        }
+    }
+    let (config, warnings) = Config.load_from(path)
+    for w in move warnings { notices.push(move w) }
+    (config, notices)
+}
+
+priv fn Config.load_from(path: str) -> (Config, Vec<ConfigWarning>) needs { std.sys.Fs } {
+    let loaded = try Config.from_path(path)
+    match move loaded {
+        .Ok(loaded) => loaded,
+        .Err(e) => {
+            if e is .Io(io) && io.kind is .NotFound { return (std.Default.default(), []) }
+            (std.Default.default(), [ConfigWarning { pos: .None, message: "$path: $e; using defaults" }])
+        }
+    }
+}
+
 pub fn Config.from_path(path: str) -> (Config, Vec<ConfigWarning>) needs { std.sys.Fs } fails { ConfigError } {
-    let src = std.sys.Fs.read_text(path) catch {
+    Config.from_toml_str(read_file(path)?)?
+}
+
+/// `fs::read_to_string`.
+pub fn read_file(path: str) -> str needs { std.sys.Fs } fails { ConfigError } {
+    std.sys.Fs.read_text(path) catch {
         std.sys.IoError { kind, path } => fail .Io(std.sys.io(kind, path)),
         std.Malformed { .. } => fail .NotUtf8,
     }
-    Config.from_toml_str(src)?
 }
 
 pub fn Config.from_toml_str(src: str) -> (Config, Vec<ConfigWarning>) fails { ConfigError } {
@@ -327,5 +365,11 @@ priv fn absolute(name: str) -> Option<str> needs { std.sys.Env } {
 /// `Path::join` for a relative second part.
 pub fn join(dir: str, name: str) -> str { if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" } }
 
-/// `Path::exists`: false when it cannot be told.
-pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+/// `Path::exists`, through symlinks: false when it cannot be told.
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { follow(path) is .Some(_) }
+
+/// `fs::metadata`: `std.sys.Fs.stat` and `exists` look at a symlink itself.
+pub fn follow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    stat
+}

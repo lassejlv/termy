@@ -355,6 +355,9 @@ A function that touches the system says so: `needs { std.os.Libc }` after the re
 - `Instant` is `engine.time.Instant`: `Instant.now()` needs no service. A `Duration` is a `u64` of nanoseconds.
 - `RandomState` has no counterpart without a service. Tables keyed by program output take a `std.crypto.SipKey` from their owner: `Interner.new(reserved, capacity, sip)`, `SecureMap.with_key(sip)`, `snapshot.Reader.new(.., sip)`. The terminal keeps the key in its options; `Session` and `ffi` draw it with `std.crypto.SipKey.random()?`, tests pass `engine.intern.fixed_key()`.
 - Environment, files, clock: `std.sys.Env`, `std.sys.Fs`, `std.sys.Clock`, all in `std.sys.Host`.
+- `std.sys.Fs` is not `std::fs`: `stat` and `exists` look at a symlink itself (`engine.config.exists` and `follow` go through it), and `write` creates files only their owner can read (`open_mode_os(path, .Truncate, 0o666)` for the usual mode).
+- An `io::Error` in a message: `engine.config.io_text(e)` gives Rust's text, `No such file or directory (os error 2)`.
+- `s.trim()` and `split_whitespace` know ASCII spaces only; `engine.config.trim` is `str::trim`.
 
 ## Threads and locks
 
@@ -510,6 +513,9 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 | `` `x?` returns the empty or error variant early `` in a test | `?` fails a test on a failure, not on `.None`: a small helper that asserts `is .Some(_)` |
 | `1 << i` is refused with `i: u64` | the count may only be narrower: `1u8 << i.to_u8()` |
 | `requires_violation in std.hot.hot_check` at run time | wrong thread (`box_new`), or the box is already open |
+| ``pattern bindings cannot be marked `mut` `` | a payload cannot be changed in its place: take it out with `std.mem.replace`, change it, put it back (`engine/config/toml.blood`, `descend`) |
+| `match try f() {` does not parse | `match (try f()) {`: `try {` starts a block |
+| a value printed as `3.0` or `1e21` | Rust's `Display` writes `3` and all the digits: `engine.config.toml.show_float`, `show_float32` |
 
 Add a row when you lose time to something new. One broken file stops every package, so run `blood check` before each push.
 

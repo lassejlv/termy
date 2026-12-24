@@ -1,0 +1,58 @@
+/// `config/pretty_tests.rs`.
+namespace engine.config.pretty
+
+priv fn prettify(src: str) -> str fails { engine.config.toml.ParseError } { engine.config.prettify(src)? }
+
+test "spacing quotes and blank lines become canonical" {
+    let src = "\n\n# Termy\n[ font ]\n\n\"family\"=\"Menlo\"\nsize   =14.0\n\n\n\n[window]\npadding={x=12,y  =  8}\n\n\n"
+    let want = "# Termy\n[font]\nfamily = \"Menlo\"\nsize = 14.0\n\n[window]\npadding = { x = 12, y = 8 }\n"
+    assert prettify(src)? == want
+}
+
+test "comments stay and trailing ones line up" {
+    let src = "[general]\nwarn_on_quit = false # ask\nshow_debug_overlay = false   # fps\n#   kept  as is\n[font] # the font\n"
+    let want = "[general]\nwarn_on_quit = false        # ask\nshow_debug_overlay = false  # fps\n\n#   kept  as is\n[font]  # the font\n"
+    assert prettify(src)? == want
+}
+
+test "a header follows one blank line with its comments" {
+    let src = "a = 1\n# about b\n[b]\nc = 2\n"
+    assert prettify(src)? == "a = 1\n\n# about b\n[b]\nc = 2\n"
+}
+
+test "arrays go on one line unless long or commented" {
+    let src = "[shell]\nargs=[ \"-l\" ,\"-i\", ]\n[theme]\npalette = [\n  \"#000000\", # black\n  \"#ff0000\"\n]\n"
+    let want = "[shell]\nargs = [\"-l\", \"-i\"]\n\n[theme]\npalette = [\n    \"#000000\",  # black\n    \"#ff0000\",\n]\n"
+    assert prettify(src)? == want
+    let long: Vec<str> = ["\"#${std.text.fmt_hex_u64(i, 6)}\"" for i in 0..16u64]
+    let out = prettify("palette = [${std.text.join(long, ",")}]\n")?
+    assert out.starts_with("palette = [\n    \"#000000\",\n")
+    assert out.ends_with("    \"#00000f\",\n]\n")
+}
+
+test "keys keep quotes they need and strings stay as written" {
+    let src = "[keybindings]\n\"ctrl+shift+c\" = 'copy'\n\"plain\" = \"a\\tb # not a comment\"\na . b = 0x1F\n"
+    let want =
+        "[keybindings]\n\"ctrl+shift+c\" = 'copy'\nplain = \"a\\tb # not a comment\"\na.b = 0x1F\n"
+    assert prettify(src)? == want
+}
+
+test "the result parses to the same config and is stable" {
+    provide { std.sys.Host } {
+        let example = engine.tests.common.fixture_text("src/config/legacy_samples/custom_config.toml")?
+        let once = prettify(example)?
+        assert prettify(once)? == once
+        let (a, _) = engine.config.Config.from_toml_str(example)?
+        let (b, _) = engine.config.Config.from_toml_str(once)?
+        assert a == b
+    }
+}
+
+test "a file that does not parse is refused" {
+    assert (try prettify("[font\nsize = 1\n")).is_err()
+    assert (try prettify("a = \"open\n")).is_err()
+}
+
+test "crlf becomes lf" {
+    assert prettify("a = 1\r\nb = 2\r\n")? == "a = 1\nb = 2\n"
+}

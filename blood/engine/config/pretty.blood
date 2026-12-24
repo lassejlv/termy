@@ -1,0 +1,342 @@
+/// `prettify_config`: the config file rewritten canonically formatted, comments kept.
+///
+/// Only layout changes, never meaning: keys lose needless quotes and spaces around dots,
+/// `key = value` gets one space each side of `=`, arrays and inline tables get canonical
+/// spacing (an array that fits on one line and holds no comments goes on one line, otherwise
+/// one element per line, indented four spaces, with trailing commas), a header loses inner
+/// spaces, trailing comments in a block of lines line up, runs of blank lines become one, each
+/// header (with the comments right above it) follows one blank line, and the file ends with one
+/// newline. Strings, numbers and comment text stay exactly as written, and entries keep their
+/// order. A file that doesn't parse is left alone.
+namespace engine.config
+
+/// `src` canonically formatted, or why it doesn't parse.
+pub fn prettify(src: str) -> str fails { engine.config.toml.ParseError } {
+    let _ = engine.config.toml.parse(src)?
+    engine.config.pretty.format(src.replace("\r\n", "\n"))
+}
+
+namespace engine.config.pretty
+
+/// The widest array printed on one line, in characters.
+const LINE: u64 = 100
+/// Code wider than this keeps its trailing comment two spaces away instead of lining it up.
+const ALIGN_MAX: u64 = 64
+
+pub fn format(src: str) -> str {
+    let p = Parser { tokens: lex(src) }
+    print(tidy(p.lines()))
+}
+
+@derive(Eq, Show)
+enum Tok {
+    /// A quoted string, quotes included.
+    Str(str),
+    /// A run of anything else that isn't space or punctuation: numbers, booleans, bare keys.
+    Word(str),
+    Punct(u8),
+    /// A comment from `#` to the end of the line, trailing spaces dropped.
+    Comment(str),
+    Newline,
+}
+
+priv fn is_punct(b: u8) -> bool { b == '[' || b == ']' || b == '{' || b == '}' || b == ',' || b == '=' }
+
+priv fn is_word(b: u8) -> bool {
+    !(is_punct(b) || b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '#' || b == '"' || b == '\'')
+}
+
+priv fn lex(src: str) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src.byte(i)
+        let end = i + 1
+        if b == '\n' {
+            out.push(.Newline)
+        } else if b == '#' {
+            while end < src.len() && src.byte(end) != '\n' { end += 1 }
+            out.push(.Comment(engine.config.trim(src[i..end])))
+        } else if b == '"' || b == '\'' {
+            while end < src.len() && src.byte(end) != b && src.byte(end) != '\n' {
+                end += if b == '"' && src.byte(end) == '\\' { 2 } else { 1 }
+            }
+            end = std.num.min(end + 1, src.len())
+            out.push(.Str(src[i..end].clone()))
+        } else if is_punct(b) {
+            out.push(.Punct(b))
+        } else if is_word(b) {
+            while end < src.len() && is_word(src.byte(end)) { end += 1 }
+            out.push(.Word(src[i..end].clone()))
+        }
+        i = end
+    }
+    out
+}
+
+/// A value as it will be printed.
+enum Val { Atom(str), Array(Vec<Elem>), Table(Vec<(str, Val)>) }
+
+enum Elem { Value(Val, Option<str>), Comment(str) }
+
+enum Line { Blank, Comment(str), Header(str, Option<str>), Pair(str, Val, Option<str>) }
+
+struct Parser { tokens: Vec<Tok>, at: u64 = 0 }
+
+priv fn Parser.peek(p: Parser) -> Option<view Tok> { p.tokens.get_view(p.at) }
+
+priv fn Parser.next(mut p: Parser) -> Option<Tok> {
+    let t = p.tokens.get_cloned(p.at)
+    p.at += 1
+    t
+}
+
+/// Steps over the punctuation `c`, if it is next.
+priv fn Parser.eat(mut p: Parser, c: u8) -> bool {
+    let found = p.peek() is .Some(.Punct(b)) && b == c
+    if found { p.at += 1 }
+    found
+}
+
+/// Each statement eats the newline that ends it, so a newline met at the start of one is
+/// a blank line.
+priv fn Parser.lines(mut p: Parser) -> Vec<Line> {
+    let lines: Vec<Line> = []
+    while p.next() is .Some(tok) {
+        match tok {
+            .Newline => {
+                lines.push(.Blank)
+                continue
+            }
+            .Comment(c) => lines.push(.Comment(c.clone())),
+            .Punct('[') => {
+                let name = p.key_until(']', "")
+                let comment = p.trailing_comment()
+                lines.push(.Header(name, comment))
+            }
+            _ => {
+                let first = ""
+                push_key_part(mut first, tok)
+                let key = p.key_until('=', first)
+                let value = p.value()
+                let comment = p.trailing_comment()
+                lines.push(.Pair(key, move value, comment))
+            }
+        }
+        if p.peek() is .Some(.Newline) { p.at += 1 }
+    }
+    lines
+}
+
+/// The key parts up to `end`, after `first`.
+priv fn Parser.key_until(mut p: Parser, end: u8, first: str) -> str {
+    let key = first.clone()
+    while !p.eat(end) {
+        let .Some(t) = p.next() else { break }
+        push_key_part(mut key, t)
+    }
+    key
+}
+
+priv fn Parser.trailing_comment(mut p: Parser) -> Option<str> {
+    let comment: Option<str> = if p.peek() is .Some(.Comment(c)) { .Some(c.clone()) } else { .None }
+    if comment is .Some(_) { p.at += 1 }
+    comment
+}
+
+priv fn Parser.value(mut p: Parser) -> Val {
+    let .Some(tok) = p.next() else { return .Atom("") }
+    match tok {
+        .Punct('[') => .Array(p.elems()),
+        .Punct('{') => .Table(p.pairs()),
+        .Str(s) => .Atom(s.clone()),
+        .Word(s) => .Atom(s.clone()),
+        _ => .Atom(""),
+    }
+}
+
+/// An array after its `[`.
+priv fn Parser.elems(mut p: Parser) -> Vec<Elem> {
+    let elems: Vec<Elem> = []
+    while p.at < p.tokens.len() && !p.eat(']') {
+        if p.trailing_comment() is .Some(c) {
+            elems.push(.Comment(c))
+            continue
+        }
+        if p.peek() is .Some(.Newline) {
+            p.at += 1
+            continue
+        }
+        if p.eat(',') { continue }
+        let v = p.value()
+        let _ = p.eat(',')
+        let comment = p.trailing_comment()
+        elems.push(.Value(move v, comment))
+    }
+    elems
+}
+
+/// An inline table after its `{`.
+priv fn Parser.pairs(mut p: Parser) -> Vec<(str, Val)> {
+    let pairs: Vec<(str, Val)> = []
+    let key = ""
+    while !p.eat('}') {
+        if p.eat('=') {
+            let v = p.value()
+            pairs.push((std.mem.take(mut key), move v))
+            continue
+        }
+        if p.eat(',') { continue }
+        let .Some(t) = p.next() else { break }
+        push_key_part(mut key, t)
+    }
+    pairs
+}
+
+/// Adds a token of a key or header to `key`: a quoted part loses its quotes when it could be a
+/// bare key; spaces around dots are already gone.
+priv fn push_key_part(mut key: str, tok: Tok) {
+    match tok {
+        .Str(s) => {
+            let bare = s.len() > 2
+            for i in 1..std.num.max(s.len(), 2) - 1 { if !engine.config.toml.is_bare(s.byte(i)) { bare = false } }
+            key.push(if bare { s[1..s.len() - 1].clone() } else { s.clone() })
+        }
+        .Word(s) => key.push(s),
+        .Punct(c) => std.text.push_scalar(mut key, c.to_u32()),
+        .Comment(_) | .Newline => {}
+    }
+}
+
+/// The value on one line, if it can be: no comments inside.
+priv fn inline(v: Val) -> Option<str> {
+    match v {
+        .Atom(a) => .Some(a.clone()),
+        .Array(elems) => {
+            let parts: Vec<str> = []
+            for e in elems {
+                let .Value(v, .None) = e else { return .None }
+                let .Some(part) = inline(v) else { return .None }
+                parts.push(part)
+            }
+            .Some("[${std.text.join(parts, ", ")}]")
+        }
+        .Table(pairs) => {
+            if pairs.is_empty() { return .Some("{}") }
+            let parts: Vec<str> = []
+            for (k, v) in pairs {
+                let .Some(part) = inline(v) else { return .None }
+                parts.push("$k = $part")
+            }
+            .Some("{ ${std.text.join(parts, ", ")} }")
+        }
+    }
+}
+
+/// The value as printed `lead` characters into a line indented `indent` spaces; an array too
+/// long for one line, or with comments in it, takes a line per element and ends on its own.
+priv fn value(v: Val, indent: u64, lead: u64) -> str {
+    let one = inline(v)
+    let .Array(elems) = v else { return one ?? "" }
+    if one is .Some(line) && indent + lead + line.len() <= LINE { return line.clone() }
+    let pad = std.text.repeat(" ", indent + 4)
+    let out = "[\n"
+    for e in elems {
+        out.push(pad)
+        match e {
+            .Comment(c) => out.push(c),
+            .Value(v, comment) => {
+                out.push(value(v, indent + 4, 0))
+                out.push(",")
+                if comment is .Some(c) { out.push("  $c") }
+            }
+        }
+        out.push("\n")
+    }
+    out.push(std.text.repeat(" ", indent))
+    out.push("]")
+    out
+}
+
+/// Blank lines: none at the ends, never two in a row, one before each header and the comments
+/// right above it, none right after a header.
+priv fn tidy(move lines: Vec<Line>) -> Vec<Line> {
+    // Whether a line is a header or only comments stand between it and one.
+    let opens: Vec<bool> = Vec.filled(lines.len(), false)
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        opens[i] = lines[i] is .Header(_, _) || lines[i] is .Comment(_) && i + 1 < lines.len() && opens[i + 1]
+    }
+    let tidy: Vec<Line> = []
+    let at: u64 = 0
+    for line in move lines {
+        let opens_header = opens[at]
+        at += 1
+        let n = tidy.len()
+        if line is .Blank {
+            if n > 0 && !(tidy[n - 1] is .Blank | .Header(_, _)) { tidy.push(.Blank) }
+            continue
+        }
+        if opens_header && n > 0 && !(tidy[n - 1] is .Blank | .Comment(_)) { tidy.push(.Blank) }
+        tidy.push(move line)
+    }
+    while !tidy.is_empty() && tidy[tidy.len() - 1] is .Blank { let _ = tidy.try_pop() }
+    tidy
+}
+
+priv fn print(lines: [Line]) -> str {
+    let codes: Vec<str> = [code(l) for l in lines]
+    let out = ""
+    let i: u64 = 0
+    while i < lines.len() {
+        if !is_code(lines[i]) {
+            out.push("${codes[i]}\n")
+            i += 1
+            continue
+        }
+        // A block of code lines with nothing between them lines its trailing comments up.
+        let start = i
+        let align: u64 = 0
+        while i < lines.len() && is_code(lines[i]) {
+            let w = last_line_width(codes[i])
+            if comment_of(lines[i]) is .Some(_) && w <= ALIGN_MAX { align = std.num.max(align, w + 2) }
+            i += 1
+        }
+        for j in start..i {
+            out.push(codes[j])
+            if comment_of(lines[j]) is .Some(c) {
+                let w = last_line_width(codes[j])
+                let col = if w <= ALIGN_MAX { align } else { w + 2 }
+                out.push(std.text.repeat(" ", col - w))
+                out.push(c)
+            }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn code(line: Line) -> str {
+    match line {
+        .Blank => "",
+        .Comment(c) => c.clone(),
+        .Header(name, _) => "[$name]",
+        .Pair(key, v, _) => "$key = ${value(v, 0, key.len() + 3)}",
+    }
+}
+
+priv fn is_code(line: Line) -> bool { line is .Pair(_, _, _) | .Header(_, _) }
+
+priv fn comment_of(line: Line) -> Option<str> {
+    match line {
+        .Header(_, c) => c.clone(),
+        .Pair(_, _, c) => c.clone(),
+        _ => .None,
+    }
+}
+
+priv fn last_line_width(code: str) -> u64 {
+    let from = (try code.rfind("\n")).ok()
+    if from is .Some(n) { std.text.char_count(code[n + 1..]) } else { std.text.char_count(code) }
+}

@@ -1,0 +1,608 @@
+/// Migration from Termy's previous config: `config.txt` beside `config.toml`, flat
+/// `key = value` lines with `[colors]`, repeatable `keybind = trigger=action` and
+/// `task.<name>.<field>` keys. [`migrate`] turns one into an equivalent `config.toml`: every old
+/// key maps to its new place, keys whose features don't exist yet are kept as comments, and
+/// anything it cannot carry over is listed in the file's header.
+namespace engine.config.legacy
+
+/// `config.txt` where Termy's previous version kept it: `$XDG_CONFIG_HOME/termy` or
+/// `~/.config/termy`.
+pub fn legacy_path() -> Option<str> needs { std.sys.Env } {
+    if set_var("XDG_CONFIG_HOME") is .Some(dir) { return .Some(engine.config.join(dir, "termy/config.txt")) }
+    if set_var("HOME") is .Some(home) { return .Some(engine.config.join(home, ".config/termy/config.txt")) }
+    .None
+}
+
+priv fn set_var(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(name) else { return .None }
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+/// Writes `config.toml` at `new` from the old config at `old`, unless `new` exists. Returns
+/// whether it wrote one.
+pub fn migrate_file(old: str, new: str) -> bool needs { std.sys.Fs } fails { engine.config.ConfigError } {
+    if engine.config.exists(new) || !is_file(old) { return false }
+    let toml = migrate(engine.config.read_file(old)?, old)
+    write_new(new, toml) catch { std.sys.IoError { kind, path } => fail .Io(std.sys.io(kind, path)) }
+    true
+}
+
+/// `std` creates files only their owner can read; this one gets the usual mode, less the umask.
+priv fn write_new(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)).ok() is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+}
+
+/// `Path::is_file`, through symlinks.
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { engine.config.follow(path) is .Some(s) && s.kind is .File }
+
+/// Where a value goes: a section, the new key and how to write the value.
+@derive(Copy, Eq)
+enum Kind {
+    Bool,
+    Number,
+    String,
+    /// A string that `none`, `unset`, `default` or `auto` leaves out.
+    OptionalString,
+    /// A string in lowercase. The next two knew more spellings in the old config: [`renamed`].
+    Enum,
+    Cursor,
+    Access,
+}
+
+/// Old keys that map one to one: old key, section, new key, kind, supported.
+const SIMPLE: [(str, str, str, Kind, bool); 61] = [
+    ("app_icon", "general", "app_icon", .String, false),
+    ("auto_update", "general", "auto_update", .Bool, true),
+    ("multiplexer_enabled", "general", "multiplexer_enabled", .Bool, false),
+    ("tmux_enabled", "general", "tmux_enabled", .Bool, false),
+    ("tmux_persistence", "general", "tmux_persistence", .Bool, false),
+    ("tmux_exclusive", "general", "tmux_exclusive", .Bool, false),
+    ("native_tab_persistence", "general", "native_tab_persistence", .Bool, false),
+    ("native_layout_autosave", "general", "native_layout_autosave", .Bool, false),
+    ("native_buffer_persistence", "general", "native_buffer_persistence", .Bool, false),
+    ("onboarding_complete", "general", "onboarding_complete", .Bool, false),
+    ("tmux_binary", "general", "tmux_binary", .String, false),
+    ("tmux_command_prefix", "general", "tmux_command_prefix", .OptionalString, false),
+    ("tmux_show_active_pane_border", "general", "tmux_show_active_pane_border", .Bool, false),
+    ("command_palette_show_keybinds", "general", "command_palette_show_keybinds", .Bool, false),
+    ("inspector_height", "general", "inspector_height", .Number, false),
+    ("show_debug_overlay", "general", "show_debug_overlay", .Bool, true),
+    ("warn_on_quit", "general", "warn_on_quit", .Bool, true),
+    ("warn_on_quit_with_running_process", "general", "warn_on_quit_with_running_process", .Bool, true),
+    ("font_family", "font", "family", .String, true),
+    ("ui_font_family", "font", "ui_family", .String, true),
+    ("font_size", "font", "size", .Number, true),
+    ("line_height", "font", "line_height", .Number, true),
+    ("chrome_contrast", "window", "chrome_contrast", .Bool, true),
+    ("show_termy_in_titlebar", "window", "show_termy_in_titlebar", .Bool, true),
+    ("window_width", "window", "width", .Number, true),
+    ("window_height", "window", "height", .Number, true),
+    ("background_opacity", "window", "opacity", .Number, true),
+    ("background_opacity_cells", "window", "opacity_cells", .Bool, true),
+    ("background_blur", "window", "blur", .Bool, true),
+    ("scrollbar_visibility", "window", "scrollbar_visibility", .Enum, true),
+    ("scrollbar_style", "window", "scrollbar_style", .Enum, true),
+    ("progress_indicator_enabled", "window", "progress_indicator", .Bool, true),
+    ("cursor_style", "cursor", "style", .Cursor, true),
+    ("cursor_blink", "cursor", "blink", .Bool, true),
+    ("scrollback_history", "scrollback", "lines", .Number, true),
+    ("scrollback", "scrollback", "lines", .Number, true),
+    ("copy_on_select", "selection", "copy_on_select", .Bool, true),
+    ("copy_on_select_toast", "selection", "copy_on_select_toast", .Bool, true),
+    ("mouse_scroll_multiplier", "mouse", "scroll_multiplier", .Number, true),
+    ("shell", "shell", "program", .OptionalString, true),
+    ("working_dir", "shell", "working_dir", .OptionalString, true),
+    ("working_dir_fallback", "shell", "working_dir_fallback", .Enum, true),
+    ("default_working_dir", "shell", "working_dir_fallback", .Enum, true),
+    ("windows_shell", "shell", "windows_shell", .Enum, true),
+    ("term", "shell", "term", .String, true),
+    ("colorterm", "shell", "colorterm", .String, true),
+    ("term_program", "shell", "term_program", .Enum, true),
+    ("clipboard_read", "clipboard", "read", .Access, true),
+    ("tab_title_mode", "tabs", "tab_title_mode", .Enum, true),
+    ("tab_title_fallback", "tabs", "tab_title_fallback", .String, true),
+    ("tab_title_explicit_prefix", "tabs", "tab_title_explicit_prefix", .String, true),
+    ("tab_title_shell_integration", "tabs", "tab_title_shell_integration", .Bool, true),
+    ("tab_title_prompt_format", "tabs", "tab_title_prompt_format", .String, true),
+    ("tab_title_command_format", "tabs", "tab_title_command_format", .String, true),
+    ("tab_close_visibility", "tabs", "tab_close_visibility", .Enum, true),
+    ("tab_width_mode", "tabs", "tab_width_mode", .Enum, true),
+    ("tab_bar_position", "tabs", "tab_bar_position", .Enum, true),
+    ("tab_style", "tabs", "tab_style", .Enum, true),
+    ("tab_switch_modifier_hints", "tabs", "tab_switch_modifier_hints", .Bool, true),
+    ("sidebar_enabled", "tabs", "sidebar_enabled", .Bool, true),
+    ("sidebar_width", "tabs", "sidebar_width", .Number, true),
+]
+
+/// An old spelling of a value as the new config spells it, the rest as is.
+priv fn renamed(kind: Kind, value: str) -> str {
+    match kind {
+        .Cursor => match value {
+            "line" | "beam" | "ibeam" => "bar",
+            "box" => "block",
+            _ => value.clone(),
+        },
+        .Access => match value {
+            "true" => "allow",
+            "false" => "deny",
+            _ => value.clone(),
+        },
+        _ => value.clone(),
+    }
+}
+
+/// Keys the old config ignored itself.
+const REMOVED: [str; 4] = [
+    "browser_tabs_enabled",
+    "notifications_enabled",
+    "notification_min_duration",
+    "notify_only_unfocused",
+]
+
+/// Old action names (dashes or underscores) and the new ones.
+const ACTIONS: [(str, str); 58] = [
+    ("new_tab", "new_tab"),
+    ("new_window", "new_window"),
+    ("close_tab", "close_tab"),
+    ("close_pane_or_tab", "close_pane"),
+    ("close_pane", "close_pane"),
+    ("move_tab_left", "move_tab_left"),
+    ("move_tab_right", "move_tab_right"),
+    ("switch_tab_left", "prev_tab"),
+    ("switch_tab_right", "next_tab"),
+    ("cycle_tabs", "next_tab"),
+    ("split_pane_vertical", "split_right"),
+    ("split_pane_horizontal", "split_down"),
+    ("focus_pane_left", "focus_pane_left"),
+    ("focus_pane_right", "focus_pane_right"),
+    ("focus_pane_up", "focus_pane_up"),
+    ("focus_pane_down", "focus_pane_down"),
+    ("focus_pane_next", "focus_pane_next"),
+    ("focus_pane_previous", "focus_pane_previous"),
+    ("focus_pane_1", "focus_pane_1"),
+    ("focus_pane_2", "focus_pane_2"),
+    ("focus_pane_3", "focus_pane_3"),
+    ("focus_pane_4", "focus_pane_4"),
+    ("focus_pane_5", "focus_pane_5"),
+    ("focus_pane_6", "focus_pane_6"),
+    ("focus_pane_7", "focus_pane_7"),
+    ("focus_pane_8", "focus_pane_8"),
+    ("focus_pane_9", "focus_pane_9"),
+    ("resize_pane_left", "resize_pane_left"),
+    ("resize_pane_right", "resize_pane_right"),
+    ("resize_pane_up", "resize_pane_up"),
+    ("resize_pane_down", "resize_pane_down"),
+    ("toggle_pane_zoom", "zoom_pane"),
+    ("zoom_in", "font_size_up"),
+    ("zoom_out", "font_size_down"),
+    ("zoom_reset", "font_size_reset"),
+    ("open_search", "search"),
+    ("open_config", "open_config"),
+    ("open_settings", "open_config"),
+    ("copy", "copy"),
+    ("paste", "paste"),
+    ("clear_screen", "clear_screen"),
+    ("select_all", "select_all"),
+    ("search_next", "search_next"),
+    ("search_previous", "search_previous"),
+    ("toggle_search_case_sensitive", "toggle_search_case_sensitive"),
+    ("toggle_search_regex", "toggle_search_regex"),
+    ("close_search", "close_search"),
+    ("rename_tab", "rename_tab"),
+    ("toggle_tab_bar_visibility", "toggle_tab_bar_visibility"),
+    ("quit", "quit"),
+    ("minimize_window", "minimize_window"),
+    ("restart_app", "restart_app"),
+    ("switch_theme", "switch_theme"),
+    ("prettify_config", "prettify_config"),
+    ("app_info", "app_info"),
+    ("check_for_updates", "check_for_updates"),
+    ("view_release_notes", "view_release_notes"),
+    ("browse_release_notes", "browse_release_notes"),
+]
+
+const SECTIONS: [str; 13] = [
+    "general", "theme", "font", "window", "cursor", "keyboard", "scrollback", "selection", "mouse", "shell",
+    "clipboard", "tabs", "keybindings",
+]
+
+const COLORS: [str; 16] = [
+    "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+    "bright_black", "bright_red", "bright_green", "bright_yellow", "bright_blue", "bright_magenta", "bright_cyan",
+    "bright_white",
+]
+
+/// The new config being written: sections in order, each with its lines.
+struct Out { sections: Vec<(str, Vec<str>)>, notes: Vec<str> = [] }
+
+priv fn Out.line(mut out: Out, section: str, move line: str) {
+    for i in 0..out.sections.len() {
+        if out.sections[i].0 == section {
+            out.sections[i].1.push(move line)
+            return
+        }
+    }
+    out.sections.push((section.clone(), [move line]))
+}
+
+priv fn Out.set(mut out: Out, section: str, key: str, value: str, supported: bool) {
+    out.line(section, if supported { "$key = $value" } else { "# not supported yet: $key = $value" })
+}
+
+/// Values that several old keys share, written once every line is read.
+@derive(Default)
+struct Seen {
+    theme: Option<str> = .None,
+    /// `theme_mode`: follow the system.
+    system: bool = false,
+    theme_light: Option<str> = .None,
+    theme_dark: Option<str> = .None,
+    padding_x: Option<f64> = .None,
+    padding_y: Option<f64> = .None,
+    pane_focus_effect: Option<str> = .None,
+    pane_focus_strength: Option<f64> = .None,
+    /// Each `keybind` and the line it is on.
+    keybinds: Vec<(str, str)> = [],
+    /// Name, field and value.
+    tasks: Vec<(str, str, str)> = [],
+}
+
+/// The `config.toml` equivalent of an old `config.txt` (`source` names it in the header).
+pub fn migrate(old: str, source: str) -> str {
+    let out = Out { sections: [(s.clone(), []) for s in SECTIONS] }
+    let seen = Seen {}
+    let in_colors = false
+    let in_other_section = false
+    let lines = old.split("\n")
+    for n in 0..lines.len() {
+        let line = engine.config.trim(if n == 0 { without_bom(lines[n]) } else { lines[n].clone() })
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            let section = if line.len() < 2 { "" } else { std.text.ascii_lower_str(engine.config.trim(line[1..line.len() - 1])) }
+            in_colors = section == "colors"
+            in_other_section = !in_colors
+            continue
+        }
+        if in_other_section { continue }
+        let at = "line ${n + 1}"
+        let eq = line.find("=") catch {
+            std.NotFound {} => {
+                out.notes.push("$at: not `key = value`: $line")
+                continue
+            }
+        }
+        let key = std.text.ascii_lower_str(engine.config.trim(line[..eq])).replace("-", "_")
+        let value = unquote(line[eq + 1..])
+        if in_colors { color(mut out, at, key, value) } else { entry(mut out, mut seen, at, key, value) }
+    }
+
+    write_theme(mut out, seen)
+    if seen.padding_x is .Some(_) || seen.padding_y is .Some(_) {
+        let x = pixels(seen.padding_x, 12)
+        let y = pixels(seen.padding_y, 8)
+        out.set("window", "padding", "{ x = $x, y = $y }", true)
+    }
+    if seen.pane_focus_effect is .Some(effect) {
+        for (name, value) in engine.config.PaneFocusEffect.NAMES {
+            if name == effect {
+                out.set("window", "pane_focus_effect", toml_string(value.name()), true)
+                break
+            }
+        }
+    }
+    if seen.pane_focus_strength is .Some(strength) {
+        out.set("window", "pane_focus_strength", format_number(std.num.clamp(strength, 0.0, 2.0)), true)
+    }
+    write_keybindings(mut out, seen.keybinds)
+    for (name, field, value) in seen.tasks {
+        out.notes.push("task `$name`: tasks are not supported yet ($field = $value)")
+    }
+    render(out, source)
+}
+
+priv fn without_bom(line: str) -> str {
+    let start: u64 = 0
+    while std.text.matches_at(line, start, "\u{feff}") { start += 3 }
+    line[start..].clone()
+}
+
+/// A line of `[colors]`.
+priv fn color(mut out: Out, at: str, key: str, value: str) {
+    let name = if engine.config.reader.ansi_index(key) is .Some(i) { COLORS[i].clone() } else {
+        match key {
+            "foreground" | "fg" => "foreground",
+            "background" | "bg" => "background",
+            "cursor" => "cursor",
+            _ => "",
+        }
+    }
+    if name.is_empty() {
+        out.notes.push("$at: unknown color `$key`")
+        return
+    }
+    let color = toml_string(std.text.ascii_lower_str(value))
+    out.line("theme", "$name = $color")
+}
+
+/// A line outside any section.
+priv fn entry(mut out: Out, mut seen: Seen, at: str, key: str, value: str) {
+    if key.starts_with("task.") {
+        let task: str = key[5..].clone()
+        let dot = task.rfind(".") catch {
+            std.NotFound {} => {
+                out.notes.push("$at: unknown key `$key`")
+                return
+            }
+        }
+        let name: str = task[..dot].clone()
+        let field: str = task[dot + 1..].clone()
+        seen.tasks.push((name, field, value.clone()))
+        return
+    }
+    match key {
+        "theme" => seen.theme = .Some(value.clone()),
+        "theme_mode" => {
+            let mode = std.text.ascii_lower_str(value)
+            seen.system = mode == "system" || mode == "auto" || mode == "sync"
+        }
+        "theme_light" => seen.theme_light = .Some(value.clone()),
+        "theme_dark" => seen.theme_dark = .Some(value.clone()),
+        "padding_x" => seen.padding_x = number(value),
+        "padding_y" => seen.padding_y = number(value),
+        "pane_focus_effect" => seen.pane_focus_effect = .Some(std.text.ascii_lower_str(value)),
+        "pane_focus_strength" => seen.pane_focus_strength = number(value),
+        "keybind" => seen.keybinds.push((value.clone(), at.clone())),
+        "simple_mode" => if boolean(value) == .Some(false) {
+            out.notes.push("simple_mode = false: the settings window and command palette are gone; Cmd/Ctrl+, opens this file")
+        },
+        "auto_hide_tabbar" => either(mut out, at, key, value, "window", "tab_bar", "auto", "always"),
+        "macos_option_as_alt" => either(mut out, at, key, value, "keyboard", "option_as_alt", "both", "none"),
+        "shell_integration_enabled" => either(mut out, at, key, value, "shell", "integration", "auto", "none"),
+        "tab_title_priority" => title_priority(mut out, value),
+        "inactive_tab_scrollback" => {
+            if std.text.eq_ignore_ascii_case(value, "none") {
+                out.set("scrollback", "inactive_tab_lines", "\"none\"", true)
+            } else if number(value) is .Some(v) {
+                out.set("scrollback", "inactive_tab_lines", "${saturating_i64(v)}", true)
+            } else {
+                out.notes.push("$at: `inactive_tab_scrollback` is not a number")
+            }
+        }
+        _ => simple(mut out, at, key, value),
+    }
+}
+
+/// An old switch that chooses between two new strings.
+priv fn either(mut out: Out, at: str, key: str, value: str, section: str, new: str, on: str, off: str) {
+    match boolean(value) {
+        .Some(b) => out.set(section, new, toml_string(if b { on } else { off }), true),
+        .None => out.notes.push("$at: `$key` is not true or false"),
+    }
+}
+
+/// The sources the new config knows, each once.
+priv fn title_priority(mut out: Out, value: str) {
+    let sources: Vec<str> = []
+    for part in value.split(",") {
+        let source = std.text.ascii_lower_str(engine.config.trim(part))
+        let known = engine.config.TabTitleSource.NAMES.any({ n => n.0 == source })
+        let quoted = toml_string(source)
+        if known && !sources.contains(quoted) { sources.push(quoted) }
+    }
+    out.set("tabs", "tab_title_priority", "[${std.text.join(sources, ", ")}]", true)
+}
+
+priv fn simple(mut out: Out, at: str, key: str, value: str) {
+    if REMOVED.any({ r => r == key }) { return }
+    for (old, section, new, kind, supported) in SIMPLE {
+        if old != key { continue }
+        match convert(value, kind) {
+            .Value(v) => out.set(section, new, v, supported),
+            .LeftOut => {}
+            .Invalid => out.notes.push("$at: `$key = $value` has an invalid value"),
+        }
+        return
+    }
+    out.notes.push("$at: unknown key `$key`")
+}
+
+/// `v as i64`.
+priv fn saturating_i64(v: f64) -> i64 {
+    if v >= 9.2e18 { std.i64.MAX } else if v <= -9.2e18 { std.i64.MIN } else { v.to_i64() }
+}
+
+priv fn pixels(v: Option<f64>, default: i64) -> i64 {
+    match v {
+        .Some(v) => saturating_i64(std.num.max(std.f64.round(v), 0.0)),
+        .None => default,
+    }
+}
+
+priv fn write_theme(mut out: Out, seen: Seen) {
+    let value = ""
+    if seen.system {
+        let light = toml_string(theme_id(seen.theme_light, "termy-light"))
+        let dark = toml_string(theme_id(seen.theme_dark, "termy"))
+        value = "{ light = $light, dark = $dark }"
+    } else if seen.theme is .Some(_) {
+        let id = theme_id(seen.theme, "termy")
+        value = toml_string(if id == "shell" || id == "let-shell-decide" { "shell-decide" } else { id })
+    } else {
+        return
+    }
+    let lines: Vec<str> = ["name = $value"]
+    for i in 0..out.sections.len() {
+        if out.sections[i].0 == "theme" {
+            for l in out.sections[i].1 { lines.push(l.clone()) }
+            out.sections[i].1 = move lines
+            return
+        }
+    }
+}
+
+priv fn theme_id(name: Option<str>, default: str) -> str {
+    match name {
+        .Some(n) => engine.config.themes.normalize(n),
+        .None => default.clone(),
+    }
+}
+
+priv fn write_keybindings(mut out: Out, binds: [(str, str)]) {
+    let chords: Vec<(str, str)> = []
+    let cleared = false
+    for (value, at) in binds {
+        let value = engine.config.trim(value)
+        if std.text.eq_ignore_ascii_case(value, "clear") {
+            chords.clear()
+            cleared = true
+            continue
+        }
+        let .Some((trigger, action)) = split_keybind(value) else {
+            out.notes.push("$at: keybind `$value` is not `trigger=action`")
+            continue
+        }
+        let .Some(chord) = chord(trigger) else {
+            out.notes.push("$at: keybind trigger `$trigger` has no equivalent (key sequences and fn are not supported)")
+            continue
+        }
+        let action = std.text.ascii_lower_str(action).replace("-", "_")
+        let new = if action == "unbind" { "none" } else { new_action(action) }
+        if new.is_empty() {
+            out.notes.push("$at: keybind action `$action` ($trigger) does not exist yet")
+            continue
+        }
+        chords = [(c.0.clone(), c.1.clone()) for c in chords if c.0 != chord]
+        chords.push((move chord, move new))
+    }
+    if cleared { out.line("keybindings", "clear = true") }
+    for (chord, action) in chords { out.line("keybindings", "${toml_string(chord)} = ${toml_string(action)}") }
+}
+
+/// The new name of an old action, empty without one.
+priv fn new_action(action: str) -> str {
+    for (old, new) in ACTIONS { if old == action { return new.clone() } }
+    ""
+}
+
+/// `trigger=action`, where a trigger ending in `-` before `=` means the `=` key (`cmd-==zoom_in`).
+priv fn split_keybind(value: str) -> Option<(str, str)> {
+    let eq = value.rfind("=") catch { std.NotFound {} => return .None }
+    let trigger = engine.config.trim(value[..eq])
+    let action = engine.config.trim(value[eq + 1..])
+    if trigger.is_empty() || action.is_empty() { .None } else { .Some((trigger, action)) }
+}
+
+const PREFIXES: [(str, str); 12] = [
+    ("secondary-", if std.os.macos() { "super" } else { "ctrl" }),
+    ("control-", "ctrl"),
+    ("ctrl-", "ctrl"),
+    ("option-", "alt"),
+    ("alt-", "alt"),
+    ("shift-", "shift"),
+    ("command-", "super"),
+    ("super-", "super"),
+    ("meta-", "super"),
+    ("cmd-", "super"),
+    ("function-", "fn"),
+    ("fn-", "fn"),
+]
+
+/// An old trigger (`secondary-shift-d`, `cmd-=`, `ctrl--`) as a new chord (`super+shift+d`).
+/// `secondary` is Cmd on macOS and Ctrl elsewhere, as it was.
+priv fn chord(trigger: str) -> Option<str> {
+    let rest = std.text.ascii_lower_str(engine.config.trim(trigger))
+    for c in rest.chars() { if std.text.is_whitespace(c) { return .None } }
+    let mods: Vec<str> = []
+    loop {
+        let found = false
+        for (prefix, m) in PREFIXES {
+            if !rest.starts_with(prefix) || rest.len() == prefix.len() { continue }
+            rest = rest[prefix.len()..].clone()
+            if !mods.contains(m) { mods.push(m.clone()) }
+            found = true
+            break
+        }
+        if !found { break }
+    }
+    if mods.contains("fn") || rest.is_empty() { return .None }
+    let chord = ""
+    for m in ["super", "ctrl", "alt", "shift"] { if mods.contains(m) { chord.push("$m+") } }
+    chord.push(match rest {
+        "+" => "plus",
+        "pageup" => "page_up",
+        "pagedown" => "page_down",
+        "return" => "enter",
+        _ => rest,
+    })
+    if engine.config.Chord.parse(chord) is .None { .None } else { .Some(chord) }
+}
+
+priv fn render(out: Out, source: str) -> str {
+    let text = "# Termy config, migrated from $source, which is unchanged.\n"
+    text.push("# Lines starting `# not supported yet:` are settings whose features Termy doesn't have yet.\n")
+    if !out.notes.is_empty() {
+        text.push("#\n# Not carried over:\n")
+        for note in out.notes { text.push("# - $note\n") }
+    }
+    for (section, lines) in out.sections {
+        if lines.is_empty() { continue }
+        text.push("\n[$section]\n")
+        for line in lines { text.push("$line\n") }
+    }
+    text
+}
+
+/// A value as written in TOML.
+enum Converted { Value(str), LeftOut, Invalid }
+
+priv fn convert(value: str, kind: Kind) -> Converted {
+    match kind {
+        .Bool => if boolean(value) is .Some(b) { .Value("$b") } else { .Invalid },
+        .Number => if number(value) is .Some(v) { .Value(format_number(v)) } else { .Invalid },
+        .String => if value.is_empty() { .Invalid } else { .Value(toml_string(value)) },
+        .OptionalString => match std.text.ascii_lower_str(value) {
+            "" | "none" | "unset" | "default" | "auto" => .LeftOut,
+            _ => .Value(toml_string(value)),
+        },
+        .Enum | .Cursor | .Access => .Value(toml_string(renamed(kind, std.text.ascii_lower_str(engine.config.trim(value))))),
+    }
+}
+
+priv fn unquote(value: str) -> str {
+    let v = engine.config.trim(value)
+    let quoted = v.len() >= 2 && (v.starts_with("\"") && v.ends_with("\"") || v.starts_with("'") && v.ends_with("'"))
+    if quoted { engine.config.trim(v[1..v.len() - 1]) } else { v }
+}
+
+priv fn boolean(value: str) -> Option<bool> {
+    match std.text.ascii_lower_str(engine.config.trim(value)) {
+        "true" | "1" | "yes" | "on" => .Some(true),
+        "false" | "0" | "no" | "off" => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn number(value: str) -> Option<f64> {
+    let v = std.num.parse_f64(engine.config.trim(value)) catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn format_number(v: f64) -> str {
+    if std.f64.trunc(v) == v && std.f64.abs(v) < 1e15 { "${v.to_i64()}" } else { engine.config.toml.show_float(v) }
+}
+
+priv fn toml_string(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        let c: u32 = c
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c < 0x20 || c >= 0x7f && c < 0xa0 { out.push("\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}") }
+        else { std.text.push_scalar(mut out, c) }
+    }
+    out.push("\"")
+    out
+}

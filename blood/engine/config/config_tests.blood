@@ -1,0 +1,715 @@
+/// `config/tests.rs`: files as people write them, and what they load as.
+namespace engine.config
+
+priv fn load(src: str) -> (Config, Vec<str>) fails { ConfigError } {
+    let (config, warnings) = Config.from_toml_str(src)?
+    (config, [std.text.show(w) for w in warnings])
+}
+
+priv fn default_config() -> Config { std.Default.default() }
+priv fn default_theme() -> Theme { std.Default.default() }
+priv fn default_keybindings() -> Keybindings { std.Default.default() }
+
+test "empty file gives defaults" {
+    let (config, warnings) = load("")?
+    assert config == default_config()
+    assert warnings == []
+    assert config.font.size == 14.0
+    assert config.scrollback.lines == 10_000
+    assert config.theme.background == hex(0x0b1020)
+    assert (config.font.line_height, config.window.padding.y) == (1.4, 8)
+    assert config.shell.term_program == .Ghostty
+}
+
+test "reads every field" {
+    let (config, warnings) = load(
+        r##"
+[font]
+family = "Iosevka Term"
+size = 13.5
+line_height = 1
+builtin_symbols = false
+
+[window]
+padding = { x = 4, y = 0 }
+opacity = 0.9
+translucent = false
+tab_bar = "always"
+pane_focus_effect = "cinematic"
+pane_focus_strength = 1.2
+
+[cursor]
+style = "bar"
+blink = false
+
+[keyboard]
+option_as_alt = "left"
+
+[scrollback]
+lines = 5000
+
+[selection]
+word_separators = ":=,"
+
+[shell]
+program = "/bin/zsh"
+args = ["-l", "-i"]
+env = { EDITOR = "nvim", LANG = "en_DK.UTF-8" }
+
+[theme]
+foreground = "#ffffff"
+background = "#000000"
+cursor = "#FF0000"
+selection = "#123456"
+palette = [
+  "#000000", "#010101", "#020202", "#030303", "#040404", "#050505", "#060606", "#070707",
+  "#080808", "#090909", "#0a0a0a", "#0b0b0b", "#0c0c0c", "#0d0d0d", "#0e0e0e", "#0f0f0f",
+]
+"##,
+    )?
+    assert warnings == []
+    assert config.font == FontConfig { family: "Iosevka Term", size: 13.5, line_height: 1.0, builtin_symbols: false, ..default_config().font }
+    assert config.window == WindowConfig { padding: Padding { x: 4, y: 0 }, opacity: 0.9, translucent: false, tab_bar: .Always, pane_focus_effect: .Cinematic, pane_focus_strength: 1.2, ..default_config().window }
+    assert config.cursor == CursorConfig { shape: .Bar, blink: false }
+    assert config.keyboard.option_as_alt == .Left
+    assert config.scrollback.lines == 5000
+    assert config.selection.word_separators == ":=,"
+    assert config.shell.program == .Some("/bin/zsh")
+    assert config.shell.args == ["-l", "-i"]
+    assert config.shell.env == [ ("EDITOR", "nvim"), ("LANG", "en_DK.UTF-8") ]
+    assert config.theme.foreground == engine.terminal.Rgb { r: 255, g: 255, b: 255 }
+    assert config.theme.background == hex(0)
+    assert config.theme.cursor == hex(0xff0000)
+    assert config.theme.selection == hex(0x123456)
+    for i in 0..16u64 {
+        let v = i.to_u8()
+        assert config.theme.palette[i] == engine.terminal.Rgb { r: v, g: v, b: v }
+    }
+}
+
+test "workspace recovery requires an explicit boolean" {
+    for (value, enabled, warnings) in [("true", true, 0u64), ("false", false, 0), ("'true'", false, 1)] {
+        let (config, notes) = load("[general]\nrestore_workspace = $value")?
+        assert (config.general.restore_workspace, notes.len()) == (enabled, warnings)
+    }
+    assert !default_config().general.restore_workspace
+}
+
+priv fn update_mode(value: str) -> (AutoUpdate, u64) fails { ConfigError } {
+    let (c, warnings) = load("[general]\nauto_update = $value\n")?
+    (c.general.auto_update, warnings.len())
+}
+
+test "auto update installs notifies or stays off" {
+    assert default_config().general.auto_update == .Install
+    assert update_mode("true")? == (AutoUpdate.Install, 0)
+    assert update_mode("false")? == (AutoUpdate.Off, 0)
+    assert update_mode("\"notify\"")? == (AutoUpdate.Notify, 0)
+    assert update_mode("\"Notify\"")? == (AutoUpdate.Notify, 0)
+    assert update_mode("\"off\"")? == (AutoUpdate.Off, 0)
+    assert update_mode("\"sometimes\"")? == (AutoUpdate.Install, 1)
+    assert update_mode("3")? == (AutoUpdate.Install, 1)
+}
+
+test "padding accepts a table section and dotted keys" {
+    let (config, warnings) = load("[window.padding]\nx = 1\ny = 2\n")?
+    assert warnings == []
+    assert config.window.padding == Padding { x: 1, y: 2 }
+    let (config, _) = load("window.padding.x = 7\nfont.size = 20")?
+    assert config.window.padding == Padding { x: 7, y: 8 }
+    assert config.font.size == 20.0
+}
+
+test "cursor styles" {
+    for (name, style) in [
+        ("block", engine.terminal.CursorShape.Block),
+        ("bar", .Bar),
+        ("underline", .Underline),
+    ] {
+        let (config, _) = load("cursor.style = \"$name\"")?
+        assert config.cursor.shape == style
+    }
+}
+
+test "bad values warn and keep defaults" {
+    let cases: [(str, str)] = [
+        (
+            "font.family = 3",
+            "1:15: `font.family` must be a string, got 3; using default",
+        ),
+        (
+            "font.family = \"\"",
+            "1:15: `font.family` must be a non-empty string, got \"\"; using default",
+        ),
+        (
+            "font.size = 0",
+            "1:13: `font.size` must be a number from 1 to 200, got 0; using default",
+        ),
+        (
+            "font.size = \"big\"",
+            "`font.size` must be a number from 1 to 200, got \"big\"",
+        ),
+        (
+            "font.size = nan",
+            "`font.size` must be a number from 1 to 200",
+        ),
+        (
+            "font.line_height = 9.5",
+            "`font.line_height` must be a number from 0.5 to 3, got 9.5",
+        ),
+        (
+            "window.opacity = 1.5",
+            "`window.opacity` must be a number from 0 to 1",
+        ),
+        (
+            "window.padding = 5",
+            "`window.padding` must be a table, got 5",
+        ),
+        (
+            "window.padding = { x = -1 }",
+            "`window.padding.x` must be an integer from 0 to 1000, got -1",
+        ),
+        (
+            "window.padding = { y = 2.5 }",
+            "`window.padding.y` must be an integer from 0 to 1000, got 2.5",
+        ),
+        (
+            "cursor.style = \"beam\"",
+            "`cursor.style` must be \"block\", \"bar\" or \"underline\", got \"beam\"",
+        ),
+        (
+            "cursor.blink = \"yes\"",
+            "`cursor.blink` must be true or false, got \"yes\"",
+        ),
+        (
+            "keyboard.option_as_alt = \"meta\"",
+            "`keyboard.option_as_alt` must be \"none\", \"left\", \"right\" or \"both\", got \"meta\"",
+        ),
+        (
+            "scrollback.lines = 1_000_000",
+            "`scrollback.lines` must be an integer from 0 to 100000",
+        ),
+        (
+            "scrollback.lines = []",
+            "`scrollback.lines` must be an integer from 0 to 100000, got an array",
+        ),
+        (
+            "shell.program = false",
+            "`shell.program` must be a string, got a boolean",
+        ),
+        ("shell.args = \"-l\"", "`shell.args` must be an array"),
+        (
+            "shell.args = [\"-l\", 1]",
+            "`shell.args` must be a string, got 1",
+        ),
+        ("shell.env = [\"A=1\"]", "`shell.env` must be a table"),
+        (
+            "shell.env = { A = 1 }",
+            "`shell.env.A` must be a string, got 1",
+        ),
+        (
+            "theme.foreground = \"red\"",
+            "`theme.foreground` must be a \"#rrggbb\" color, got \"red\"",
+        ),
+        (
+            "theme.background = \"#fff\"",
+            "`theme.background` must be a \"#rrggbb\" color",
+        ),
+        (
+            "theme.cursor = \"#gggggg\"",
+            "`theme.cursor` must be a \"#rrggbb\" color",
+        ),
+        (
+            "theme.selection = 0x123456",
+            "`theme.selection` must be a \"#rrggbb\" color, got 1193046",
+        ),
+        (
+            "theme.palette = [\"#000000\"]",
+            "1:17: `theme.palette` must have 16 colors, got 1; using defaults",
+        ),
+        (
+            "theme.palette = \"#000000\"",
+            "`theme.palette` must be an array",
+        ),
+        ("font = 1", "1:8: `font` must be a table, got 1"),
+    ]
+    for (src, want) in cases {
+        let (config, warnings) = load(src)?
+        assert warnings.len() == 1
+        assert warnings[0].contains(want)
+        assert config == default_config()
+    }
+}
+
+test "bad entries keep the rest" {
+    let (config, warnings) = load(
+        "[font]\nsize = -3\nfamily = \"Mono\"\n[theme]\npalette = [\"#ffffff\", \"bad\", \"#ffffff\", \"#ffffff\", \"#ffffff\", \"#ffffff\", \"#ffffff\", \"#ffffff\", \"#ffffff\", \"#ffffff\", \"#ffffff\", \"#ffffff\", \"#ffffff\", \"#ffffff\", \"#ffffff\", \"#ffffff\"]\n[shell.env]\nA = \"1\"\nB = 2\n",
+    )?
+    assert warnings.len() == 3
+    assert config.font.size == 14.0
+    assert config.font.family == "Mono"
+    assert config.theme.palette[0] == hex(0xffffff)
+    assert config.theme.palette[1] == default_theme().palette[1]
+    assert config.theme.palette[2] == hex(0xffffff)
+    assert config.shell.env == [("A", "1")]
+}
+
+test "unknown keys warn with position" {
+    let (config, warnings) = load(
+        "[font]\nsize = 12\nweight = \"bold\"\n[colors]\nx = 1\n[window.padding]\nz = 3\ntop = 1\n",
+    )?
+    assert config.font.size == 12.0
+    assert warnings == [ "3:1: unknown key `font.weight`", "4:2: unknown section `colors`", "7:1: unknown key `window.padding.z`", "8:1: unknown key `window.padding.top`", ]
+}
+
+test "syntax errors fail with line and column" {
+    let failed = try Config.from_toml_str("[font]\nsize = = 3\n")
+    let .Err(err) = failed else { assert false; return }
+    assert std.text.show(err) == "invalid config at 2:8: expected a value, found `=`"
+    assert err is .Parse(e) && e.pos == engine.config.toml.Pos { line: 2, col: 8 }
+}
+
+test "from path reads files and reports io errors" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("termy-config-test")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = join(dir.path(), "config.toml")
+        std.sys.write_text(path, "scrollback.lines = 42\n")?
+        let (config, warnings) = Config.from_path(path)?
+        assert config.scrollback.lines == 42
+        assert warnings.is_empty()
+        let missing = try Config.from_path(join(dir.path(), "missing.toml"))
+        assert missing is .Err(ConfigError.Io(e)) && e.kind is .NotFound
+        assert missing is .Err(e) && std.text.show(e) == "cannot read config: No such file or directory (os error 2)"
+        std.sys.Fs.write(path, [0x61, 0xff])?
+        let bad = try Config.from_path(path)
+        assert bad is .Err(e) && std.text.show(e) == "cannot read config: stream did not contain valid UTF-8"
+    }
+}
+
+test "parses colors" {
+    assert parse_color("#c0caf5") == .Some(engine.terminal.Rgb { r: 0xc0, g: 0xca, b: 0xf5 })
+    assert parse_color("#C0CAF5") == .Some(hex(0xc0caf5))
+    assert parse_color("c0caf5") == .None
+    assert parse_color("#c0caf") == .None
+    assert parse_color("#+0caf5") == .None
+}
+
+test "default path ends in termy config" {
+    provide { std.sys.Host } {
+        if Config.default_path() is .Some(path) { assert path.ends_with("termy/config.toml") }
+    }
+}
+
+test "theme names select built in themes and overrides apply on top" {
+    for (name, _) in THEMES {
+        let (config, warnings) = load("[theme]\nname = \"$name\"")?
+        assert warnings == []
+        assert Theme.named(name) == .Some(config.theme)
+        assert config.light_theme == .None
+    }
+    // The name applies first, wherever it is written.
+    let (config, warnings) = load("[theme]\nbackground = \"#000000\"\nname = \"nord\"\n")?
+    assert warnings == []
+    let nord = built_in("nord")
+    assert config.theme.background == hex(0)
+    assert config.theme.foreground == nord.foreground
+    assert config.theme.palette == nord.palette
+}
+
+test "a light and dark theme pair takes the same overrides" {
+    let (config, warnings) = load(
+        "[theme]\nname = { light = \"catppuccin-latte\", dark = \"catppuccin-mocha\" }\ncursor = \"#ff0000\"\n",
+    )?
+    assert warnings == []
+    let .Some(light) = config.light_theme else { assert false; return }
+    assert light.background == built_in("catppuccin-latte").background
+    assert config.theme.background == built_in("catppuccin-mocha").background
+    assert light.cursor == hex(0xff0000)
+    assert config.theme.cursor == hex(0xff0000)
+    // A pair without a dark theme uses the default for dark.
+    let (config, _) = load("[theme]\nname = { light = \"solarized-light\" }\n")?
+    assert config.theme == default_theme()
+    assert config.light_theme == Theme.named("solarized-light")
+}
+
+test "unknown theme names warn and keep the default" {
+    let (config, warnings) = load("[theme]\nname = \"no-such-theme\"\n")?
+    assert config.theme == default_theme()
+    assert warnings.len() == 1
+    assert warnings[0].starts_with("2:8: `theme.name` must be a built-in theme")
+    let (_, warnings) = load("[theme]\nname = { light = \"nord\", dusk = \"nord\" }\n")?
+    assert warnings == ["2:26: unknown key `theme.name.dusk`"]
+}
+
+priv fn some_chord(mods: ChordMods, key: ChordKey) -> Option<Chord> { .Some(Chord { mods, key }) }
+
+test "chords parse modifiers and keys" {
+    let cs = ChordMods.CTRL.with(ChordMods.SHIFT)
+    assert Chord.parse("ctrl+shift+c") == some_chord(cs, .Char('c'))
+    assert Chord.parse("Ctrl+Shift+C") == some_chord(cs, .Char('c'))
+    assert Chord.parse("cmd+=") == some_chord(ChordMods.SUPER, .Char('='))
+    assert Chord.parse("ctrl++") == some_chord(ChordMods.CTRL, .Char('+'))
+    assert Chord.parse("ctrl+plus") == some_chord(ChordMods.CTRL, .Char('+'))
+    assert Chord.parse("ctrl+-") == some_chord(ChordMods.CTRL, .Char('-'))
+    assert Chord.parse("option+page_up") == some_chord(ChordMods.ALT, .PageUp)
+    assert Chord.parse("super+f12") == some_chord(ChordMods.SUPER, .F(12))
+    assert Chord.parse("f1") == some_chord(ChordMods.NONE, .F(1))
+    for bad in ["", "ctrl+", "hyper+c", "ctrl+f25", "ctrl+pageup", "ctrl+ab"] {
+        assert Chord.parse(bad) == .None
+    }
+}
+
+test "keybindings replace and unbind defaults" {
+    let defaults = default_keybindings()
+    assert defaults.iter().len() >= 15
+    // Actions old Termy left unbound too: they run from a binding the user adds.
+    let unbound: Vec<Action> = [
+        .MinimizeWindow, .RestartApp, .SwitchTheme, .PrettifyConfig, .AppInfo, .CheckForUpdates, .ViewReleaseNotes,
+        .BrowseReleaseNotes, .SetDefaultTerminal,
+    ]
+    for (name, action) in ACTIONS {
+        assert Action.from_name(name) == .Some(action)
+        assert action.name() == name
+        assert unbound.contains(action) || !defaults.chords(action).is_empty()
+    }
+    let (config, warnings) = load(
+        "[keybindings]\n\"ctrl+shift+c\" = \"none\"\n\"alt+c\" = \"copy\"\n\"ctrl+shift+v\" = \"search\"\n",
+    )?
+    assert warnings == []
+    let k = config.keybindings.iter()
+    let cs = ChordMods.CTRL.with(ChordMods.SHIFT)
+    let c = Chord { mods: cs, key: .Char('c') }
+    let v = Chord { mods: cs, key: .Char('v') }
+    let alt_c = Chord.parse("alt+c")
+    assert !k.any({ b => b.0 == c })
+    assert k.any({ b => alt_c == .Some(b.0) && b.1 == Action.Copy })
+    assert k.any({ b => b.0 == v && b.1 == Action.Search })
+    assert !k.any({ b => b.0 == v && b.1 == Action.Paste })
+}
+
+test "bad keybindings warn" {
+    let (config, warnings) =
+        load("[keybindings]\n\"hyper+x\" = \"copy\"\n\"ctrl+x\" = \"launch\"\n\"ctrl+y\" = 3\n")?
+    assert config.keybindings == default_keybindings()
+    assert warnings.len() == 3
+    assert warnings[0].starts_with("2:13: `keybindings.hyper+x`: not a key chord")
+    assert warnings[1].starts_with("3:12: `keybindings.ctrl+x` must be \"none\" or one of \"copy\"")
+    assert warnings[2].starts_with("4:12: `keybindings.ctrl+y` must be a string")
+}
+
+test "shell integration settings" {
+    let (config, warnings) = load("")?
+    assert warnings == []
+    assert config.shell.integration
+    assert config.shell.integration_features == engine.shell_integration.Features { cwd: true, title: true }
+    let (config, warnings) = load(
+        "[shell]\nintegration = \"none\"\nintegration_cwd = false\nintegration_title = false\n",
+    )?
+    assert warnings == []
+    assert !config.shell.integration
+    assert config.shell.integration_features == engine.shell_integration.Features { cwd: false, title: false }
+    let (config, warnings) = load("shell.integration = \"yes\"\nshell.integration_cwd = 1\n")?
+    assert warnings.len() == 2
+    assert warnings[0].contains("`shell.integration` must be \"auto\" or \"none\"")
+    assert config.shell.integration
+}
+
+test "clipboard policy" {
+    let (config, _) = load("")?
+    let ask = engine.terminal.ClipboardPolicy {
+        read: .Ask,
+        write: true,
+    }
+    assert config.clipboard == ask
+    let (config, warnings) = load("[clipboard]\nread = \"deny\"\nwrite = \"deny\"\n")?
+    assert warnings == []
+    assert config.clipboard == engine.terminal.ClipboardPolicy { read: .Deny, write: false }
+    let (config, _) = load("clipboard.read = \"allow\"")?
+    assert config.clipboard.read == .Allow
+    let (config, warnings) =
+        load("clipboard.read = \"yes\"\nclipboard.write = true\nclipboard.x = 1\n")?
+    assert warnings.len() == 3
+    assert config.clipboard == ask
+}
+
+test "security policy" {
+    let (config, _) = load("")?
+    let safe = engine.terminal.SecurityPolicy {
+        allow_title_report: false,
+        allow_udk: false,
+        allow_font_change: true,
+        allow_log_file: false,
+    }
+    assert config.security == safe
+    let (config, warnings) = load(
+        "[security]\nallow_title_report = true\nallow_udk = true\nallow_font_change = false\nallow_log_file = true\n",
+    )?
+    assert warnings == []
+    let open = engine.terminal.SecurityPolicy {
+        allow_title_report: true,
+        allow_udk: true,
+        allow_font_change: false,
+        allow_log_file: true,
+    }
+    assert config.security == open
+    let (config, _) = load("[terminal]\nutf8 = false\n")?
+    assert !config.terminal.utf8
+    assert load("")?.0.terminal.utf8
+    let (config, warnings) = load("security.allow_udk = \"yes\"\nsecurity.x = 1\n")?
+    assert warnings.len() == 2
+    assert config.security == safe
+}
+
+test "old theme names keep their old colors" {
+    let termy = built_in("termy")
+    assert (termy.background, termy.foreground) == (hex(0x0b1020), hex(0xe7ebf5))
+    assert termy.palette[1] == hex(0xf1b8c5)
+    assert Theme.named("Termy Light") == Theme.named("termylight")
+    assert built_in("termy-light").background == hex(0xfafaf9)
+    // Ids both sets have keep the old colors: the old Tokyo Night's bright red.
+    assert built_in("tokyo-night").palette[9] == hex(0xf7768e)
+    assert built_in("one_dark").background == hex(0x1e2227)
+    // The collection, in any spelling.
+    let dracula = built_in("Dracula")
+    assert dracula.background == hex(0x282a36)
+    assert Theme.named("Dracula+") is .Some(_)
+    assert Theme.named("12-bit_Rainbow") == Theme.named("12-bit rainbow")
+    // Ids only the rewrite added keep its colors.
+    let solarized_light: Option<Theme> = .None
+    for (n, t) in THEMES { if n == "solarized-light" { solarized_light = .Some(t) } }
+    assert Theme.named("solarized-light") == solarized_light
+    let names = theme_names()
+    assert names[0] == ("termy", "Termy") && names[1] == ("termy-light", "Termy Light")
+    assert names.len() > 820
+    assert [n.0.clone() for n in names if n.0 == "tokyo-night"].len() == 1
+    for (id, _) in names {
+        assert Theme.named(id) is .Some(_)
+    }
+}
+
+test "shell decide follows the system with termys themes" {
+    let (config, warnings) = load("[theme]\nname = \"shell-decide\"\n")?
+    assert warnings == []
+    assert Theme.named("termy") == .Some(config.theme)
+    assert config.light_theme == Theme.named("termy-light")
+}
+
+test "old color keys override palette slots" {
+    let (config, warnings) = load(
+        "[theme]\nname = \"termy\"\nfg = \"#010101\"\nbg = \"#020202\"\nred = \"#030303\"\nbright_white = \"#040404\"\nbrightblue = \"#050505\"\ncolor8 = \"#060606\"\n",
+    )?
+    assert warnings == []
+    let t = config.theme
+    assert (t.foreground, t.background) == (hex(0x010101), hex(0x020202))
+    assert t.palette[1] == hex(0x030303)
+    assert t.palette[15] == hex(0x040404)
+    assert t.palette[12] == hex(0x050505)
+    assert t.palette[8] == hex(0x060606)
+    let (_, warnings) = load(
+        "[theme]\ncolor16 = \"#000000\"\ncolor01 = \"#000000\"\npurple = \"#000000\"\nred = \"red\"\n",
+    )?
+    assert warnings.len() == 4
+}
+
+test "every carried over key reads" {
+    let (c, warnings) = load(
+        r#"
+[general]
+warn_on_quit = true
+warn_on_quit_with_running_process = false
+show_debug_overlay = true
+auto_update = false
+simple_mode = true
+
+[font]
+ui_family = "Inter"
+
+[window]
+width = 1000
+height = 600.5
+opacity_cells = true
+blur = true
+chrome_contrast = true
+show_termy_in_titlebar = false
+progress_indicator = false
+scrollbar_visibility = "always"
+scrollbar_style = "muted_theme"
+
+[scrollback]
+inactive_tab_lines = 99
+
+[selection]
+copy_on_select = true
+copy_on_select_toast = false
+
+[mouse]
+scroll_multiplier = 0.5
+
+[terminal]
+bidi = "off"
+
+[links]
+detect_urls = false
+detect_paths = false
+open_modifier = "Alt"
+file_opener = "editor"
+editor = "code -g {path}:{line}:{col}"
+
+[shell]
+working_dir = "~/src"
+working_dir_fallback = "process"
+windows_shell = "pwsh"
+term = "xterm-ghostty"
+colorterm = "24bit"
+term_program = "termy"
+
+[tabs]
+tab_title_priority = ["explicit", "fallback", "explicit"]
+tab_title_mode = "static"
+tab_title_fallback = "T"
+tab_title_explicit_prefix = "x:"
+tab_title_shell_integration = false
+tab_title_prompt_format = "{cwd} $"
+tab_title_command_format = "> {command}"
+tab_close_visibility = "active_hover"
+tab_width_mode = "active_grow_sticky"
+tab_bar_position = "right"
+tab_style = "custom"
+tab_switch_modifier_hints = false
+sidebar_enabled = true
+sidebar_width = 300
+"#,
+    )?
+    assert warnings == []
+    assert c.general == GeneralConfig { warn_on_quit: true, warn_on_quit_with_running_process: false, show_debug_overlay: true, auto_update: .Off, restore_workspace: false, }
+    assert c.font.ui_family == "Inter"
+    let w = c.window
+    assert (w.width, w.height) == (1000.0, 600.5)
+    assert w.opacity_cells && w.blur && w.chrome_contrast
+    assert !w.show_termy_in_titlebar && !w.progress_indicator
+    assert w.scrollbar_visibility == .Always
+    assert w.scrollbar_style == .MutedTheme
+    assert c.scrollback.inactive_tab_lines == .Some(99)
+    assert c.selection.copy_on_select && !c.selection.copy_on_select_toast
+    assert c.mouse.scroll_multiplier == 0.5
+    assert !c.terminal.bidi
+    assert c.links == LinksConfig { detect_urls: false, detect_paths: false, open_modifier: .Alt, file_opener: .Editor, editor: "code -g {path}:{line}:{col}", }
+    let s = c.shell
+    assert s.working_dir == .Some("~/src")
+    assert s.working_dir_fallback == .Process
+    assert s.windows_shell == .PowerShellCore
+    assert s.windows_shell.program() == .Some("pwsh.exe")
+    assert (s.term, s.colorterm) == ("xterm-ghostty", .Some("24bit"))
+    assert s.term_program == .Termy
+    let t = c.tabs
+    assert t.tab_title_priority == [.Explicit, .Fallback]
+    assert t.title_sources() == [.Explicit, .Fallback]
+    assert t.tab_title_mode == .Static
+    assert ( t.tab_title_fallback, t.tab_title_explicit_prefix ) == ("T", "x:")
+    assert !t.tab_title_shell_integration && !t.tab_switch_modifier_hints && t.sidebar_enabled
+    assert t.tab_title_prompt_format == "{cwd} $"
+    assert t.tab_title_command_format == "> {command}"
+    assert t.tab_close_visibility == .ActiveHover
+    assert t.tab_width_mode == .ActiveGrowSticky
+    assert t.tab_bar_position == .Right
+    assert t.tab_style == .Custom
+    assert t.sidebar_width == 300.0
+
+    let (c, _) = load("scrollback.inactive_tab_lines = \"none\"\nshell.colorterm = \"none\"\n")?
+    assert c.scrollback.inactive_tab_lines == .None
+    assert c.shell.colorterm == .None
+    let (c, _) = load("tabs.tab_title_mode = \"shell\"")?
+    assert c.tabs.title_sources() == [ .Manual, .Shell, .Fallback ]
+}
+
+test "carried over keys warn on bad values and unsupported features" {
+    let cases: [(str, str)] = [
+        (
+            "window.scrollbar_style = \"loud\"",
+            "`window.scrollbar_style` must be \"neutral\", \"muted_theme\" or \"theme\", got \"loud\"",
+        ),
+        (
+            "tabs.tab_style = 3",
+            "`tabs.tab_style` must be \"native\" or \"custom\", got 3",
+        ),
+        (
+            "tabs.tab_title_priority = [\"nope\"]",
+            "`tabs.tab_title_priority` must be \"manual\", \"explicit\", \"shell\" or \"fallback\"",
+        ),
+        (
+            "tabs.sidebar_width = 50",
+            "`tabs.sidebar_width` must be a number from 120 to 420",
+        ),
+        (
+            "mouse.scroll_multiplier = 0",
+            "`mouse.scroll_multiplier` must be a number from 0.1 to 1000",
+        ),
+        (
+            "links.open_modifier = \"hyper\"",
+            "`links.open_modifier` must be \"cmd\", \"ctrl\" or \"alt\", got \"hyper\"",
+        ),
+        (
+            "links.file_opener = \"vim\"",
+            "`links.file_opener` must be \"default\" or \"editor\", got \"vim\"",
+        ),
+        ("links.editor = 1", "`links.editor` must be a string, got 1"),
+        (
+            "terminal.bidi = \"rtl\"",
+            "`terminal.bidi` must be \"implicit\" or \"off\", got \"rtl\"",
+        ),
+        (
+            "window.width = 10",
+            "`window.width` must be a number from 100 to 20000",
+        ),
+        (
+            "shell.term = \"\"",
+            "`shell.term` must be a non-empty string",
+        ),
+        (
+            "shell.windows_shell = \"zsh\"",
+            "`shell.windows_shell` must be \"auto\", \"cmd\", \"powershell\", \"pwsh\" or \"git_bash\"",
+        ),
+        (
+            "general.tmux_enabled = true",
+            "`general.tmux_enabled` is not supported yet; ignored",
+        ),
+        (
+            "general.app_icon = \"default\"",
+            "`general.app_icon` is not supported yet; ignored",
+        ),
+        ("general.simple_mode = false", "only `true` is supported"),
+        (
+            "[tasks.build]\ncommand = \"make\"",
+            "`[tasks]` is not supported yet; ignored",
+        ),
+        ("general.whatever = 1", "unknown key `general.whatever`"),
+    ]
+    for (src, want) in cases {
+        let (config, warnings) = load(src)?
+        assert warnings.len() == 1
+        assert warnings[0].contains(want)
+        assert config.tabs == TabsConfig {}
+    }
+    for (section, key) in NOT_SUPPORTED {
+        let (_, warnings) = load("$section.$key = 1")?
+        assert warnings.len() == 1
+    }
+}
+
+test "keybindings clear removes the defaults" {
+    let (c, warnings) = load("[keybindings]\nclear = true\n\"ctrl+shift+x\" = \"copy\"\n")?
+    assert warnings == []
+    let .Some(x) = Chord.parse("ctrl+shift+x") else { assert false; return }
+    assert c.keybindings == Keybindings { bindings: [(x, Action.Copy)] }
+}
+
+test "images memory limit is in mib" {
+    let (config, warnings) = load("[images]\nmemory_limit = 64\n")?
+    assert warnings == []
+    assert config.images.memory_limit == 64 << 20
+    assert default_config().images.memory_limit == DEFAULT_IMAGE_MEMORY
+    let (config, warnings) = load("[images]\nmemory_limit = -1\nsize = 3\n")?
+    assert warnings.len() == 2
+    assert config.images.memory_limit == DEFAULT_IMAGE_MEMORY
+}
