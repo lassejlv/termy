@@ -1,0 +1,141 @@
+/// The window's backdrop (`[window] translucent`, `opacity`): the platform's blur of the
+/// desktop behind the window under a frost of the theme's background, else the solid
+/// background, and the light or dark appearance the system material takes from the theme.
+///
+/// macOS puts its vibrancy under the whole window; Linux asks the Wayland compositor for its
+/// blur, which is granted only where the system has it, so X11 stays solid.
+namespace app.backdrop
+
+/// How much of the theme's background covers a blur the system tints (macOS).
+const FROST: f32 = 0.30
+/// How much covers Wayland's blur, which comes untinted.
+const FROST_UNTINTED: f32 = 0.50
+
+/// What blurs the desktop behind the window.
+@derive(Copy, Eq, Show)
+pub enum Blur {
+    None,
+    /// A system material with its own light or dark tint.
+    Tinted,
+    /// The compositor's blur alone.
+    Untinted,
+}
+
+/// What the window asks the compositor for, and what it was granted.
+@derive(Copy, Eq, Show)
+pub enum WindowBackdrop { None, Blur }
+
+/// The appearance the window's material and frame take.
+@derive(Copy, Eq, Show)
+pub enum ColorScheme { System, Light, Dark }
+
+/// The whole-window backdrop to ask `os` (`app.platform.OS`) for: macOS draws its own
+/// under the view instead.
+pub fn requested(window: engine.config.WindowConfig, os: str) -> WindowBackdrop {
+    if !translucent(window) || os == "macos" { .None } else { .Blur }
+}
+
+/// Whether the window starts transparent: see-through by `opacity`, or over macOS vibrancy.
+/// It turns transparent itself where Wayland grants the requested backdrop.
+pub fn transparent(window: engine.config.WindowConfig, os: str) -> bool {
+    window.opacity < 1.0 || (translucent(window) && os == "macos")
+}
+
+/// What the view knows of the system when it looks for a blur.
+@derive(Copy, Eq, Show)
+pub struct System {
+    headless: bool = false
+    reduced_transparency: bool = false
+    granted: WindowBackdrop = .None
+}
+
+/// The blur behind the window this frame.
+pub fn blur(window: engine.config.WindowConfig, system: System) -> Blur {
+    if !translucent(window) || system.headless || system.reduced_transparency { return .None }
+    if std.os.macos() { return .Tinted }
+    match system.granted {
+        .Blur => .Untinted,
+        .None => .None,
+    }
+}
+
+/// `translucent`, or the previous Termy's `blur` (`background_blur`), which asks for the same.
+priv fn translucent(window: engine.config.WindowConfig) -> bool { window.translucent || window.blur }
+
+/// The alpha of the window's background over `blur`: the frost, or `opacity` when it is
+/// below 1; with nothing blurring, `opacity`.
+pub fn alpha(blur: Blur, opacity: f32) -> f32 {
+    let opacity = std.f32.clamp(opacity, 0.0, 1.0)
+    if opacity < 1.0 { return opacity }
+    match blur {
+        .None => opacity,
+        .Tinted => FROST,
+        .Untinted => FROST_UNTINTED,
+    }
+}
+
+/// The appearance the window's material and frame take: the system's when the theme follows
+/// it, else the theme background's.
+pub fn scheme(config: engine.config.Config) -> ColorScheme {
+    if config.light_theme is .Some(_) { .System }
+    else if dark(config.theme) { .Dark }
+    else { .Light }
+}
+
+/// The theme's background is dark (relative luminance under a half).
+pub fn dark(theme: engine.config.Theme) -> bool {
+    let c = theme.background
+    0.2126 * c.r.to_f32() + 0.7152 * c.g.to_f32() + 0.0722 * c.b.to_f32() < 127.5
+}
+
+priv fn window(translucent: bool, opacity: f32) -> engine.config.WindowConfig {
+    engine.config.WindowConfig { translucent, opacity }
+}
+
+test "each platform asks for its own blur" {
+    let on = window(true, 1.0)
+    assert requested(on, "macos") == .None
+    assert requested(on, "linux") == .Blur
+    assert requested(window(false, 1.0), "linux") == .None
+    assert transparent(on, "macos") && !transparent(on, "linux")
+    assert !transparent(window(false, 1.0), "macos")
+    assert transparent(window(false, 0.8), "linux")
+}
+
+test "the window is opaque unless configured" {
+    let defaults = engine.config.WindowConfig {}
+    for os in ["macos", "linux"] {
+        assert requested(defaults, os) == .None
+        assert !transparent(defaults, os)
+    }
+    // The previous Termy's blur asks for it.
+    assert transparent(engine.config.WindowConfig { blur: true, ..defaults }, "macos")
+}
+
+test "a blur shows only where the system grants it" {
+    if std.os.macos() { return }
+    let on = window(true, 1.0)
+    assert blur(on, System { granted: .Blur }) == .Untinted
+    assert blur(on, System {}) == .None
+    assert blur(on, System { granted: .Blur, headless: true }) == .None
+    assert blur(on, System { granted: .Blur, reduced_transparency: true }) == .None
+    assert blur(window(false, 1.0), System { granted: .Blur }) == .None
+}
+
+test "the frost follows the blur and opacity" {
+    assert alpha(.Tinted, 1.0) == 0.30
+    assert alpha(.Untinted, 1.0) == 0.50
+    assert alpha(.Tinted, 0.8) == 0.8
+    assert alpha(.None, 1.0) == 1.0
+    assert alpha(.None, 0.7) == 0.7
+    assert alpha(.None, 3.0) == 1.0
+}
+
+test "the appearance follows the theme" {
+    let config: engine.config.Config = std.Default.default()
+    assert scheme(config) == .Dark
+    config.theme.background = engine.terminal.Rgb { r: 0xfa, g: 0xf4, b: 0xed }
+    assert scheme(config) == .Light
+    config.light_theme = .Some(config.theme)
+    assert scheme(config) == .System
+}

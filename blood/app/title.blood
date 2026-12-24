@@ -1,0 +1,136 @@
+/// Tab titles (`[tabs] tab_title_*`): the first source in `TabsConfig.title_sources` with a
+/// title wins. Explicit titles are OSC 0/2 titles that start with `tab_title_explicit_prefix`;
+/// the shell's title is, under OSC 133 marks with `tab_title_shell_integration`,
+/// `tab_title_prompt_format` at the prompt (`{cwd}`) and `tab_title_command_format` while a
+/// command runs (`{command}`, the title the shell set for it), else what the program set.
+namespace app.title
+
+/// Most characters a tab title keeps.
+const MAX_CHARS: u64 = 120
+
+/// What tab `t` is called: the name it was given (`rename_tab`), else its focused pane's
+/// title, in the order `[tabs]` puts them. `home` is the home directory, or empty.
+pub fn tab(t: app.tabs.Tab, tabs: engine.config.TabsConfig, home: str) -> str {
+    titled(t.name, t.focused(), tabs, home)
+}
+
+priv fn titled(name: Option<str>, pane: app.pane.Pane, tabs: engine.config.TabsConfig, home: str) -> str {
+    for source in tabs.title_sources() {
+        let found: Option<str> = match source {
+            .Manual => name.clone(),
+            .Explicit => pane.explicit.clone(),
+            .Shell => .Some(shell(pane, tabs, home)),
+            .Fallback => .Some(fallback(tabs)),
+        }
+        if found is .Some(title) {
+            let title = app.platform.trim(title)
+            if !title.is_empty() { return first_chars(title, MAX_CHARS) }
+        }
+    }
+    fallback(tabs)
+}
+
+/// The first `n` characters of `s`.
+pub fn first_chars(s: str, n: u64) -> str {
+    let out = ""
+    let left = n
+    for c in s.chars() {
+        if left == 0 { break }
+        out.push_scalar(c)
+        left -= 1
+    }
+    out
+}
+
+/// Sorts an OSC 0/2 title: the explicit tab title (prefix removed), or the program's own.
+pub fn set(mut pane: app.pane.Pane, title: str, tabs: engine.config.TabsConfig) {
+    let prefix: view str = tabs.tab_title_explicit_prefix
+    if !prefix.is_empty() && title.starts_with(prefix) { pane.explicit = .Some(title[prefix.len()..].clone()) }
+    else { pane.title = title.clone() }
+}
+
+priv fn shell(pane: app.pane.Pane, tabs: engine.config.TabsConfig, home: str) -> str {
+    let .Some(running) = pane.command_running else { return pane.title.clone() }
+    if !tabs.tab_title_shell_integration { return pane.title.clone() }
+    if running {
+        let command = if pane.command_line is .Some(line) { one_line(line) } else { pane.title.clone() }
+        return resolve(tabs.tab_title_command_format, "", command)
+    }
+    let cwd = if pane.cwd is .Some(dir) { short(dir, home) } else { "" }
+    resolve(tabs.tab_title_prompt_format, cwd, "")
+}
+
+/// `s` with each run of white space as one space, and none at its ends.
+pub fn one_line(s: str) -> str { std.text.join(s.split_whitespace(), " ") }
+
+priv fn fallback(tabs: engine.config.TabsConfig) -> str {
+    let title = app.platform.trim(tabs.tab_title_fallback)
+    if title.is_empty() { "Terminal" } else { title.to_owned() }
+}
+
+/// `template` with `{cwd}` and `{command}` filled in.
+priv fn resolve(template: str, cwd: str, command: str) -> str {
+    template.replace("{cwd}", cwd).replace("{command}", command)
+}
+
+/// A directory as a prompt shows it: under the home directory with `~`.
+priv fn short(dir: str, home: str) -> str {
+    let home = if home.ends_with("/") { home[..home.len() - 1].clone() } else { home.clone() }
+    if home.is_empty() || !dir.starts_with(home) { return dir.clone() }
+    let rest: view str = dir[home.len()..]
+    if rest.is_empty() || rest == "/" { return "~" }
+    if !rest.starts_with("/") { return dir.clone() }
+    "~$rest"
+}
+
+priv fn label(pane: app.pane.Pane, tabs: engine.config.TabsConfig) -> str { titled(.None, pane, tabs, "") }
+
+priv fn named_pane(title: str, running: Option<bool>) -> app.pane.Pane {
+    let style = app.metrics.TextStyle {}
+    let m = app.metrics.Metrics {
+        style, ui: style, icons: style, cell_w: 8.0, cell_h: 18.0, pad: (8.0, 8.0)
+        underline: 15.0, strike: 9.0, overline: 2.0, stroke: 1.0, scale: 1.0
+    }
+    let pane = app.pane.Pane.new(1, .Some("/srv/www"), m)
+    pane.title = title.clone()
+    pane.command_running = running
+    pane
+}
+
+test "the shell title follows the prompt and the command" {
+    let tabs = engine.config.TabsConfig {}
+    assert label(named_pane("ignored", .Some(false)), tabs) == "/srv/www"
+    assert label(named_pane("cargo test", .Some(true)), tabs) == "cargo test"
+    // No marks: the program's title.
+    assert label(named_pane("vim", .None), tabs) == "vim"
+    assert label(named_pane("", .None), tabs) == "Terminal"
+    let tabs = engine.config.TabsConfig { tab_title_prompt_format: "in {cwd}", tab_title_command_format: "{command}!" }
+    assert label(named_pane("", .Some(false)), tabs) == "in /srv/www"
+    assert label(named_pane("make", .Some(true)), tabs) == "make!"
+    let p = named_pane("zsh", .Some(true))
+    p.command_line = .Some("cargo test --all")
+    // The command line the shell sent.
+    assert label(p, tabs) == "cargo test --all!"
+}
+
+test "explicit titles win under smart and static keeps the fallback" {
+    let tabs = engine.config.TabsConfig {}
+    let p = named_pane("", .None)
+    set(mut p, "termy:tab:Deploy", tabs)
+    set(mut p, "zsh", tabs)
+    assert p.explicit == .Some("Deploy")
+    assert label(p, tabs) == "Deploy"
+    tabs.tab_title_mode = .Shell
+    assert label(p, tabs) == "zsh"
+    tabs.tab_title_mode = .Static
+    tabs.tab_title_fallback = "Work"
+    assert label(p, tabs) == "Work"
+}
+
+test "home is a tilde" {
+    assert short("/home/me", "/home/me") == "~"
+    assert short("/home/me/src/termy", "/home/me/") == "~/src/termy"
+    assert short("/home/mel", "/home/me") == "/home/mel"
+    assert short("/etc", "/home/me") == "/etc"
+    assert short("/etc", "") == "/etc"
+}
