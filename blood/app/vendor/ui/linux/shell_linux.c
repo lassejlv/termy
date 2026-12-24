@@ -5,6 +5,7 @@
 // wayland_linux.c (Wayland xdg-shell + text-input-v3) and x11_linux.c (XCB + RandR).
 #define _POSIX_C_SOURCE 200809L
 #include "ui_linux.h"
+#include "termy_render.h"
 #include "../ui_ime.h"
 #include "../ui_inbox.h"
 
@@ -1156,6 +1157,15 @@ uint64_t blood_linux_set_visible(uint64_t host, uint64_t visible) {
     return 1;
 }
 
+// Termy: the retained blocks of the next frames (termy_blocks.c).
+uint64_t blood_linux_blocks(
+    uint64_t host, const BlockInst *list, uint64_t count, const QuadInst *quads, uint64_t quad_n, const TriInst *tris, uint64_t tri_n,
+    const StrokeInst *strokes, uint64_t stroke_n, const TextRun *runs, uint64_t run_n, const uint8_t *text, uint64_t text_n
+) {
+    BORROW_SHELL(s, host);
+    return s && s->gpu && ui_gpu_blocks(s->gpu, list, count, quads, quad_n, tris, tri_n, strokes, stroke_n, runs, run_n, text, text_n);
+}
+
 uint64_t blood_linux_toggle_fullscreen(uint64_t host) {
     BORROW_SHELL(s, host);
     return s ? toggle_fullscreen(s) : 0;
@@ -1812,6 +1822,14 @@ uint64_t blood_linux_present(
     return 0;
 }
 
+uint64_t blood_linux_blocks(
+    uint64_t host, const BlockInst *list, uint64_t count, const QuadInst *quads, uint64_t quad_n, const TriInst *tris, uint64_t tri_n,
+    const StrokeInst *strokes, uint64_t stroke_n, const TextRun *runs, uint64_t run_n, const uint8_t *text, uint64_t text_n
+) {
+    (void)host; (void)list; (void)count; (void)quads; (void)quad_n; (void)tris; (void)tri_n;
+    (void)strokes; (void)stroke_n; (void)runs; (void)run_n; (void)text; (void)text_n;
+    return 0;
+}
 uint64_t blood_linux_toggle_fullscreen(uint64_t host) {
     (void)host;
     errno = ENOSYS;

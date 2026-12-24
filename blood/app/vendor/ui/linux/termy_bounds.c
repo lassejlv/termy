@@ -126,7 +126,9 @@ static UiRect glyph_bounds(const UiFrame *f, const UiRect *clips, const GlyphIns
 }
 
 static UiRect image_bounds(const UiFrame *f, const UiRect *clips, const ImageInst *m) {
-    UiRect r = box_pixels(m->rect[0], m->rect[1], m->rect[0] + m->rect[2], m->rect[1] + m->rect[3], f->scale);
+    // The GPU rounds a corner to a 256th of a pixel, which can take in one more row of centres.
+    float slack = 1.0f / (128.0f * f->scale);
+    UiRect r = box_pixels(m->rect[0] - slack, m->rect[1] - slack, m->rect[0] + m->rect[2] + slack, m->rect[1] + m->rect[3] + slack, f->scale);
     return ui_rect_and(r, flags_bounds(f, clips, m->flags, &m->clip));
 }
 

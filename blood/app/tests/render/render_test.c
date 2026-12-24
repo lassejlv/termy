@@ -56,6 +56,8 @@ static void new_run(TextRun *t) {
         .rgba = { (uint8_t)rnd32(), (uint8_t)rnd32(), (uint8_t)rnd32(), below(3u) ? 255u : (uint8_t)rnd32() }, .loose = 1.0f };
     if (below(3u) == 0u) t->clip = box();
     if (below(4u) == 0u) t->shift = (blood_f32x2){ real(-3, 3), real(-3, 3) };
+    // A moving emoji's edge takes in what lies beside it in the atlas, which differs from 'a' to 'c'.
+    if (w == 5u) { t->loose = 0.0f; t->shift = (blood_f32x2){ 0 }; }
 }
 static void new_image(ImageInst *m) {
     *m = (ImageInst){ .rect = box(), .uv = { 0, 0, 1, 1 }, .tint = colour(), .image = 1u + below(3u), .flags = (below(2u) ? UI_FLAG_CLIP_INDEX | below(8u) << 16u : 0u) | layer() };
@@ -76,11 +78,12 @@ static void new_clip(ClipRect *c) {
 }
 
 static uint8_t picture[32 * 24 * 4];
-static void new_picture(UiGpu *a, UiGpu *b, uint32_t id) {
+static void new_picture(UiGpu *a, UiGpu *b, UiGpu *c, uint32_t id) {
     for (size_t i = 0; i < sizeof(picture); i++) picture[i] = (uint8_t)rnd32();
     uint32_t w = id == 1u ? 32u : 24u;
     (void)ui_gpu_upload_image(a, id, picture, sizeof(picture), w, 768u / w);
     (void)ui_gpu_upload_image(b, id, picture, sizeof(picture), w, 768u / w);
+    (void)ui_gpu_upload_image(c, id, picture, sizeof(picture), w, 768u / w);
 }
 
 static int failed;
@@ -88,6 +91,138 @@ static void check(bool ok, const char *what, uint32_t at) {
     if (ok) return;
     printf("render: %s (%u)\n", what, at);
     failed = 1;
+}
+
+// Rows of terminals: some content each, in bands of its own, and a frame's list of where some lie.
+#define ROWS 12u
+#define PLACES 10u
+typedef struct { QuadInst quads[5]; TriInst tris[2]; StrokeInst strokes[2]; TextRun runs[4]; uint32_t bands; uint64_t serial; } Row;
+static Row rows[ROWS];
+typedef struct { uint32_t row; float x, y; uint32_t clip, band; bool overlay; } Place;
+static Place places[PLACES];
+static uint64_t serials;
+
+static uint32_t next_band(uint32_t band, uint32_t bands) { return band + 1u < bands && below(2u) ? band + 1u : band; }
+static float half(float lo, float hi) { return (float)(int)(real(lo, hi) * 2.0f) * 0.5f; }
+static void new_row(Row *r) {
+    r->serial = ++serials;
+    r->bands = 1u + below(3u);
+    uint32_t band = 0u;
+    for (uint32_t i = 0; i < 5u; i++) {
+        band = next_band(band, r->bands);
+        r->quads[i] = (QuadInst){ .rect = { place(0, 150), place(0, 10), place(1, 60), place(1, 20) }, .flags = band << UI_FLAG_DRAW_BAND_SHIFT, .fill = colour() };
+        if (below(3u) == 0u) r->quads[i].radii = (blood_f16x4){ 4, 4, 4, 4 };
+    }
+    band = 0u;
+    for (uint32_t i = 0; i < 2u; i++) {
+        band = next_band(band, r->bands);
+        r->tris[i] = (TriInst){ .a = { real(0, 99), real(0, 20) }, .b = { real(0, 99), real(0, 20) }, .c = { real(0, 99), real(0, 20) },
+            .ink_a = colour(), .ink_b = colour(), .ink_c = colour(), .meta = { UI_NO_CLIP, band << UI_TRI_BAND_SHIFT, 0, 0 } };
+    }
+    band = 0u;
+    for (uint32_t i = 0; i < 2u; i++) {
+        band = next_band(band, r->bands);
+        r->strokes[i] = (StrokeInst){ .ctrl = { real(0, 99), real(0, 20), real(0, 99), real(0, 20) }, .end_w = { real(0, 99), real(0, 20), real(0.2f, 3), 100 },
+            .arc = { 0, 1, 0, 0 }, .ink = colour(), .meta = { UI_NO_CLIP, 128, 1u | band << UI_STROKE_BAND_SHIFT, 0 } };
+        if (below(3u) == 0u) { r->strokes[i].ctrl[2] = real(-3, 3); r->strokes[i].ctrl[3] = real(-7, 7); r->strokes[i].end_w[0] = real(1, 9); r->strokes[i].meta[3] = 2u; }
+    }
+    band = 0u;
+    for (uint32_t i = 0; i < 4u; i++) {
+        uint32_t w = below(8u), none = UI_NO_CLIP;
+        band = next_band(band, r->bands);
+        bool cells = below(2u) != 0u;
+        r->runs[i] = (TextRun){ .rect = { half(0, 150), half(0, 4), half(20, 90), half(14, 24) }, .byte_off = word_at[w], .byte_len = word_len[w],
+            .size_milli = (uint16_t)(16u * (8u + below(8u))), .face = (uint8_t)below(4u), .align = UI_RUN_CLIP_INDEX | UI_RUN_BANDED,
+            .rgba = { (uint8_t)rnd32(), (uint8_t)rnd32(), (uint8_t)rnd32(), 255u }, .fade_y = cells ? -8.0f : 0.0f };
+        float stretch = below(5u) ? 0.0f : 2.0f;
+        memcpy(&r->runs[i].clip, &none, 4u);
+        memcpy((uint8_t *)&r->runs[i].clip + 4, &band, 4u);
+        memcpy((uint8_t *)&r->runs[i].clip + 8, &stretch, 4u);
+    }
+}
+static void new_place(Place *p) {
+    *p = (Place){ .row = below(ROWS), .x = below(3u) ? (float)(int)real(0, 150) : half(0, 150), .y = below(3u) ? (float)(int)real(-9, 170) : half(-9, 170),
+        .clip = below(3u) ? UI_NO_CLIP : below(8u), .band = below(3u) ? 0u : below(4u), .overlay = below(4u) == 0u };
+}
+
+// Hands over the list, with the content of the rows 'g' has not got ('again': of all).
+static uint64_t held[PLACES + ROWS];
+static bool send_rows(UiGpu *g, uint32_t shown, bool again) {
+    static QuadInst q[PLACES * 5u]; static TriInst t[PLACES * 2u]; static StrokeInst s[PLACES * 2u]; static TextRun r[PLACES * 4u];
+    BlockInst list[PLACES];
+    uint32_t n = 0u;
+    if (again) { ui_blocks_free(g->blocks); g->blocks = NULL; }
+    for (uint32_t i = 0u; i < shown; i++) {
+        const Row *row = &rows[places[i].row];
+        bool has = false;
+        for (uint32_t k = 0u; k < PLACES && !again; k++) has |= held[k] == row->serial;
+        list[i] = (BlockInst){ .serial = row->serial, .x = places[i].x, .y = places[i].y, .clip = places[i].clip, .band = places[i].band,
+            .bands = row->bands, .flags = places[i].overlay ? UI_BLOCK_OVERLAY : 0u };
+        if (has) continue;
+        list[i].flags |= UI_BLOCK_FRESH;
+        list[i].quad_at = n * 5u; list[i].quad_n = 5u; list[i].tri_at = n * 2u; list[i].tri_n = 2u; list[i].stroke_at = n * 2u; list[i].stroke_n = 2u;
+        list[i].run_at = n * 4u; list[i].run_n = 4u; list[i].text_n = text_len;
+        memcpy(q + n * 5u, row->quads, sizeof(row->quads)); memcpy(t + n * 2u, row->tris, sizeof(row->tris));
+        memcpy(s + n * 2u, row->strokes, sizeof(row->strokes)); memcpy(r + n * 4u, row->runs, sizeof(row->runs));
+        n++;
+    }
+    if (!again) for (uint32_t i = 0u; i < PLACES; i++) held[i] = i < shown ? list[i].serial : 0u;
+    return ui_gpu_blocks(g, list, shown, q, n * 5u, t, n * 2u, s, n * 2u, r, n * 4u, (const uint8_t *)text, text_len);
+}
+
+// The frame with its rows written among its own instances, as the macOS host gets it.
+typedef struct { QuadInst quads[N + PLACES * 5u]; TextRun runs[RUNS + PLACES * 4u]; StrokeInst strokes[8u + PLACES * 2u]; TriInst tris[8u + PLACES * 2u]; } Flat;
+static Flat flat;
+static uint64_t draw_flat(UiGpu *g, const Scene *from, uint32_t shown) {
+    memcpy(flat.quads, from->quads, sizeof(from->quads)); memcpy(flat.runs, from->runs, sizeof(from->runs));
+    memcpy(flat.strokes, from->strokes, sizeof(from->strokes)); memcpy(flat.tris, from->tris, sizeof(from->tris));
+    for (uint32_t i = 0u; i < shown; i++) {
+        const Place *p = &places[i];
+        const Row *row = &rows[p->row];
+        for (uint32_t k = 0u; k < 5u; k++) {
+            QuadInst v = row->quads[k];
+            v.rect[0] += p->x; v.rect[1] += p->y;
+            v.flags += p->band << UI_FLAG_DRAW_BAND_SHIFT;
+            v.flags |= p->overlay ? UI_FLAG_OVERLAY : 0u;
+            // A clip with round corners is named, another written out, as the encoder does.
+            const ClipRect *clip = p->clip != UI_NO_CLIP ? &from->clips[p->clip] : NULL;
+            if (clip && clip->radii[0] > 0.0f) v.flags |= UI_FLAG_CLIP_INDEX | p->clip << 16u;
+            else if (clip) v.clip = clip->rect;
+            flat.quads[N + i * 5u + k] = v;
+        }
+        for (uint32_t k = 0u; k < 2u; k++) {
+            TriInst v = row->tris[k];
+            v.a += (blood_f32x2){ p->x, p->y }; v.b += (blood_f32x2){ p->x, p->y }; v.c += (blood_f32x2){ p->x, p->y };
+            v.meta[0] = p->clip;
+            v.meta[1] += p->band << UI_TRI_BAND_SHIFT;
+            v.meta[1] |= p->overlay ? UI_FLAG_OVERLAY : 0u;
+            flat.tris[8u + i * 2u + k] = v;
+            StrokeInst s = row->strokes[k];
+            s.ctrl[0] += p->x; s.ctrl[1] += p->y;
+            if (s.meta[3] != 2u) { s.ctrl[2] += p->x; s.ctrl[3] += p->y; s.end_w[0] += p->x; s.end_w[1] += p->y; }
+            s.meta[0] = p->clip;
+            s.meta[2] += p->band << UI_STROKE_BAND_SHIFT;
+            s.meta[2] |= p->overlay ? UI_STROKE_OVERLAY : 0u;
+            flat.strokes[8u + i * 2u + k] = s;
+        }
+        for (uint32_t k = 0u; k < 4u; k++) {
+            TextRun v = row->runs[k];
+            uint32_t band = ui_run_band(&v) + p->band;
+            float origin = p->x;
+            v.rect[0] += p->x; v.rect[1] += p->y;
+            memcpy(&v.clip, &p->clip, 4u);
+            memcpy((uint8_t *)&v.clip + 4, &band, 4u);
+            memcpy((uint8_t *)&v.clip + 12, &origin, 4u);
+            v.align |= p->overlay ? UI_RUN_OVERLAY : 0u;
+            flat.runs[RUNS + i * 4u + k] = v;
+        }
+    }
+    static ImageInst images[4];
+    static ClipRect clips[8];
+    memcpy(images, from->images, sizeof(images));
+    memcpy(clips, from->clips, sizeof(clips));
+    return ui_gpu_render_scene(g, flat.tris, 8u + shown * 2u, flat.quads, N + shown * 5u, flat.runs, RUNS + shown * 4u, (const uint8_t *)text, text_len,
+        flat.strokes, 8u + shown * 2u, images, 4u, clips, 8u, 0.0f);
 }
 
 static uint64_t draw_scene(UiGpu *g, Scene *s) {
@@ -134,26 +269,34 @@ int main(void) {
     for (uint32_t i = 0; i < RUNS; i++) new_run(&now.runs[i]);
     for (uint32_t i = 0; i < 4u; i++) new_image(&now.images[i]);
 
-    // 'a' draws what changed, 'b' everything.
-    UiGpu *a = ui_gpu_create(NULL, W, H, 1.0f), *b = ui_gpu_create(NULL, W, H, 1.0f);
-    if (!a || !b) {
+    for (uint32_t i = 0; i < ROWS; i++) new_row(&rows[i]);
+    for (uint32_t i = 0; i < PLACES; i++) new_place(&places[i]);
+
+    // 'a' draws what changed, 'b' everything, 'c' everything without blocks.
+    UiGpu *a = ui_gpu_create(NULL, W, H, 1.0f), *b = ui_gpu_create(NULL, W, H, 1.0f), *c = ui_gpu_create(NULL, W, H, 1.0f);
+    if (!a || !b || !c) {
         printf("render: no GPU to draw on; blood/app/setup.sh installs a software Vulkan driver\n");
         return 1;
     }
     check_small(a);
-    new_picture(a, b, 1u);
-    new_picture(a, b, 2u);
+    new_picture(a, b, c, 1u);
+    new_picture(a, b, c, 2u);
     uint32_t partial = 0u, still = 0u;
     for (uint32_t frame = 0; frame < FRAMES; frame++) {
         uint32_t changes = frame % 7u == 0u ? 0u : 1u + below(3u);
         for (uint32_t i = 0; i < changes; i++) {
-            switch (below(12u)) {
+            switch (below(18u)) {
                 case 0u: case 1u: case 2u: new_quad(&now.quads[below(N)]); break;
                 case 3u: new_image(&now.images[below(4u)]); break;
                 case 4u: new_stroke(&now.strokes[below(8u)]); break;
                 case 5u: new_tri(&now.tris[below(8u)]); break;
-                case 6u: if (below(8u) == 0u) new_clip(&now.clips[below(8u)]); else if (below(8u) == 0u) new_picture(a, b, 1u + below(2u)); break;
+                case 6u: if (below(8u) == 0u) new_clip(&now.clips[below(8u)]); else if (below(8u) == 0u) new_picture(a, b, c, 1u + below(2u)); break;
                 case 7u: { uint32_t x = below(N), y = below(N); QuadInst q = now.quads[x]; now.quads[x] = now.quads[y]; now.quads[y] = q; break; }
+                case 8u: case 9u: new_row(&rows[below(ROWS)]); break;
+                case 10u: case 11u: new_place(&places[below(PLACES)]); break;
+                // The rows scroll.
+                case 12u: for (uint32_t k = 0u; k < PLACES; k++) places[k].y += 12.0f; break;
+                case 13u: { Place first = places[0]; memmove(places, places + 1, sizeof(places) - sizeof(first)); places[PLACES - 1u] = first; break; }
                 default: new_run(&now.runs[below(RUNS)]); break;
             }
         }
@@ -161,12 +304,16 @@ int main(void) {
         bool clear = frame / 100u % 2u == 1u;
         ui_gpu_resize(a, W, H, scale);
         ui_gpu_resize(b, W, H, scale);
+        ui_gpu_resize(c, W, H, scale);
         ui_gpu_set_transparent(a, clear);
         ui_gpu_set_transparent(b, clear);
+        ui_gpu_set_transparent(c, clear);
         ui_damage_forget(&b->damage);
         b->kept = false;
         uint32_t before = a->frame_ix;
         whole_now = now;
+        uint32_t shown = PLACES - frame / 150u % 3u;
+        if (!send_rows(a, shown, false) || !send_rows(b, shown, true)) { printf("render: frame %u: the rows were not taken\n", frame); return 1; }
         if (!draw_scene(a, &now) || !draw_scene(b, &whole_now)) { printf("render: frame %u was not drawn\n", frame); return 1; }
         partial += a->kept && a->frame_ix != before;
         still += a->frame_ix == before;
@@ -178,12 +325,23 @@ int main(void) {
             printf("render: frame %u at scale %.1f: pixel %u,%u is %08x, drawn whole %08x\n", frame, (double)scale, i % w, i / w, kept[i], whole[i]);
             return 1;
         }
+        if (frame % 3u != 0u) continue;
+        ui_damage_forget(&c->damage);
+        c->kept = false;
+        if (!draw_flat(c, &now, shown) || read_into(c, kept) != n) { printf("render: frame %u was not drawn without rows\n", frame); return 1; }
+        if (memcmp(kept, whole, (size_t)n * 4u) != 0) {
+            uint32_t i = 0u, w = a->px_w;
+            while (kept[i] == whole[i]) i++;
+            printf("render: frame %u at scale %.1f: pixel %u,%u is %08x with rows, written out %08x\n", frame, (double)scale, i % w, i / w, whole[i], kept[i]);
+            return 1;
+        }
     }
     check(partial > FRAMES / 3u, "few frames were drawn in part", partial);
     check(still >= FRAMES / 7u - 20u, "frames like the last one were drawn again", still);
 
     ui_gpu_destroy(a);
     ui_gpu_destroy(b);
+    ui_gpu_destroy(c);
     if (!failed) printf("render: %u random frames, %u drawn in part and %u not at all, each as if drawn whole\n", FRAMES, partial, still);
     return failed;
 }

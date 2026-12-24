@@ -221,6 +221,7 @@ pub fn ShellCore.open_host(w: u64, h: u64, title: [u8], flags: u64, theme: ui.to
     let core = ui.engine.ShellCore.new(0u64, theme)
     core.handle = handle
     if handle != 0u64 { core.gpu.plan.device_gen = handle }
+    core.fb.keeps_blocks = handle != 0u64 && std.os.target() is .Linux
     core
 }
 
@@ -233,6 +234,7 @@ pub fn ShellCore.adopt_host(handle: u64, theme: ui.tokens.Theme) -> ui.engine.Sh
     let core = ui.engine.ShellCore.new(0u64, theme)
     core.handle = adopted
     if adopted != 0u64 { core.gpu.plan.device_gen = adopted }
+    core.fb.keeps_blocks = adopted != 0u64 && std.os.target() is .Linux
     core
 }
 

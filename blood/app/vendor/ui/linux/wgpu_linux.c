@@ -125,6 +125,7 @@ struct UiGpu {
     UiDraw              draws[UI_MAX_DRAWS];
     uint32_t            draw_n;
     UiDamage            damage;
+    UiBlocks           *blocks;
     uint64_t            text_epoch;
     atomic_bool         lost_pixels;
     bool                sent;
@@ -913,8 +914,13 @@ static void put_draw(UiGpu *g, UiDrawKind kind, uint32_t first, uint32_t count) 
     if (count != 0u && g->draw_n < UI_MAX_DRAWS) g->draws[g->draw_n++] = (UiDraw){ kind, first, count };
 }
 
+// The place of a band of the blocks among them.
+static void put_blocks(UiGpu *g, UiDrawKind kind, bool overlay, uint32_t band) {
+    if (g->blocks) put_draw(g, kind, band, overlay ? 2u : 1u);
+}
+
 static void put_layer(
-    UiGpu *g,
+    UiGpu *g, bool overlay,
     uint32_t q_start, uint32_t q_count,
     uint32_t t_start, uint32_t t_count,
     uint32_t i_start, uint32_t i_count,
@@ -926,10 +932,14 @@ static void put_layer(
 ) {
     if (max_band == 0u) {
         put_draw(g, UI_DRAW_QUADS, q_start, q_count);
+        put_blocks(g, UI_DRAW_BLOCK_QUADS, overlay, 0u);
         put_draw(g, UI_DRAW_TRIS, t_start, t_count);
+        put_blocks(g, UI_DRAW_BLOCK_TRIS, overlay, 0u);
         put_draw(g, UI_DRAW_IMAGES, i_start, i_count);
         put_draw(g, UI_DRAW_STROKES, s_start, s_count);
+        put_blocks(g, UI_DRAW_BLOCK_STROKES, overlay, 0u);
         put_draw(g, UI_DRAW_GLYPHS, g_start, g_count);
+        put_blocks(g, UI_DRAW_BLOCK_GLYPHS, overlay, 0u);
         return;
     }
     uint32_t qi = q_start, qe = q_start + q_count;
@@ -940,11 +950,13 @@ static void put_layer(
         uint32_t end = ui_quad_band_end(g->quads, qi, qe, b);
         put_draw(g, UI_DRAW_QUADS, qi, end - qi);
         qi = end;
+        put_blocks(g, UI_DRAW_BLOCK_QUADS, overlay, b);
         if (ti < te) {
             end = ui_tri_band_end(g->tris, ti, te, b);
             put_draw(g, UI_DRAW_TRIS, ti, end - ti);
             ti = end;
         }
+        put_blocks(g, UI_DRAW_BLOCK_TRIS, overlay, b);
         end = ui_image_band_end(g->imgs, ii, ie, b);
         put_draw(g, UI_DRAW_IMAGES, ii, end - ii);
         ii = end;
@@ -953,7 +965,9 @@ static void put_layer(
             put_draw(g, UI_DRAW_STROKES, si, end - si);
             si = end;
         }
+        put_blocks(g, UI_DRAW_BLOCK_STROKES, overlay, b);
         if (ui_band_mask_has(g_mask, b)) put_draw(g, UI_DRAW_GLYPHS, g_first[b], g_count_by_band[b]);
+        put_blocks(g, UI_DRAW_BLOCK_GLYPHS, overlay, b);
     }
 }
 
@@ -977,6 +991,7 @@ static void keep_touched(UiGpu *g, const UiFrame *f, const UiRect *rects, uint32
     const UiRect *at = f->bounds;
     for (uint32_t k = 0u; k < g->draw_n; k++) {
         UiDraw w = g->draws[k];
+        if (w.kind >= UI_DRAW_BLOCK_QUADS) { g->draws[out++] = w; continue; }
         if (w.kind == UI_DRAW_STROKES) { g->draws[out++] = w; at += w.count; continue; }
         uint32_t first = n[w.kind], to = first;
         for (uint32_t i = w.first; i < w.first + w.count; i++) {
@@ -1002,6 +1017,43 @@ static uint32_t drawn(const UiGpu *g, uint32_t kind) {
     uint32_t end = 0u;
     for (uint32_t i = 0u; i < g->draw_n; i++) if (g->draws[i].kind == kind && g->draws[i].first + g->draws[i].count > end) end = g->draws[i].first + g->draws[i].count;
     return end;
+}
+
+// Termy: writes the blocks that reach one of the rectangles behind the frame's own instances, 'sn' of
+// them strokes, and puts draws of them where the list has their bands.
+static void place_blocks(UiGpu *g, const UiRect *rects, uint32_t count, uint32_t fb_cn, uint32_t *cn, uint32_t sn) {
+    uint32_t quads = drawn(g, UI_DRAW_QUADS), tris = drawn(g, UI_DRAW_TRIS), glyphs = drawn(g, UI_DRAW_GLYPHS), strokes = sn, out = 0u;
+    ui_blocks_touch(g->blocks, rects, count);
+    for (uint32_t k = 0u; k < g->draw_n; k++) {
+        UiDraw w = g->draws[k];
+        bool overlay = w.count == 2u;
+        uint32_t first, end, kind;
+        switch (w.kind) {
+            case UI_DRAW_BLOCK_QUADS:
+                kind = UI_DRAW_QUADS;
+                first = quads;
+                end = quads = ui_blocks_quads(g->blocks, overlay, w.first, g->clips, fb_cn, g->quads, quads, MAX_QUADS);
+                break;
+            case UI_DRAW_BLOCK_TRIS:
+                kind = UI_DRAW_TRIS;
+                first = tris;
+                end = tris = ui_blocks_tris(g->blocks, overlay, w.first, fb_cn, g->tris, tris, g->tris ? MAX_TRIS : 0u);
+                break;
+            case UI_DRAW_BLOCK_STROKES:
+                kind = UI_DRAW_STROKES;
+                first = strokes;
+                end = strokes = ui_blocks_strokes(g->blocks, overlay, w.first, fb_cn, g->strokes, strokes, g->strokes ? MAX_STROKES : 0u);
+                break;
+            case UI_DRAW_BLOCK_GLYPHS:
+                kind = UI_DRAW_GLYPHS;
+                first = glyphs;
+                end = glyphs = ui_blocks_glyphs(g->blocks, overlay, w.first, g->clips, fb_cn, cn, MAX_CLIPS, g->glyphs, glyphs, MAX_GLYPHS);
+                break;
+            default: g->draws[out++] = w; continue;
+        }
+        if (end > first) g->draws[out++] = (UiDraw){ kind, first, end - first };
+    }
+    g->draw_n = out;
 }
 
 // The view this frame draws into: the offscreen target, or the swapchain's next texture. Retries
@@ -1041,6 +1093,13 @@ static uint64_t present_elapsed_us(bool presented, uint64_t t0, uint64_t t1) {
     return us > 0uLL ? us : 1uLL;
 }
 
+bool ui_gpu_blocks(
+    UiGpu *g, const BlockInst *list, uint64_t count, const QuadInst *quads, uint64_t quad_n, const TriInst *tris, uint64_t tri_n,
+    const StrokeInst *strokes, uint64_t stroke_n, const TextRun *runs, uint64_t run_n, const uint8_t *text, uint64_t text_n
+) {
+    return g && ui_blocks_take(&g->blocks, list, count, quads, quad_n, tris, tri_n, strokes, stroke_n, runs, run_n, text, text_n);
+}
+
 uint64_t ui_gpu_render_scene(
     UiGpu *g,
     const TriInst *tris, uint32_t tri_count,
@@ -1059,6 +1118,7 @@ uint64_t ui_gpu_render_scene(
     ui_text_begin_frame(g->text);
     if (g->text_epoch != ui_text_epoch(g->text)) ui_damage_forget(&g->damage);
     g->text_epoch = ui_text_epoch(g->text);
+    (void)ui_blocks_shape(g->blocks, g->text, g->scale);
 
     uint32_t base_mask[UI_BAND_MASK_WORDS] = { 0 };
     uint32_t ov_mask[UI_BAND_MASK_WORDS] = { 0 };
@@ -1166,6 +1226,21 @@ uint64_t ui_gpu_render_scene(
         ui_band_mask_or(ov_mask, ov_g_mask);
     }
 
+    // Termy: the blocks join the bands of their layer.
+    uint32_t block_band = ui_blocks_bands(g->blocks, false, base_mask);
+    if (block_band > base_max_band) base_max_band = block_band;
+    block_band = ui_blocks_bands(g->blocks, true, ov_mask);
+    if (block_band > ov_max_band) ov_max_band = block_band;
+    // Their triangles and strokes go behind the frame's own.
+    if (!g->tris && ui_blocks_have(g->blocks, UI_DRAW_TRIS)) g->tris = calloc(MAX_TRIS, sizeof(TriInst));
+    if (ui_blocks_have(g->blocks, UI_DRAW_STROKES)) {
+        if (!g->strokes) g->strokes = calloc(MAX_STROKES, sizeof(StrokeInst));
+        if (strokes_sorted && g->strokes) {
+            if (sn) memcpy(g->strokes, strokes, (size_t)sn * sizeof(StrokeInst));
+            strokes_sorted = false;
+        }
+    }
+
     uint32_t cn = fb_cn;
     uint32_t base_g_first[UI_MAX_DRAW_BAND + 1u];
     uint32_t base_g_count[UI_MAX_DRAW_BAND + 1u];
@@ -1179,10 +1254,10 @@ uint64_t ui_gpu_render_scene(
         ov_max_band ? ov_g_first : NULL, ov_max_band ? ov_g_count : NULL);
     const StrokeInst *s_src = strokes_sorted ? strokes : g->strokes;
     g->draw_n = 0u;
-    put_layer(g, 0u, base_q, 0u, base_t, 0u, base_i, s_src, 0u, base_s, 0u, base_g,
+    put_layer(g, false, 0u, base_q, 0u, base_t, 0u, base_i, s_src, 0u, base_s, 0u, base_g,
         base_max_band, base_mask, base_g_mask,
         base_max_band ? base_g_first : NULL, base_max_band ? base_g_count : NULL);
-    put_layer(g, base_q, ov_q, base_t, ov_t, base_i, ov_i, s_src, base_s, ov_s, base_g, ov_g,
+    put_layer(g, true, base_q, ov_q, base_t, ov_t, base_i, ov_i, s_src, base_s, ov_s, base_g, ov_g,
         ov_max_band, ov_mask, ov_g_mask,
         ov_max_band ? ov_g_first : NULL, ov_max_band ? ov_g_count : NULL);
 
@@ -1190,7 +1265,7 @@ uint64_t ui_gpu_render_scene(
     UiFrame frame = {
         .quads = g->quads, .tris = g->tris, .images = g->imgs, .strokes = s_src, .glyphs = g->glyphs, .clips = g->clips,
         .clip_count = cn, .draws = g->draws, .draw_count = g->draw_n, .image_serials = g->serials, .image_count = MAX_IMAGES + UI_MAX_EXTERNAL,
-        .scale = g->scale, .px_w = g->px_w, .px_h = g->px_h,
+        .scale = g->scale, .px_w = g->px_w, .px_h = g->px_h, .blocks = g->blocks,
     };
     // A hook draws over the whole target, which is then no longer the last frame.
     if (g->post_next) ui_damage_forget(&g->damage);
@@ -1209,6 +1284,7 @@ uint64_t ui_gpu_render_scene(
     g->kept = keep;
     if (whole) changed = 1u, rects[0] = all;
     else keep_touched(g, &frame, rects, changed);
+    if (g->blocks) place_blocks(g, rects, changed, fb_cn, &cn, sn);
     base_q = drawn(g, UI_DRAW_QUADS);
     uint32_t upload_cn = cn;
     if (cn < g->prev_clip_count) {
@@ -1273,6 +1349,7 @@ uint64_t ui_gpu_render_scene(
     if (tn) wgpuQueueWriteBuffer(g->queue, g->tri_buf, 0, g->tris, (size_t)tn * sizeof(TriInst));
     if (qn) wgpuQueueWriteBuffer(g->queue, g->quad_buf, 0, g->quads, (size_t)qn * sizeof(QuadInst));
     if (in_n) wgpuQueueWriteBuffer(g->queue, g->image_buf, 0, g->imgs, (size_t)in_n * sizeof(ImageInst));
+    sn = drawn(g, UI_DRAW_STROKES);
     if (sn) {
         if (strokes_sorted) {
             wgpuQueueWriteBuffer(g->queue, g->stroke_buf, 0, strokes, (size_t)sn * sizeof(StrokeInst));
@@ -1714,6 +1791,7 @@ void ui_gpu_destroy(UiGpu *g) {
 #endif
     ui_text_destroy(g->text);
     ui_damage_free(&g->damage);
+    ui_blocks_free(g->blocks);
     free(g->quads); free(g->glyphs); free(g->clips); free(g->tris); free(g->strokes); free(g->imgs);
     free(g);
 }
@@ -1737,6 +1815,14 @@ void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale)
     (void)g; (void)width_pt; (void)height_pt; (void)scale;
 }
 
+bool ui_gpu_blocks(
+    UiGpu *g, const BlockInst *list, uint64_t count, const QuadInst *quads, uint64_t quad_n, const TriInst *tris, uint64_t tri_n,
+    const StrokeInst *strokes, uint64_t stroke_n, const TextRun *runs, uint64_t run_n, const uint8_t *text, uint64_t text_n
+) {
+    (void)g; (void)list; (void)count; (void)quads; (void)quad_n; (void)tris; (void)tri_n;
+    (void)strokes; (void)stroke_n; (void)runs; (void)run_n; (void)text; (void)text_n;
+    return false;
+}
 uint64_t ui_gpu_render_scene(
     UiGpu *g,
     const TriInst *tris, uint32_t tri_count,

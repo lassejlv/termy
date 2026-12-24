@@ -1264,6 +1264,21 @@ priv fn flush_ime(mut sh: ui.Window) needs { ui.WindowHost } {
     }
 }
 
+/// Hands the host the frame's blocks. One that could not take them is sent all of them next time.
+@budget(max_heap_allocs: 0)
+priv fn send_blocks(mut sh: ui.Window) needs { ui.WindowHost } {
+    if !sh.core.fb.keeps_blocks || (sh.core.fb.blocks.list.is_empty() && sh.core.fb.blocks.held.is_empty()) { return }
+    let host = sh.core.host_handle()
+    let took = match std.os.target() {
+        .Linux => ui.WindowHost.blocks(
+            host, sh.core.fb.blocks.list.view_of(), sh.core.fb.blocks.quads.view_of(), sh.core.fb.blocks.tris.view_of()
+            sh.core.fb.blocks.strokes.view_of(), sh.core.fb.blocks.runs.view_of(), sh.core.fb.blocks.text.view_of(),
+        )
+        _ => 0u64
+    }
+    sh.core.fb.blocks.sent(took == 1u64)
+}
+
 priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.FrameKind, active: bool, animating: bool, req_flags: u64) -> u64 needs { ui.WindowHost } {
     if sh.core.host_handle() == 0u64 { return 0u64 }
     if sh.core.fullscreen {
@@ -1286,6 +1301,7 @@ priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.Fr
     if onscreen { sh.last_onscreen_active = active; sh.frames_shown += 1 }
     let prev = ui.WindowHost.gpu_fence(sh.core.host_handle(), 0)
     let frame_text: [u8] = if sh.core.fb.text.len() > 0u64 { sh.core.fb.text.view_of() } else { text_bytes }
+    send_blocks(mut sh)
     let us = ui.WindowHost.present_frame(
         sh.core.host_handle(),
         sh.core.fb.quads.view_of(),

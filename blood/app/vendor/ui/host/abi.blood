@@ -611,6 +611,18 @@ pub extern service WindowHost {
     /// macOS: a menu of the `set_menu` strings with its top left at a point of the window. It opens
     /// after this returns, and a note says what was picked.
     fn popup_menu(host: u64, x: f32, y: f32, items: [u8]) -> u64 = "blood_ui_popup_menu"
+    /// Linux: the retained blocks of the next frame (`gpu/block.blood`), in place of the ones before.
+    /// Their content comes with the first list that names them. 0 when the host could not keep them.
+    @target(os: "linux")
+    fn blocks(
+        host: u64,
+        list: [ui.engine.BlockInst],
+        quads: [ui.engine.QuadInst],
+        tris: [ui.engine.TriInst],
+        strokes: [ui.engine.StrokeInst],
+        runs: [ui.engine.TextRun],
+        text: [u8],
+    ) -> u64 = "blood_linux_blocks"
 }
 
 /// Raw native-pointer binding for `Window.bind_external`. Kept separate from `WindowHost`
@@ -635,6 +647,8 @@ priv fn host_abi_c_protos() -> str {
     for line in std.text.lines(ui.C_for_WindowHost()) {
         if !line.starts_with("extern ") { continue }
         if line == "extern void blood_ui_live_relayout_cb(void);" { continue }
+        // Termy: Linux alone has it, and declares it in linux/termy_render.h.
+        if std.text.contains(line, " blood_linux_blocks(") { continue }
         let s: str = std.text.replace(line, "blood_cfn_t on_live", "UiLiveEventFn on_live")
         out.push(std.text.replace(s, ", size_t ", ", uint64_t "))
         out.push("\n")

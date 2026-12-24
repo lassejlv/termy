@@ -177,10 +177,11 @@ fn BlockBuffers.clear(mut b: BlockBuffers) {
     b.text.clear()
 }
 
-/// The host has the blocks of the list, and no others.
-fn BlockBuffers.sent(mut b: BlockBuffers) {
+/// The host has the blocks of the list and no others, or none.
+@budget(max_heap_allocs: 0)
+fn BlockBuffers.sent(mut b: BlockBuffers, took: bool) {
     b.held.clear()
-    for i in b.list { b.held.push(i.serial) }
+    if took { for i in b.list { b.held.push(i.serial) } }
 }
 
 /// Whether the host has block `k` of the list.
@@ -280,6 +281,7 @@ fn FrameBuffers.block_room(mut fb: ui.engine.FrameBuffers, decl: ui.engine.Decl)
     if fb.keeps_blocks {
         grow_vec(mut fb.blocks.list, decl.blocks.len())
         grow_vec(mut fb.blocks.from, decl.blocks.len())
+        grow_vec(mut fb.blocks.held, decl.blocks.len())
         return n
     }
     for at in decl.blocks {
@@ -404,7 +406,7 @@ pub fn BlockPaint.rect(mut p: BlockPaint, mark: ui.PaintRect) {
     ))
 }
 
-/// Text, as `View.paint_text` but without pins or shifts.
+/// Text, as `View.paint_text` but without pins, shifts or a fade.
 pub fn BlockPaint.text(mut p: BlockPaint, text: str, mark: ui.PaintText) {
     let size = mark.font.effective_pt()
     if !mark.valid() || text.is_empty() || !(mark.color.a > 0.0 && size > 0.0 && mark.at.w > 0.0 && mark.at.h > 0.0) { return }
@@ -421,7 +423,7 @@ pub fn BlockPaint.text(mut p: BlockPaint, text: str, mark: ui.PaintText) {
         linear_to_srgb_u8(mark.color.r), linear_to_srgb_u8(mark.color.g), linear_to_srgb_u8(mark.color.b), alpha,
     )
     run.clip = std.simd.f32x4.from_array([std.f32.from_bits(ui.engine.NO_CLIP), std.f32.from_bits(band), if mark.stretch_x > 1.0 { mark.stretch_x } else { 0.0 }, 0.0])
-    run.fade_y = if mark.cell_w > 0.0 { 0.0 - mark.cell_w } else { mark.fade_y }
+    run.fade_y = 0.0 - mark.cell_w
     p.block.runs.push(run)
     p.block.inks.push(ui.engine.lin_y(mark.color))
     std.buf.push_str(mut p.block.text.items, text)
