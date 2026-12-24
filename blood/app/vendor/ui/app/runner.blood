@@ -1192,8 +1192,10 @@ priv fn compute_wait_ms<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 {
         r.idle_wait_ms
     }
     // Cap multi-window wait so secondary windows without a shared wake queue do not stall indefinitely.
-    // Termy: Linux waits for all windows at once.
-    if r.live.len() > 1u64 && !std.os.linux() && cap > ui.app.ACTIVE_WAIT_MS {
+    // Termy: Linux waits for all windows at once (blood_ui_wait), and so does macOS, where the first
+    // window's poll sleeps on NSApp's one queue: any window's event ends it, and a wake posted from
+    // another thread too.
+    if r.live.len() > 1u64 && !std.os.linux() && !std.os.macos() && cap > ui.app.ACTIVE_WAIT_MS {
         cap = ui.app.ACTIVE_WAIT_MS
     }
     let best = ui.Wakeup.wait_ms(r.sh.wakeup(), r.now_ns(), cap)
