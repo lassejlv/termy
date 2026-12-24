@@ -85,6 +85,12 @@ impl engine.snapshot.Wire for Prompt {
 
 /// The options of a primary OSC 133;A or N, which replace the previous prompt's.
 priv fn Prompt.set_options(mut p: Prompt, options: [u8]) {
+    if options.is_empty() {
+        p.redraw = .All
+        p.special_keys = false
+        p.click = .Off
+        return
+    }
     let redraw = prompt_option(options, b"redraw")
     p.redraw = if redraw == b"0" { .Never } else if redraw == b"last" { .Last } else { .All }
     p.special_keys = prompt_option(options, b"special_key") == b"1"
@@ -109,14 +115,13 @@ pub fn Terminal.fresh_line(mut t: Terminal) {
 
 /// OSC 133;A and N (`fresh`) or P: a prompt starts on the cursor row; returns its mark.
 pub fn Terminal.prompt_start(mut t: Terminal, options: [u8], fresh: bool) -> engine.grid.ShellMarks {
-    let kind = field_value(options, ';', b"k")
+    let kind: Option<[u8]> = if options.is_empty() { .None } else { field_value(options, ';', b"k") }
     let primary = kind.is_none() || kind is .Some(k) && k == b"i"
     if fresh {
         // A new prompt starts its own line: output that wrapped onto this row stays a line
         // of its own when the screen reflows.
         if t.cursor.x == 0 && t.cursor.y > 0 {
-            let above = t.grid.row_mut(t.cursor.y - 1)
-            above.set_wrapped(false)
+            t.grid.end_line(t.cursor.y - 1)
         }
         if primary { t.prompt.set_options(options) }
     }
@@ -130,9 +135,8 @@ pub fn Terminal.prompt_start(mut t: Terminal, options: [u8], fresh: bool) -> eng
 
 /// OSC 133;B, and I (`to_eol`): the command line starts.
 pub fn Terminal.input_start(mut t: Terminal, to_eol: bool) {
-    let line = t.cursor_line()
     t.prompt.active = true
-    t.prompt.eol = if to_eol { .Some(line) } else { .None }
+    t.prompt.eol = if to_eol { .Some(t.cursor_line()) } else { .None }
 }
 
 /// OSC 133;C: the command runs; kitty's `cmdline` and `cmdline_url` say what it is.

@@ -47,23 +47,33 @@ pub fn TabStops.clear_all(mut t: TabStops) { for word in mut t.bits { word = 0 }
 pub fn TabStops.is_set(t: TabStops, x: u16) -> bool { t.bits[x.to_u64() / 64] & 1u64 << (x % 64) != 0 }
 
 /// Next stop after `x`, or `limit` when none comes first.
+@overflow(wrap)
 pub fn TabStops.next(t: TabStops, x: u16, limit: u16) -> u16 {
-    let c = x + 1
-    while c < limit {
-        if t.is_set(c) { return c }
-        c += 1
+    if x >= limit || x + 1 == limit { return std.num.max(limit, x) }
+    let from = x.to_u64() + 1
+    let word = from / 64
+    let bits = t.bits[word] >> (from % 64).to_u8() << (from % 64).to_u8()
+    while bits == 0 && (word + 1) * 64 < limit {
+        word += 1
+        bits = t.bits[word]
     }
-    std.num.max(limit, x)
+    if bits == 0 { return limit }
+    std.num.min(word * 64 + bits.trailing_zeros(), limit.to_u64()).to_u16()
 }
 
 /// Previous stop before `x`, or `limit` when none comes first.
+@overflow(wrap)
 pub fn TabStops.prev(t: TabStops, x: u16, limit: u16) -> u16 {
-    let c = x
-    while c > limit {
-        c -= 1
-        if t.is_set(c) { return c }
+    if x <= limit { return std.num.min(limit, x) }
+    let last = x.to_u64() - 1
+    let word = last / 64
+    let bits = t.bits[word] << (63 - last % 64).to_u8() >> (63 - last % 64).to_u8()
+    while bits == 0 && word * 64 > limit {
+        word -= 1
+        bits = t.bits[word]
     }
-    std.num.min(limit, x)
+    if bits == 0 { return limit }
+    std.num.max(word * 64 + 63 - bits.leading_zeros(), limit.to_u64()).to_u16()
 }
 
 test "default stops and resize" {
@@ -78,4 +88,33 @@ test "default stops and resize" {
     t.resize(30)
     assert t.next(0, 29) == 5
     assert t.next(5, 29) == 24
+}
+
+test "stops across words match a column by column search" {
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15
+    let wrong: u64 = 0
+    for _ in 0..200u64 {
+        seed = (seed ^ seed << 13) & std.u64.MAX
+        seed ^= seed >> 7
+        seed ^= seed << 17
+        let cols = (1 + seed % 200).to_u16()
+        let t = TabStops.new(cols)
+        let set: Vec<bool> = Vec.filled(cols.to_u64(), false)
+        t.clear_all()
+        for i in 0..(seed >> 20) % 6 {
+            let x = (seed >> (i * 8).to_u8()) % cols.to_u64()
+            t.set(x.to_u16(), true)
+            set[x] = true
+        }
+        let limit = ((seed >> 40) % cols.to_u64()).to_u16()
+        for x in 0..cols {
+            let next = x + 1
+            while next < limit && !set[next.to_u64()] { next += 1 }
+            if t.next(x, limit) != std.num.max(std.num.min(next, limit), x) { wrong += 1 }
+            let prev = std.num.max(x, 1) - 1
+            while prev > limit && !set[prev.to_u64()] { prev -= 1 }
+            if t.prev(x, limit) != std.num.min(std.num.max(prev, limit), x) { wrong += 1 }
+        }
+    }
+    assert wrong == 0
 }

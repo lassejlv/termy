@@ -4,8 +4,11 @@ namespace engine.terminal
 /// Results of recent SGR sequences: (style id before, parameter bytes) -> (style, id) after.
 /// Colored output repeats a handful of sequences, and a hit skips parsing them, applying them and
 /// interning the style. Cleared when ids are collected.
+///
+/// 128 slots of 48 bytes: with 64, full-screen programs in many colors missed often enough to cost
+/// 5 to 7% of their instructions; 256 save nothing more.
 @derive(Copy)
-pub struct SgrCache { slots: [SgrSlot; 64] = [SgrSlot {}; 64] }
+pub struct SgrCache { slots: [SgrSlot; 128] = [SgrSlot {}; 128] }
 
 @derive(Copy)
 pub struct SgrSlot {
@@ -26,7 +29,7 @@ const PEN_FLAGS: u64 = engine.cell.CellFlags.MASK.to_u64() << 48
 @overflow(wrap)
 priv fn sgr_slot(before: u64, lo: u64, hi: u64) -> u64 {
     let hash = (lo + hi * 3) * 0x9e37_79b9_7f4a_7c15
-    (hash >> 58 ^ before >> 32) & 63
+    (hash >> 57 ^ before >> 32) & 127
 }
 
 /// SGR from its parameter bytes, see [`engine.parser.Perform.sgr_raw`].

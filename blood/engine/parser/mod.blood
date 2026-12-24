@@ -435,7 +435,7 @@ priv fn Parser.osc_complete<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], fr
 
 /// The first C0 control in `bytes` from `from` on, or the end.
 @inline(always)
-priv fn text_end(bytes: [u8], from: u64) -> u64 {
+pub fn text_end(bytes: [u8], from: u64) -> u64 {
     let at = from
     while bytes.len() - at >= 16 {
         let v = std.simd.u8x16.load(bytes, at)

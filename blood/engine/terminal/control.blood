@@ -64,13 +64,21 @@ pub fn Terminal.reverse_index(mut t: Terminal) {
 @inline(never)
 pub fn Terminal.tab_forward(mut t: Terminal, n: u16) {
     let limit = t.right_edge()
-    for _ in 0..n { t.cursor.x = t.tabs.next(t.cursor.x, limit) }
+    for _ in 0..n {
+        let x = t.tabs.next(t.cursor.x, limit)
+        if x == t.cursor.x { break }
+        t.cursor.x = x
+    }
 }
 
 @inline(never)
 pub fn Terminal.tab_back(mut t: Terminal, n: u16) {
     let limit = if t.modes.origin { t.margins.left } else { 0 }
-    for _ in 0..n { t.cursor.x = t.tabs.prev(t.cursor.x, limit) }
+    for _ in 0..n {
+        let x = t.tabs.prev(t.cursor.x, limit)
+        if x == t.cursor.x { break }
+        t.cursor.x = x
+    }
     t.cursor.pending_wrap = false
 }
 

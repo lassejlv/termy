@@ -192,13 +192,16 @@ pub fn RowMut.set_wrapped(mut r: RowMut, wrapped: bool) {
 }
 
 /// Adds shell integration marks; `exit` goes with [`ShellMarks.DONE`].
-pub fn RowMut.add_marks(mut r: RowMut, marks: ShellMarks, exit: Option<u8>) {
-    r.meta[0].flags |= marks.bits
+pub fn RowMut.add_marks(mut r: RowMut, marks: ShellMarks, exit: Option<u8>) { r.meta[0].add(marks, exit) }
+
+@inline
+pub fn RowMeta.add(mut m: RowMeta, marks: ShellMarks, exit: Option<u8>) {
+    m.flags |= marks.bits
     if marks.contains(ShellMarks.DONE) {
-        r.meta[0].flags &= ~HAS_EXIT
+        m.flags &= ~HAS_EXIT
         if exit is .Some(status) {
-            r.meta[0].flags |= HAS_EXIT
-            r.meta[0].exit = status
+            m.flags |= HAS_EXIT
+            m.exit = status
         }
     }
 }

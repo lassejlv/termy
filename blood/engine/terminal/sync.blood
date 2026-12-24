@@ -157,6 +157,18 @@ priv fn osc_queries(data: [u8]) -> bool {
 impl engine.parser.Perform for Marker {
     fn print(mut p: Self, c: u32) {}
     fn print_ascii(mut p: Self, bytes: [u8]) {}
+    // Text ends no update: skipped up to the next control, but for a character the end may cut.
+    fn print_utf8(mut p: Self, bytes: [u8]) -> u64 {
+        let end = engine.parser.text_end(bytes, 0)
+        if end < bytes.len() { return end }
+        let at = end
+        while at > 0 && end - at < 3 {
+            at -= 1
+            if bytes[at] >= 0xc0 { return at }
+            if bytes[at] < 0x80 { break }
+        }
+        end
+    }
     fn execute(mut p: Self, byte: u8) {}
 
     fn sgr_raw(mut p: Self, bytes: [u8], at: u64, n: u64, lo: u64, hi: u64) {}

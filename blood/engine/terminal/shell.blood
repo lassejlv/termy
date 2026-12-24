@@ -25,11 +25,12 @@ pub struct Command {
 /// OSC 133 ; L | A | N | P | B | I | C | D [; status] [; options]: marks the cursor row
 /// and follows the prompt (see `prompt.blood`).
 pub fn Terminal.osc_shell_mark(mut t: Terminal, rest: [u8]) {
-    let (command, options) = split_once(rest, ';')
-    if command.len() != 1 { return }
+    if rest.is_empty() || rest.len() > 1 && rest[1] != ';' { return }
+    let command = rest[0]
+    let options = rest[std.num.min(2, rest.len())..]
     let marks = engine.grid.ShellMarks.NONE
     let exit: Option<u8> = .None
-    match command[0] {
+    match command {
         'L' => {
             t.fresh_line()
             return
@@ -40,7 +41,7 @@ pub fn Terminal.osc_shell_mark(mut t: Terminal, rest: [u8]) {
         }
         'P' => marks = t.prompt_start(options, false),
         'B' | 'I' => {
-            t.input_start(command[0] == 'I')
+            t.input_start(command == 'I')
             marks = engine.grid.ShellMarks.INPUT
         }
         'C' => {
@@ -58,8 +59,7 @@ pub fn Terminal.osc_shell_mark(mut t: Terminal, rest: [u8]) {
     }
     if marks.is_empty() { return }
     let y = t.cursor.y
-    let row = t.grid.row_mut(y)
-    row.add_marks(marks, exit)
+    t.grid.add_marks(y, marks, exit)
     t.mark_row(y)
 }
 

@@ -183,6 +183,19 @@ pub fn Grid.erase_tail(mut g: Grid, y: u16, x: u16) {
     g.meta[slot].flags = meta.flags & ~WRAPPED
 }
 
+/// [`RowMut.add_marks`] of screen row `y`.
+pub fn Grid.add_marks(mut g: Grid, y: u16, marks: ShellMarks, exit: Option<u8>) {
+    let slot = g.slot_of(y)
+    g.meta[slot].add(marks, exit)
+}
+
+/// Clears the wrap flag of screen row `y`.
+@inline(always)
+pub fn Grid.end_line(mut g: Grid, y: u16) {
+    let slot = g.slot_of(y)
+    g.meta[slot].flags &= ~WRAPPED
+}
+
 /// [`RowMut.split_wide`] of the row in `slot`.
 @cold
 priv fn Grid.split_at(mut g: Grid, slot: u32, x: u16) {
@@ -252,13 +265,25 @@ pub fn Grid.scroll_up(mut g: Grid, top: u16, bottom: u16, n: u16, blank: engine.
         for _ in 0..n { g.scroll_line(bottom, blank) }
         return n
     }
+    if g.is_whole(top, bottom) {
+        for _ in 0..n {
+            let slot = g.lines.turn()
+            g.reset_slot(slot, blank)
+        }
+        return 0
+    }
     let h = g.screen_start()
     for _ in 0..n {
-        let slot = g.lines.slots[g.lines.at(h + top.to_u64())]
+        let slot = g.lines.shift(h + top.to_u64(), h + bottom.to_u64())
         g.reset_slot(slot, blank)
-        g.lines.shift(h + top.to_u64(), h + bottom.to_u64())
     }
     0
+}
+
+/// Rows `top..=bottom` are all there is, as on the alternate screen: scrolling them turns the ring.
+@inline(always)
+priv fn Grid.is_whole(g: Grid, top: u16, bottom: u16) -> bool {
+    top == 0 && bottom.to_u64() + 1 == g.lines.len()
 }
 
 /// Scrolls screen rows `0..=bottom` up by one, into the history there is room for.
@@ -276,7 +301,7 @@ pub fn Grid.scroll_line(mut g: Grid, bottom: u16, blank: engine.cell.Cell) {
     if bottom + 1 != g.rows {
         let last = g.lines.len() - 1
         let at = g.screen_start() + bottom.to_u64()
-        g.lines.shift(last, at)
+        let _ = g.lines.shift(last, at)
     }
 }
 
@@ -297,11 +322,18 @@ priv fn Grid.evict_cold(mut g: Grid) -> u32 {
 
 /// Scrolls screen rows `top..=bottom` down by `n`, filling the top with `blank` rows.
 pub fn Grid.scroll_down(mut g: Grid, top: u16, bottom: u16, n: u16, blank: engine.cell.Cell) {
+    let n = std.num.min(n, bottom - top + 1)
+    if g.is_whole(top, bottom) {
+        for _ in 0..n {
+            let slot = g.lines.turn_back()
+            g.reset_slot(slot, blank)
+        }
+        return
+    }
     let h = g.screen_start()
-    for _ in 0..std.num.min(n, bottom - top + 1) {
-        let slot = g.lines.slots[g.lines.at(h + bottom.to_u64())]
+    for _ in 0..n {
+        let slot = g.lines.shift(h + bottom.to_u64(), h + top.to_u64())
         g.reset_slot(slot, blank)
-        g.lines.shift(h + bottom.to_u64(), h + top.to_u64())
     }
 }
 

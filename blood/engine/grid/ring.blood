@@ -85,30 +85,44 @@ pub fn Ring.turn(mut r: Ring<u32>) -> u32 {
     item
 }
 
-/// Moves item `from` to `to`, shifting the ones between: Rust's `remove(from)` and then `insert(to)`.
-@inline
-pub fn Ring.shift(mut r: Ring<u32>, from: u64, to: u64) {
-    let (a, b) = (r.at(from), r.at(to))
-    let item = r.slots[a]
-    if from <= to && a <= b {
-        r.slots.copy_within(a, a + 1, b - a)
-    } else if from > to && b < a {
-        r.slots.copy_within(b + 1, b, a - b)
-    } else {
-        r.shift_around_end(from, to)
-    }
-    r.slots[b] = item
+/// Moves the back item to the front and returns it.
+@inline(always)
+@overflow(wrap)
+pub fn Ring.turn_back(mut r: Ring<u32>) -> u32 {
+    let cap = r.slots.len()
+    let back = r.head + r.count - 1
+    let item = r.slots[if back >= cap { back - cap } else { back }]
+    r.head = if r.head == 0 { cap - 1 } else { r.head - 1 }
+    let at = r.head
+    r.slots[at] = item
+    item
 }
 
-/// [`Ring.shift`] over the end of `slots`.
-priv fn Ring.shift_around_end(mut r: Ring<u32>, from: u64, to: u64) {
-    let i = from
-    while i != to {
-        let next = if from < to { i + 1 } else { i - 1 }
-        let (dst, src) = (r.at(i), r.at(next))
-        r.slots[dst] = r.slots[src]
-        i = next
+/// Moves item `from` to `to`, shifting the ones between, and returns it: Rust's `remove(from)` and
+/// then `insert(to)`.
+pub fn Ring.shift(mut r: Ring<u32>, from: u64, to: u64) -> u32 {
+    let a = r.at(from)
+    let b = r.at(to)
+    let end = r.slots.len() - 1
+    let item = r.slots[a]
+    if from <= to {
+        if a <= b {
+            r.slots.copy_within(a, a + 1, b - a)
+        } else {
+            // Around the end: the part before it, the item that crosses it, the part behind it.
+            r.slots.copy_within(a, a + 1, end - a)
+            r.slots[end] = r.slots[0]
+            r.slots.copy_within(0, 1, b)
+        }
+    } else if b <= a {
+        r.slots.copy_within(b + 1, b, a - b)
+    } else {
+        r.slots.copy_within(1, 0, a)
+        r.slots[0] = r.slots[end]
+        r.slots.copy_within(b + 1, b, end - b)
     }
+    r.slots[b] = item
+    item
 }
 
 test "a ring works like a list" {
@@ -119,7 +133,7 @@ test "a ring works like a list" {
         rng = (rng ^ rng << 13) & std.u64.MAX
         rng ^= rng >> 7
         rng ^= rng << 17
-        match rng % 8 {
+        match rng % 9 {
             0 | 1 => { ring.push_back(step); list.push(step) }
             2 => { ring.push_front(step); list.insert(0, step)? }
             3 => {
@@ -129,14 +143,19 @@ test "a ring works like a list" {
             4 => assert ring.pop_back() == list.try_pop(),
             5 => if !list.is_empty() {
                 let (from, to) = ((rng >> 8) % list.len(), (rng >> 24) % list.len())
-                ring.shift(from, to)
                 let item = list.remove(from)?
+                assert ring.shift(from, to) == item
                 list.insert(to, item)?
             }
             6 => if !list.is_empty() {
                 let item = list.remove(0)?
                 list.push(item)
                 assert ring.turn() == item
+            }
+            7 => if !list.is_empty() {
+                let item = list.remove(list.len() - 1)?
+                list.insert(0, item)?
+                assert ring.turn_back() == item
             }
             _ => ring.reserve_exact((rng >> 8) % 9),
         }
