@@ -260,7 +260,7 @@ pub fn Terminal.new(move opts: TerminalOptions) -> Terminal {
 }
 
 /// Index of the active screen in the per-screen arrays: 1 for the alternate screen.
-@inline
+@inline(always)
 pub fn Terminal.screen_index(t: Terminal) -> u64 { if t.alt_active { 1 } else { 0 } }
 
 /// Changes whenever screen or history content may have changed.
@@ -271,10 +271,10 @@ pub fn Terminal.invalidate_content(mut t: Terminal) {
     t.bidi.invalidate()
 }
 
-@inline
+@inline(always)
 pub fn Terminal.cols(t: Terminal) -> u16 { t.grid.cols() }
 
-@inline
+@inline(always)
 pub fn Terminal.rows(t: Terminal) -> u16 { t.grid.rows() }
 
 /// Parses `bytes` and applies them to the screen.
@@ -295,7 +295,7 @@ pub fn Terminal.feed(mut t: Terminal, bytes: [u8]) {
 }
 
 /// An image file waits to be read, and with it the output behind it.
-@inline
+@inline(always)
 pub fn Terminal.wants_image_files(t: Terminal) -> bool { t.graphics.pending is .Some(_) }
 
 /// Reads the image files the output fed so far named, and applies the output behind them.
@@ -509,13 +509,13 @@ priv fn trim_end_byte(mut out: Vec<u8>, from: u64, byte: u8) {
 }
 
 /// Marks screen row `y` changed in viewport coordinates.
-@inline
+@inline(always)
 pub fn Terminal.mark_row(mut t: Terminal, y: u16) {
     let v = y.to_u64() + t.display_offset
     if v < t.damage.height { t.damage.mark(v.to_u16()) }
 }
 
-@inline
+@inline(always)
 pub fn Terminal.mark_cells(mut t: Terminal, y: u16, start: u64, end: u64) {
     if t.damage.is_all() { return }
     let v = y.to_u64() + t.display_offset
@@ -532,12 +532,12 @@ pub fn Terminal.mark_rows(mut t: Terminal, top: u16, bottom: u16) {
 }
 
 /// Style id of the current pen, interned on first use after a change.
-@inline
+@inline(always)
 pub fn Terminal.pen_style(mut t: Terminal) -> engine.style.StyleId { t.pen_cell().style() }
 
 /// Blank cell carrying the current pen's style id and flags, interned on
 /// first use after a change.
-@inline
+@inline(always)
 pub fn Terminal.pen_cell(mut t: Terminal) -> engine.cell.Cell {
     if t.cursor.pen.id.get() is .Some(cell) { return cell }
     let key = StyleKey { style: t.cursor.pen.style, link: t.cursor.pen.link }

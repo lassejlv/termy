@@ -513,6 +513,9 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 - A scan for "any of these 16 cells" vectorizes over a slice cut to a constant length, `let w = cells[at..at + 16]`, with the hits collected in a `u32` (`engine/search/mod.blood`). There is no prefetch: loading the lines ahead by hand was slower.
 - A rare branch in a hot function costs every call: what it needs on the stack is reserved and saved at the top. Move it into an `@cold` function, and mark the small test in front of it `@inline(always)` (`Terminal.fit_cursor`, `ring_bell`); that took ASCII output from 21 to 13 cycles a byte. `@inline` alone is a hint the compiler often declines.
 - Compare with `perf stat -e cycles:u`, not MB/s: these machines vary by a third between runs. `blood build X.main --symbols` keeps the names `perf report` needs.
+- `@inline` is a hint that is often not taken, even for one line. A helper on a hot path needs `@inline(always)`: that alone took a fifth off the instructions for coloured output.
+- A loop over values that were just stored one by one becomes a wide load, which waits for all of those stores (`engine.parser.Params.packed`). Copying a struct of many fields does the same (`Grid.hot_cells`).
+- Seconds and cycles swing by 15% and more on the cloud machines; `perf stat -e instructions:u` does not.
 - Pin a hot path: `let before = std.perf.heap_allocs()`, run it, assert the count did not move.
 
 ## Compiler traps met so far

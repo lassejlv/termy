@@ -68,10 +68,10 @@ pub fn Grid.empty(cols: u16, rows: u16, max_history: u64) -> Grid {
     }
 }
 
-@inline
+@inline(always)
 pub fn Grid.cols(g: Grid) -> u16 { g.cols }
 
-@inline
+@inline(always)
 pub fn Grid.rows(g: Grid) -> u16 { g.rows }
 
 @inline
@@ -98,7 +98,7 @@ pub fn Grid.line(g: Grid, index: u64) -> RowView {
 }
 
 /// Line `index` of the slab's lines.
-@inline
+@inline(always)
 priv fn Grid.hot_line(g: Grid, index: u64) -> RowView {
     let slot = g.lines.slots[g.lines.at(index)].to_u64()
     let cols = g.cols.to_u64()
@@ -139,7 +139,7 @@ pub fn Grid.meta(g: Grid, index: u64) -> RowMeta {
 }
 
 /// Screen row `y`.
-@inline
+@inline(always)
 pub fn Grid.row(g: Grid, y: u16) -> RowView { g.hot_line(g.screen_start() + y.to_u64()) }
 
 @inline(always)

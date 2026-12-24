@@ -45,12 +45,12 @@ impl engine.snapshot.Wire for PenCell {
 
 pub const PenCell.NONE: PenCell = PenCell { bits: 0xffff_ffff_ffff_ffff }
 
-@inline
+@inline(always)
 pub fn PenCell.new(id: engine.style.StyleId, flags: engine.cell.CellFlags) -> PenCell {
     PenCell { bits: engine.cell.Cell.new(0, id, flags).bits() }
 }
 
-@inline
+@inline(always)
 pub fn PenCell.get(p: PenCell) -> Option<engine.cell.Cell> {
     if p.bits == PenCell.NONE.bits { .None } else { .Some(engine.cell.Cell.from_bits(p.bits)) }
 }
@@ -84,7 +84,7 @@ impl engine.snapshot.Wire for Pen {
     }
 }
 
-@inline
+@inline(always)
 pub fn Pen.flags(p: Pen) -> engine.cell.CellFlags {
     let flags = engine.cell.CellFlags.EMPTY
     if p.link != 0 { flags = flags.union(engine.cell.CellFlags.HYPERLINK) }

@@ -21,7 +21,7 @@ impl engine.snapshot.Wire for Cell {
 /// Empty cell with the default style.
 pub const Cell.BLANK: Cell = Cell { bits: 0 }
 
-@inline
+@inline(always)
 pub fn Cell.new(content: u32, style: engine.style.StyleId, flags: CellFlags) -> Cell {
     let style = style.id.to_u64()
     Cell { bits: content.to_u64() | (style & 0xffff) << 32 | flags.bits.to_u64() << 48 | style >> 16 << 62 }
@@ -34,39 +34,39 @@ pub fn Cell.char(c: Cell) -> Option<u32> {
     if content == 0 || c.flags().contains(CellFlags.GRAPHEME) || !engine.text.is_scalar(content) { .None } else { .Some(content) }
 }
 
-@inline
+@inline(always)
 pub fn Cell.bits(c: Cell) -> u64 { c.bits }
 
-@inline
+@inline(always)
 pub fn Cell.from_bits(bits: u64) -> Cell { Cell { bits } }
 
 /// This cell's style and flags with `content` and `extra` flags added.
-@inline
+@inline(always)
 pub fn Cell.with(c: Cell, content: u32, extra: CellFlags) -> Cell {
     Cell { bits: c.bits | content.to_u64() | extra.bits.to_u64() << 48 }
 }
 
 /// Raw content: a scalar value, 0, or a grapheme id when `GRAPHEME` is set.
-@inline
+@inline(always)
 pub fn Cell.content(c: Cell) -> u32 { c.bits.to_u32() }
 
-@inline
+@inline(always)
 pub fn Cell.style(c: Cell) -> engine.style.StyleId {
     engine.style.StyleId { id: (c.bits >> 32).to_u32() & 0xffff | (c.bits >> 62).to_u32() << 16 }
 }
 
-@inline
+@inline(always)
 pub fn Cell.flags(c: Cell) -> CellFlags { CellFlags { bits: (c.bits >> 48).to_u16() & CellFlags.MASK } }
 
 /// No character and no cluster (a cluster id can be 0).
 pub fn Cell.is_empty(c: Cell) -> bool { c.content() == 0 && !c.flags().contains(CellFlags.GRAPHEME) }
 
-@inline
+@inline(always)
 pub fn Cell.set_content(mut c: Cell, content: u32) { c.bits = c.bits & ~0xffff_ffff | content.to_u64() }
 
 pub fn Cell.set_style(mut c: Cell, style: engine.style.StyleId) { c = Cell.new(c.content(), style, c.flags()) }
 
-@inline
+@inline(always)
 pub fn Cell.set_flags(mut c: Cell, flags: CellFlags) {
     let keep = 0xffff_ffff_ffff | ~(CellFlags.MASK.to_u64() << 48)
     c.bits = c.bits & keep | flags.bits.to_u64() << 48
@@ -74,7 +74,7 @@ pub fn Cell.set_flags(mut c: Cell, flags: CellFlags) {
 
 /// Fills `dst` with the printable ASCII bytes of `src`, with the style and flags of `pen`.
 /// The loop vectorizes to the wide stores the Rust version writes by hand.
-@inline
+@inline(always)
 pub fn fill_ascii(mut dst: [Cell], src: [u8], pen: Cell) {
     assert dst.len() == src.len()
     let attrs = pen.bits
@@ -101,13 +101,13 @@ pub const CellFlags.PROTECTED: CellFlags = CellFlags { bits: 1 << 5 }
 /// The flag bits; the top two of the 16 hold style id bits.
 pub const CellFlags.MASK: u16 = 0x3fff
 
-@inline
+@inline(always)
 pub fn CellFlags.contains(f: CellFlags, other: CellFlags) -> bool { f.bits & other.bits == other.bits }
-@inline
+@inline(always)
 pub fn CellFlags.intersects(f: CellFlags, other: CellFlags) -> bool { f.bits & other.bits != 0 }
-@inline
+@inline(always)
 pub fn CellFlags.union(f: CellFlags, other: CellFlags) -> CellFlags { CellFlags { bits: f.bits | other.bits } }
-@inline
+@inline(always)
 pub fn CellFlags.without(f: CellFlags, other: CellFlags) -> CellFlags { CellFlags { bits: f.bits & ~other.bits } }
 
 test "grapheme cell with cluster id zero is not empty" {

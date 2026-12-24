@@ -207,7 +207,7 @@ priv fn Terminal.scroll_images(mut t: Terminal, top: u16, bottom: u16, delta: i6
 
 /// Text or an erasure covered columns x0 to x1 of row y: sixel images under them lose those
 /// pixels, as in xterm.
-@inline
+@inline(always)
 pub fn Terminal.images_covered(mut t: Terminal, y: u16, x0: u64, x1: u64) {
     if t.graphics.has_sixels(t.screen_index()) { t.paint_over_sixels(y, x0, x1) }
 }

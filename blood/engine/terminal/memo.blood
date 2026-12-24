@@ -14,6 +14,12 @@ namespace engine.terminal
 /// Longest extent memoized, in bytes.
 const MEMO_KEY_BYTES: u64 = 32
 
+/// `==` in one test: the derived one is a call that compares word by word.
+@inline(always)
+priv fn ClusterKey.same(k: ClusterKey, other: ClusterKey) -> bool {
+    k.a ^ other.a | k.b ^ other.b | k.c ^ other.c | k.d ^ other.d == 0
+}
+
 /// How a memoized cluster is placed.
 @derive(Copy)
 pub struct Placed {
@@ -41,8 +47,8 @@ pub struct ClusterMemo { slots: [MemoSlot; 64] = [MemoSlot {}; 64] }
 pub fn ClusterMemo.find(mut m: ClusterMemo, bytes: [u8], start: u64, from: u64, armed: bool) -> Option<Placed> {
     let .Some(key) = memo_key(bytes, start, from, armed) else { return .None }
     let at = key.set() * 2
-    if m.slots[at].key == key { return .Some(m.slots[at].placed) }
-    if m.slots[at + 1].key == key {
+    if m.slots[at].key.same(key) { return .Some(m.slots[at].placed) }
+    if m.slots[at + 1].key.same(key) {
         let hit = m.slots[at + 1]
         m.slots[at + 1] = m.slots[at]
         m.slots[at] = hit
@@ -97,7 +103,7 @@ priv fn memo_key(bytes: [u8], start: u64, from: u64, armed: bool) -> Option<Clus
 }
 
 /// A word straight from the input, masked past the extent of `n` bytes.
-@inline
+@inline(always)
 priv fn masked_word(word: u64, n: u64, at: u64) -> u64 {
     if n <= at { 0 } else if n - at < 8 { word & ((1u64 << (8 * (n - at))) - 1) } else { word }
 }

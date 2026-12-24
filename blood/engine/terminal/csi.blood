@@ -2,13 +2,13 @@
 namespace engine.terminal
 
 /// Parameter `i`, with 0 or missing read as `default`.
-@inline
+@inline(always)
 priv fn csi_arg(params: engine.parser.Params, i: u64, default: u16) -> u16 {
     let v = params.get(i) ?? 0
     if v == 0 { default } else { v }
 }
 
-@inline
+@inline(always)
 pub fn Terminal.csi(mut t: Terminal, params: engine.parser.Params, intermediates: [u8], action: u8) {
     if !intermediates.is_empty() {
         t.csi_marked(params, intermediates, action)

@@ -371,7 +371,9 @@ priv fn Parser.utf8_continue<P: Perform>(mut s: Parser, mut p: P, b: u8) -> bool
 /// Parses and dispatches a CSI sequence that is complete in `bytes` from
 /// `from` and has only digits, `;` and `:` before its final byte, without the
 /// state machine. `.None` leaves the sequence to `csi_params`.
+/// Nothing here can wrap: `param` stays below 2^20 and `i` below the length.
 @inline
+@overflow(wrap)
 priv fn Parser.csi_complete<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u64) -> Option<u64> {
     s.params.clear()
     let i = from

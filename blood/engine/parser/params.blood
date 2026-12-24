@@ -43,11 +43,11 @@ impl engine.snapshot.Wire for Params {
 /// Number of top-level parameters (groups).
 pub fn Params.len(p: Params) -> u64 { p.count.to_u64() - (p.subparams & mask(p.count.to_u64())).popcount().to_u64() }
 
-@inline
+@inline(always)
 pub fn Params.is_empty(p: Params) -> bool { p.count == 0 }
 
 /// First value of group `index`, if present.
-@inline
+@inline(always)
 pub fn Params.get(p: Params, index: u64) -> Option<u16> {
     if p.subparams == 0 {
         return if index < p.count.to_u64() { .Some(p.values[index % MAX_PARAMS].to_u16()) } else { .None }
@@ -63,39 +63,55 @@ pub fn Params.iter(p: Params) -> ParamsIter { ParamsIter { params: p, pos: 0 } }
 
 /// The parameters as one nonzero integer (bits 0-47) when there are at most
 /// 5 values, all below 256.
+///
+/// One value after the other, without a loop: the parser has just written them one at a time, and
+/// a loop would become one wide load that has to wait for all of those stores.
 @inline(always)
 pub fn Params.packed(p: Params) -> Option<u64> {
-    let n = p.count.to_u64()
+    let n = p.count
     if n > 5 || p.omitted != 0 { return .None }
-    let key = n + 1 | (p.subparams & 0x1f).to_u64() << 3
-    let all: u32 = 0
-    for i in 0..n {
-        let v = p.values[i]
-        all |= v
-        key |= v.to_u64() << (8 + 8 * i)
+    let key = n.to_u64() + 1 | (p.subparams & 0x1f).to_u64() << 3
+    if n == 0 { return .Some(key) }
+    let all = p.values[0]
+    key |= p.values[0].to_u64() << 8
+    if n > 1 {
+        all |= p.values[1]
+        key |= p.values[1].to_u64() << 16
+        if n > 2 {
+            all |= p.values[2]
+            key |= p.values[2].to_u64() << 24
+            if n > 3 {
+                all |= p.values[3]
+                key |= p.values[3].to_u64() << 32
+                if n > 4 {
+                    all |= p.values[4]
+                    key |= p.values[4].to_u64() << 40
+                }
+            }
+        }
     }
     if all < 256 { .Some(key) } else { .None }
 }
 
-@inline
+@inline(always)
 pub fn Params.clear(mut p: Params) {
     p.count = 0
     p.subparams = 0
     p.omitted = 0
 }
 
-@inline
+@inline(always)
 pub fn Params.omit(mut p: Params) { if p.count < 32 { p.omitted |= 1u32 << p.count } }
 
 pub fn Params.plain_reset(p: Params) -> bool { p.count == 0 || p.count == 1 && p.values[0] == 0 }
 
 /// Marks the value pushed next as a sub-parameter (it follows a `:`), so a
 /// caller can push it with `subparam` false.
-@inline
+@inline(always)
 pub fn Params.next_is_sub(mut p: Params) { if p.count < 32 { p.subparams |= 1u32 << p.count } }
 
 /// Appends a value; returns false when storage is full.
-@inline
+@inline(always)
 pub fn Params.push(mut p: Params, value: u16, subparam: bool) -> bool {
     let i = p.count.to_u64()
     if i >= MAX_PARAMS { return false }
@@ -127,7 +143,7 @@ pub fn ParamsIter.omitted(it: ParamsIter, n: u64) -> bool {
     it.params.omitted & mask(n) << (it.pos - n).to_u32() != 0
 }
 
-@inline
+@inline(always)
 pub fn ParamsIter.next(mut it: ParamsIter) -> Option<[u32]> {
     let len = it.params.count.to_u64()
     let start = it.pos

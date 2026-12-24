@@ -22,6 +22,7 @@ pub struct NextChar { cp: u32, len: u64, props: engine.width.Props }
 
 /// The printable character at `at` in `bytes`; `.None` at the end, a control or malformed input.
 @inline(always)
+@overflow(wrap)
 pub fn next_char(bytes: [u8], at: u64) -> Option<NextChar> {
     if at >= bytes.len() { return .None }
     let b = bytes[at]
@@ -48,7 +49,9 @@ priv fn LastWritten.char(last: LastWritten, bytes: [u8]) -> NextChar {
 /// already offered to the cluster before it. Returns the character that may join the
 /// cluster before it (it was not written); `.None` at the end of text, a control, malformed
 /// input, a character that does not fit, or a full row.
-/// Kept free of calls so its few live values stay in registers.
+/// Kept free of calls so its few live values stay in registers. Columns and offsets stay below the
+/// lengths they are checked against, so nothing wraps.
+@overflow(wrap)
 priv fn write_run(
     mut cells: [engine.cell.Cell], limit: u64, bytes: [u8], mut x: u64, mut used: u64,
     mut last: LastWritten, pen: engine.cell.Cell,
@@ -140,14 +143,14 @@ priv fn offer(
 }
 
 /// Right edge for printing at the cursor: the right margin when inside it.
-@inline
+@inline(always)
 pub fn Terminal.right_edge(t: Terminal) -> u16 {
     let edge = if t.cursor.x <= t.margins.right { t.margins.right } else { t.cols() - 1 }
     if t.double_rows { std.num.min(edge, t.line_end(t.cursor.y)) } else { edge }
 }
 
 /// Characters go through `print` one by one: insert mode, a mapped charset or VT52 addressing.
-@inline
+@inline(always)
 priv fn Terminal.prints_singly(t: Terminal) -> bool {
     t.modes.insert || t.charsets.active() || t.modes.vt52_address is .Some(_)
 }

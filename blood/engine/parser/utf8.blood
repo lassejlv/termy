@@ -8,6 +8,7 @@ namespace engine.parser
 /// with one combined test (continuation bytes, overlong forms, surrogates and
 /// the U+10FFFF limit), so the only branches are on the lead byte.
 @inline(always)
+@overflow(wrap)
 pub fn decode_utf8(bytes: [u8]) -> Option<(u32, u64)> {
     let left = bytes.len()
     if left == 0 { return .None }
@@ -35,7 +36,7 @@ pub fn decode_utf8(bytes: [u8]) -> Option<(u32, u64)> {
     if valid { .Some((cp, 4)) } else { .None }
 }
 
-@inline
+@inline(always)
 priv fn low(b: u8) -> u32 { (b & 0x3f).to_u32() }
 
 priv fn first_scalar(s: str) -> Option<u32> {

@@ -13,7 +13,7 @@ pub struct SgrCache { slots: [SgrSlot; 64] = [SgrSlot {}; 64] }
 pub struct SgrSlot { key: u64 = 0, style: engine.style.Style = engine.style.Style {}, id: u16 = 0 }
 
 /// Cache key, when the parameters and the id fit; never 0, which empty slots hold.
-@inline
+@inline(always)
 priv fn sgr_key(before: engine.style.StyleId, params: engine.parser.Params) -> Option<u64> {
     if before.id > 0xffff { return .None }
     let .Some(packed) = params.packed() else { return .None }
@@ -22,7 +22,7 @@ priv fn sgr_key(before: engine.style.StyleId, params: engine.parser.Params) -> O
 
 /// Folds the bytes of the key (each parameter and the style id) without a
 /// multiply: each SGR waits on the previous one's id.
-@inline
+@inline(always)
 priv fn sgr_slot(key: u64) -> u64 {
     let fold = key ^ key >> 32
     let fold = fold ^ fold >> 16

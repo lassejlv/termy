@@ -2,7 +2,7 @@
 namespace engine.parser
 
 /// Length of the run of printable ASCII (`0x20..=0x7e`) at the start of `bytes`.
-@inline
+@inline(always)
 pub fn printable_run(bytes: [u8]) -> u64 {
     let at: u64 = 0
     while bytes.len() - at >= 16 {

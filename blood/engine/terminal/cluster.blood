@@ -75,7 +75,7 @@ pub enum ClusterEffect {
 }
 
 /// A cluster starting with `c` at `x`, `y`.
-@inline
+@inline(always)
 pub fn Cluster.start(x: u16, y: u16, c: u32, props: engine.width.Props) -> Cluster {
     let wide = if props.width() == 2 { CLUSTER_WIDE } else { 0 }
     let state = CLUSTER_ACTIVE | wide | engine.width.Segmenter.start(c, props).bits().to_u32()
@@ -88,21 +88,21 @@ pub fn Cluster.stored_at(c: Cluster, x: u16, y: u16) -> Cluster {
 }
 
 /// A cluster starting with printable ASCII `c`.
-@inline
+@inline(always)
 pub fn Cluster.ascii(x: u16, y: u16, c: u32) -> Cluster {
     Cluster { x, y, base: c, prev: c, state: CLUSTER_ACTIVE | engine.width.Segmenter.ASCII.bits.to_u32() }
 }
 
-@inline
+@inline(always)
 pub fn Cluster.active(c: Cluster) -> bool { c.state & CLUSTER_ACTIVE != 0 }
 
-@inline
+@inline(always)
 pub fn Cluster.wide(c: Cluster) -> bool { c.state & CLUSTER_WIDE != 0 }
 
-@inline
+@inline(always)
 pub fn Cluster.extended(c: Cluster) -> bool { c.state & CLUSTER_EXTENDED != 0 }
 
-@inline
+@inline(always)
 pub fn Cluster.segmenter(c: Cluster) -> engine.width.Segmenter { engine.width.Segmenter.from_bits(c.state.to_u16()) }
 
 /// Advances the break state past `c`.
@@ -117,7 +117,7 @@ pub fn Cluster.set_wide(mut k: Cluster, wide: bool) {
 }
 
 /// Ends the cluster (anything but printing happened); `base` stays for REP.
-@inline
+@inline(always)
 pub fn Cluster.end(mut k: Cluster) { k.state = 0 }
 
 /// `c` continues this cluster: it has no width of its own, or it
@@ -304,7 +304,7 @@ pub fn Terminal.flush_cluster(mut t: Terminal) {
 
 /// Stores and ends the cluster printed last. Runs before anything but
 /// printing touches the grid.
-@inline
+@inline(always)
 pub fn Terminal.finish_cluster(mut t: Terminal) {
     if t.cluster.extended() { t.flush_cluster() }
     t.cluster.end()

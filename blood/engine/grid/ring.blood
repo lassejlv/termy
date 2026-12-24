@@ -11,14 +11,14 @@ pub fn Ring.with_capacity<T: std.Default + std.Storable>(n: u64) -> Ring<T> {
     Ring { slots, head: 0, count: 0 }
 }
 
-@inline
+@inline(always)
 pub fn Ring.len<T>(r: Ring<T>) -> u64 { r.count }
 
-@inline
+@inline(always)
 pub fn Ring.capacity<T>(r: Ring<T>) -> u64 { r.slots.len() }
 
 /// Where item `i` is in `slots`: `r.slots[r.at(i)]` reads or changes it.
-@inline
+@inline(always)
 pub fn Ring.at<T>(r: Ring<T>, i: u64) -> u64 {
     assert i < r.count
     let at = r.head + i
@@ -40,7 +40,7 @@ pub fn Ring.reserve_exact<T: std.Default + std.Storable>(mut r: Ring<T>, spare: 
 
 priv fn Ring.grow<T: std.Default + std.Storable>(mut r: Ring<T>) { r.reserve_exact(std.num.max(r.count, 4)) }
 
-@inline
+@inline(always)
 pub fn Ring.push_back<T: std.Default + std.Storable>(mut r: Ring<T>, move x: T) {
     if r.count == r.slots.len() { r.grow() }
     r.count += 1
@@ -56,7 +56,7 @@ pub fn Ring.push_front<T: std.Default + std.Storable>(mut r: Ring<T>, move x: T)
     r.slots[at] = move x
 }
 
-@inline
+@inline(always)
 pub fn Ring.pop_front<T: std.Default + std.Storable>(mut r: Ring<T>) -> Option<T> {
     if r.count == 0 { return .None }
     let at = r.head

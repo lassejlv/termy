@@ -23,7 +23,7 @@ pub fn Terminal.set_line_size(mut t: Terminal, size: engine.grid.LineSize) {
 priv fn Terminal.half_width(t: Terminal) -> u16 { std.num.max(t.cols() / 2, 1) }
 
 /// Last column of screen row y: before the middle on a double row.
-@inline
+@inline(always)
 pub fn Terminal.line_end(t: Terminal, y: u16) -> u16 {
     if t.double_rows && t.grid.row(y).line_size().is_double() { t.half_width() - 1 } else { t.cols() - 1 }
 }

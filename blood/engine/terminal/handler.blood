@@ -2,16 +2,16 @@
 namespace engine.terminal
 
 impl engine.parser.Perform for Terminal {
-    @inline
+    @inline(always)
     fn paused(mut p: Self) -> bool { p.take_sync_pause() || p.wants_image_files() }
 
-    @inline
+    @inline(always)
     fn print(mut p: Self, c: u32) { p.print(c) }
 
-    @inline
+    @inline(always)
     fn print_ascii(mut p: Self, bytes: [u8]) { p.print_ascii(bytes) }
 
-    @inline
+    @inline(always)
     fn print_utf8(mut p: Self, bytes: [u8]) -> u64 { p.print_utf8(bytes) }
 
     fn execute(mut p: Self, byte: u8) {
@@ -19,6 +19,7 @@ impl engine.parser.Perform for Terminal {
         p.execute(byte)
     }
 
+    @inline(always)
     fn csi_dispatch(mut p: Self, params: engine.parser.Params, intermediates: [u8], ignore: bool, action: u8) {
         // SGR changes the next pen without moving the base of an open grapheme.
         if action != 'm' || !intermediates.is_empty() || ignore { p.finish_cluster() }

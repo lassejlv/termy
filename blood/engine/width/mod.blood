@@ -50,13 +50,13 @@ const REGIONAL: u8 = 1 << 7
 /// Width and class of printable ASCII.
 pub const Props.ASCII: Props = Props { bits: 1 }
 
-@inline
+@inline(always)
 pub fn Props.width(p: Props) -> u8 { p.bits & 0b11 }
 
 /// The same code point at another width (OSC 66 `w`), 0-2.
 pub fn Props.with_width(p: Props, width: u8) -> Props { Props { bits: p.bits & ~0b11 | width & 0b11 } }
 
-@inline
+@inline(always)
 pub fn Props.class(p: Props) -> ClusterClass {
     match p.bits >> 2 & 0b1111 {
         0 => .Other,
@@ -80,19 +80,19 @@ pub fn Props.class(p: Props) -> ClusterClass {
 
 /// Joins the cluster before it on its own merit: zero width, or an emoji
 /// modifier (after a modifier base).
-@inline
+@inline(always)
 pub fn Props.joins(p: Props) -> bool { p.bits & JOINS != 0 }
 
 /// A regional indicator, which joins only another one.
-@inline
+@inline(always)
 pub fn Props.regional(p: Props) -> bool { p.class() is .RegionalIndicator }
 
 /// A ZWJ, after which a pictograph without join bits joins an emoji sequence.
-@inline
+@inline(always)
 pub fn Props.arms(p: Props) -> bool { p.class() is .Zwj }
 
 /// Joins a cluster or is a regional indicator: a printer's run must look closer.
-@inline
+@inline(always)
 pub fn Props.needs_cluster_check(p: Props) -> bool { p.bits & (JOINS | REGIONAL) != 0 }
 
 /// Has emoji variation sequences: VS16 makes it wide.

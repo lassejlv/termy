@@ -34,7 +34,7 @@ impl engine.snapshot.Wire for RowMeta {
 /// Has shell marks, BiDi modes or a line size, which [`RowMut.copy_attrs`] copies.
 pub fn RowMeta.has_attrs(m: RowMeta) -> bool { m.flags & MARK_BITS != 0 || m.size.is_double() }
 
-@inline
+@inline(always)
 pub fn RowMeta.wrapped(m: RowMeta) -> bool { m.flags & WRAPPED != 0 }
 
 pub fn RowMeta.marks(m: RowMeta) -> ShellMarks { ShellMarks { bits: m.flags & ShellMarks.ALL } }
@@ -127,7 +127,7 @@ priv fn shown(cells: [engine.cell.Cell], cols: u16, meta: RowMeta) -> u64 {
 }
 
 /// A row of `cols` columns; `cells` holds at least its `meta.len` written ones.
-@inline
+@inline(always)
 pub fn RowView.new(cells: [engine.cell.Cell], cols: u16, meta: RowMeta) -> RowView {
     RowView { stored: cells, own: [], len: shown(cells, cols, meta), cols, meta }
 }
@@ -139,24 +139,24 @@ pub fn RowView.owned(empty: [engine.cell.Cell], move cells: Vec<engine.cell.Cell
 }
 
 /// The initialized cells. Columns from `cells().len()` up to `cols()` are [`Cell.BLANK`].
-@inline
+@inline(always)
 pub fn RowView.cells(r: RowView) -> [engine.cell.Cell] {
     let all = if r.own.is_empty() { r.stored } else { r.own.view_of() }
     all[..r.len]
 }
 
-@inline
+@inline(always)
 pub fn RowView.cell(r: RowView, x: u16) -> engine.cell.Cell {
     let x = x.to_u64()
     if x >= r.len { return engine.cell.Cell.BLANK }
     if r.own.is_empty() { r.stored[x] } else { r.own[x] }
 }
 
-@inline
+@inline(always)
 pub fn RowView.cols(r: RowView) -> u16 { r.cols }
 
 /// The line continues on the next row (it was soft-wrapped).
-@inline
+@inline(always)
 pub fn RowView.wrapped(r: RowView) -> bool { r.meta.wrapped() }
 
 /// Shell integration marks on this row.
@@ -228,7 +228,7 @@ priv fn fill_cells(mut cells: [engine.cell.Cell], from: u64, to: u64, x: engine.
 }
 
 /// Cells `..end`, materializing blanks past the initialized length.
-@inline
+@inline(always)
 pub fn RowMut.cells_mut(mut r: RowMut, end: u64) -> [engine.cell.Cell] {
     let len = r.meta[0].len.to_u64()
     if end > len {
@@ -262,7 +262,7 @@ pub fn RowMut.tail_from(mut r: RowMut, start: u64) -> [engine.cell.Cell] {
 }
 
 /// Records that the cells before `end` hold written content.
-@inline
+@inline(always)
 pub fn RowMut.wrote(mut r: RowMut, end: u64) { if end > r.meta[0].len { r.meta[0].len = end.to_u16() } }
 
 /// The cell at `x` with its content cleared, keeping its style.

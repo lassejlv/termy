@@ -238,14 +238,14 @@ priv fn Terminal.hold_from(mut t: Terminal, now: engine.time.Instant, started: e
 }
 
 /// For the screen parser: stop after the sequence that began an update.
-@inline
+@inline(always)
 pub fn Terminal.take_sync_pause(mut t: Terminal) -> bool {
     let pause = t.sync.pause
     t.sync.pause = false
     pause
 }
 
-@inline
+@inline(always)
 pub fn Terminal.holding_sync(t: Terminal) -> bool { t.sync.deadline is .Some(_) }
 
 /// Holds bytes of an update and shows it when it ends (or asks something); returns how
