@@ -4,6 +4,10 @@
 
 #if UI_LINUX_HAS_WAYLAND_PROTO && UI_LINUX_HAS_SHELL
 UI_LINUX_DEP_LIB("wayland-client");
+#if UI_LINUX_LAZY
+#include "third_party/wayland-protocol.c" // which libwayland-client has as data, not to be opened late
+#undef WL_PRIVATE
+#endif
 #include "third_party/xdg-shell-protocol.c"
 #undef WL_PRIVATE
 #include "third_party/xdg-decoration-unstable-v1-protocol.c"

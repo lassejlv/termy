@@ -70,7 +70,13 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 // On ELF (Clang or GCC), emit SHT_LLVM_DEPENDENT_LIBRARIES (0x6fff4c04) records only when the
 // matching system headers were present above, so headless links never require desktop -dev libs.
 // Numeric `%0x6fff4c04` is portable across x86_64, aarch64, and 32-bit ARM gas.
-#if defined(__ELF__) && (defined(__clang__) || defined(__GNUC__))
+// Termy: on x86-64 termy_lazy.c opens them instead, when they are first called.
+#if defined(__linux__) && defined(__x86_64__)
+#  define UI_LINUX_LAZY 1
+#else
+#  define UI_LINUX_LAZY 0
+#endif
+#if defined(__ELF__) && !UI_LINUX_LAZY && (defined(__clang__) || defined(__GNUC__))
 #  define UI_LINUX_DEP_LIB(lib) \
      __asm__(".section .deplibs,\"MS\",%0x6fff4c04,1\n.asciz \"" lib "\"\n.previous")
 #else

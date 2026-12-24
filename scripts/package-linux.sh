@@ -93,13 +93,29 @@ x11_libs="libxcb-imdkit.so.1 libxcb-cursor.so.0 libxcb-util.so.1 libxcb-image.so
 
 # The Rust binary links only libc, libm and libgcc_s; it opens the display, GPU and font libraries
 # with dlopen. A new DT_NEEDED entry means the .deb Depends below must learn about it. The Blood
-# binary links them, and a new one means deciding whether every desktop has it or lib/termy must.
+# binary opens the ones termy_lazy.c lists: here a library that links them all and calls the same
+# functions stands in for it (uses). A new one means deciding whether every desktop has it or
+# lib/termy must.
 desktop_libs=""
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+uses="$bin"
 if [[ "$blood" -eq 1 ]]; then
+  lazy="$root/blood/app/vendor/ui/linux/termy_lazy.c"
+  uses="$work/uses.so"
+  mapfile -t opened < <(sed -n 's/^    L([A-Z]*, "\(.*\)").*/\1/p' "$lazy")
+  {
+    grep -o 'F([a-zA-Z][a-zA-Z0-9_]*)' "$lazy" | sed 's/F(\(.*\))/extern void \1(void);/'
+    echo 'void *const uses[] = {'
+    grep -o 'F([a-zA-Z][a-zA-Z0-9_]*)' "$lazy" | sed 's/F(\(.*\))/  (void *)\1,/'
+    echo '};'
+  } > "$work/uses.c"
+  "${BLOOD_CC:-clang-19}" -shared -fPIC -Wl,-z,defs -Wl,--no-as-needed -L/usr/local/lib -Wl,-rpath,/usr/local/lib \
+    "$work/uses.c" "${opened[@]/#/-l:}" -o "$uses" || die "termy_lazy.c names a function or a library that isn't here"
   desktop_libs="$gpu_lib $x11_libs libxcb.so.1 libxcb-randr.so.0 libwayland-client.so.0 libwayland-cursor.so.0
     libxkbcommon.so.0 libharfbuzz.so.0 libfontconfig.so.1 libfreetype.so.6 libdbus-1.so.3"
 fi
-needed="$(LC_ALL=C objdump -p "$bin" | awk '/NEEDED/ {print $2}' | sort | tr '\n' ' ')"
+needed="$(LC_ALL=C objdump -p "$uses" | awk '/NEEDED/ {print $2}' | sort | tr '\n' ' ')"
 for lib in $needed; do
   case "$lib" in
     libc.so.6|libm.so.6|libgcc_s.so.1|ld-linux-*.so.*) ;;
@@ -110,14 +126,12 @@ done
 glibc="$(LC_ALL=C objdump -T "$bin" | awk '$2 != "w" && /GLIBC_[0-9]/ {match($0, /GLIBC_[0-9.]+/); print substr($0, RSTART + 6, RLENGTH - 6)}' | sort -V | tail -n1)"
 [[ -n "$glibc" ]] || die "could not read the glibc version from $bin"
 
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
 mkdir -p "$out"
 
-# Copies a library the binary links into lib/termy, found the way the loader finds it here.
+# Copies a library the binary opens into lib/termy, found the way the loader finds it here.
 bundle() {
   local lib="$1" dir="$2" path
-  path="$(ldd "$bin" | awk -v lib="$lib" '$1 == lib && $3 ~ /^\// {print $3}')"
+  path="$(ldd "$uses" | awk -v lib="$lib" '$1 == lib && $3 ~ /^\// {print $3}')"
   [[ -n "$path" ]] || die "$lib isn't installed here"
   install -Dm644 "$path" "$dir/$lib"
   strip --strip-unneeded "$dir/$lib"
@@ -211,17 +225,18 @@ if [[ "$want_deb" -eq 1 ]]; then
   depends="libc6 (>= $glibc), libgcc-s1, libfontconfig1, libxkbcommon0, libvulkan1 | libegl1, libwayland-client0 | libx11-xcb1"
   recommends="libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libwayland-egl1, mesa-vulkan-drivers"
   if [[ "$blood" -eq 1 ]]; then
-    # What the binary and the GPU library link, with the versions they need, from the packages
+    # What the binary and the GPU library link and open, with the versions they need, from the packages
     # installed here. The Vulkan loader is opened with dlopen, and a driver by the loader: Mesa's,
     # which can draw without a GPU, or the one that came with the machine's. Nothing else draws.
     command -v dpkg-shlibdeps >/dev/null || die "dpkg-shlibdeps (dpkg-dev) is required for the .deb"
     mkdir -p "$work/shlibs/debian"
     printf 'Source: termy\n\nPackage: termy\nArchitecture: any\n' > "$work/shlibs/debian/control"
     depends="$(cd "$work/shlibs" && dpkg-shlibdeps -O --ignore-missing-info -l"$deb_root/usr/lib/termy" \
-      "$deb_root/usr/bin/termy" "$deb_root/usr/lib/termy/$gpu_lib" 2>"$work/shlibs.log" | sed -n 's/^shlibs:Depends=//p')"
+      "$deb_root/usr/bin/termy" "$uses" "$deb_root/usr/lib/termy/$gpu_lib" 2>"$work/shlibs.log" | sed -n 's/^shlibs:Depends=//p')"
     [[ -n "$depends" ]] || { cat "$work/shlibs.log" >&2; die "dpkg-shlibdeps found no dependencies"; }
     depends="$depends, libvulkan1, mesa-vulkan-drivers | vulkan-icd"
-    recommends=""
+    # The keymap straight from the X server (x11_linux.c), which works without it, only slower.
+    recommends="libxkbcommon-x11-0"
   fi
   cat > "$deb_root/DEBIAN/control" <<EOF
 Package: termy

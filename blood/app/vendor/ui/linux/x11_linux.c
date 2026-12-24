@@ -356,7 +356,12 @@ static void x11_ask_ahead(xcb_connection_t *c) {
     xcb_intern_atom_cookie_t asked[X11_ATOMS];
     xcb_prefetch_extension_data(c, &x11_xkb_id);
 #if UI_LINUX_HAS_XRANDR
+#if UI_LINUX_LAZY
+    xcb_extension_t *randr = dlsym(dlopen("libxcb-randr.so.0", RTLD_LAZY | RTLD_LOCAL), "xcb_randr_id");
+    if (randr) xcb_prefetch_extension_data(c, randr);
+#else
     xcb_prefetch_extension_data(c, &xcb_randr_id);
+#endif
 #endif
     if (g_x11_atoms[0].atom != XCB_ATOM_NONE) return;
     for (size_t i = 0u; i < X11_ATOMS; i++) asked[i] = xcb_intern_atom(c, 0, (uint16_t)strlen(g_x11_atoms[i].name), g_x11_atoms[i].name);
