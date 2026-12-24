@@ -1,0 +1,73 @@
+/// Scenes for headless renders of the platform features (`--scene NAME`).
+namespace app.app
+
+/// A release as the update feed would give it.
+priv fn release(version: str) -> app.updates.Release {
+    app.updates.Release {
+        tag: "v$version"
+        version: app.updates.Version.parse(version) ?? app.updates.Version { core: [0; 3], pre: [] }
+        page: "https://github.com/lassejlv/termy/releases/tag/v$version"
+        download: .None
+        manifest: .None
+        files: []
+    }
+}
+
+/// A newer release waiting in the corner over `ls`.
+pub fn Term.scene_update(mut s: Term) needs { app.tx.Sys } {
+    s.show_text(app.scenes.ls())
+    s.extras.update = .Some(app.updates.Notice { found: .Newer(release("0.2.0")), since: 0.0 })
+}
+
+/// A newer release in place, waiting for a restart.
+pub fn Term.scene_update_ready(mut s: Term) needs { app.tx.Sys } {
+    s.show_text(app.scenes.ls())
+    s.extras.update = .Some(app.updates.Notice { found: .Ready(release("1.5.0-alpha.2")), since: 0.0 })
+}
+
+/// The answer to `check_for_updates` when there is nothing newer.
+pub fn Term.scene_update_latest(mut s: Term) needs { app.tx.Sys } {
+    s.show_text(app.scenes.ls())
+    s.extras.update = .Some(app.updates.Notice { found: .Latest, since: 0.0 })
+}
+
+/// The theme picker over `ls`, the theme in use first.
+pub fn Term.scene_themes(mut s: Term) needs { app.tx.Sys } {
+    s.show_text(app.scenes.ls())
+    s.switch_theme()
+}
+
+/// The debug overlay with typical figures.
+pub fn Term.scene_debug(mut s: Term) needs { app.tx.Sys } {
+    s.show_text(app.scenes.ls())
+    s.config.general.show_debug_overlay = true
+    s.extras.meter = .Some(app.debug.Meter {
+        sample: app.debug.Sample { fps: 60.0, frame_ms: 1.4, worst_ms: 3.1, cpu: 2.6, memory: .Some(186 * 1_048_576) }
+    })
+}
+
+/// The link preview over a URL in `links`, the open modifier held.
+pub fn Term.scene_link_preview(mut s: Term) needs { app.tx.Sys } {
+    s.show_text(app.scenes.links())
+    let at = s.here()
+    s.tabs[s.active].panes[at].links.held = true
+    s.tabs[s.active].panes[at].pointer.hovered = .Some((12, 2))
+    s.tabs[s.active].panes[at].links.link = .Some(app.links.Link {
+        start: engine.search.Point { line: 2, col: 4 }
+        end: engine.search.Point { line: 2, col: 60 }
+        target: .Url("https://github.com/lassejlv/termy/pull/489/files#diff-architecture")
+    })
+}
+
+/// Scrolled back in a long log with the scrollbar showing.
+pub fn Term.scene_scrollbar(mut s: Term) needs { app.tx.Sys } {
+    let out = ""
+    for i: u64 in 1..301 {
+        out.push("\x1b[90m")
+        out.push_u64_pad_start(i, 4, std.text.Char(32))
+        out.push("\x1b[0m  line $i of the build log\r\n")
+    }
+    s.show_text(out)
+    s.config.window.scrollbar_visibility = .Always
+    let _ = s.refresh(.By(120), false)
+}

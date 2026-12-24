@@ -3,11 +3,11 @@
 namespace app.scenes
 
 /// DECDHL, DECDWL and DECSWL rows, as vttest's banner pages draw them.
-const LINE_SIZES: str = "\x1b#3\x1b[1;33mDouble height\x1b[0m and width\r\n\x1b#4\x1b[1;33mDouble height\x1b[0m and width\r\n\x1b#6Double width \x1b[7m reverse \x1b[0m \x1b[4munderlined\x1b[0m\r\n\x1b#5Single width, as every row is by default\r\n\x1b#6\x1b[32m\u{2554}\u{2550}\u{2550}\u{2557} \x1b[0m box \u{2502} \u{2588}\u{2591}\r\n\x1b[1;32mlasse@termy\x1b[0m:\x1b[1;34m~\x1b[0m$$ "
+pub const LINE_SIZES: str = "\x1b#3\x1b[1;33mDouble height\x1b[0m and width\r\n\x1b#4\x1b[1;33mDouble height\x1b[0m and width\r\n\x1b#6Double width \x1b[7m reverse \x1b[0m \x1b[4munderlined\x1b[0m\r\n\x1b#5Single width, as every row is by default\r\n\x1b#6\x1b[32m\u{2554}\u{2550}\u{2550}\u{2557} \x1b[0m box \u{2502} \u{2588}\u{2591}\r\n\x1b[1;32mlasse@termy\x1b[0m:\x1b[1;34m~\x1b[0m$$ "
 
 /// Diagonals meeting corner to corner, braille spinners (the font's dots) and braille graphs
 /// (drawn, joining across cells), as TUIs and plotting tools write them.
-const BRAILLE: str = "\x1b[36m╱╲╱╲╱╲╱╲\x1b[0m  ╳╳╳╳  ╱╱╱  ╲╲╲\r\n\x1b[36m╲╱╲╱╲╱╲╱\x1b[0m  ╳╳╳╳  ╱╱╱  ╲╲╲\r\n\r\n\x1b[33m⠋\x1b[0m Building   \x1b[33m⠙⠹\x1b[0m Linking\r\n\r\n\x1b[32m⢀⣀⣀⡠⠤⠒⠊⠉⠉⠑⠒⠤⢄⣀⣀⡀⢀⣀⣀⡠⠤⠒⠊⠉⠉⠑⠒⠤⢄⣀⣀⡀\x1b[0m  cpu\r\n\x1b[35m⣿⣿⣷⣶⣦⣤⣄⣀⣀⣠⣤⣴⣶⣾⣿⣿⣿⣿⣷⣶⣦⣤⣄⣀⣀⣠⣤⣴⣶⣾⣿⣿\x1b[0m  mem\r\n\r\n\x1b[1;32mlasse@termy\x1b[0m:\x1b[1;34m~\x1b[0m$$ "
+pub const BRAILLE: str = "\x1b[36m╱╲╱╲╱╲╱╲\x1b[0m  ╳╳╳╳  ╱╱╱  ╲╲╲\r\n\x1b[36m╲╱╲╱╲╱╲╱\x1b[0m  ╳╳╳╳  ╱╱╱  ╲╲╲\r\n\r\n\x1b[33m⠋\x1b[0m Building   \x1b[33m⠙⠹\x1b[0m Linking\r\n\r\n\x1b[32m⢀⣀⣀⡠⠤⠒⠊⠉⠉⠑⠒⠤⢄⣀⣀⡀⢀⣀⣀⡠⠤⠒⠊⠉⠉⠑⠒⠤⢄⣀⣀⡀\x1b[0m  cpu\r\n\x1b[35m⣿⣿⣷⣶⣦⣤⣄⣀⣀⣠⣤⣴⣶⣾⣿⣿⣿⣿⣷⣶⣦⣤⣄⣀⣀⣠⣤⣴⣶⣾⣿⣿\x1b[0m  mem\r\n\r\n\x1b[1;32mlasse@termy\x1b[0m:\x1b[1;34m~\x1b[0m$$ "
 
 pub const PROMPT: str = "\x1b[1;32mlasse@termy\x1b[0m:\x1b[1;34m~/src/termy\x1b[0m$$ "
 
@@ -255,4 +255,162 @@ pub fn links() -> str {
     out.push("Report: $report\r\n")
     out.push(PROMPT)
     out
+}
+
+/// Three hundred numbered lines and a prompt.
+pub fn build_log() -> str {
+    let out = ""
+    for i: u64 in 1..301 {
+        out.push("\x1b[90m")
+        out.push_u64_pad_start(i, 4, SPACE)
+        out.push("\x1b[0m  line $i of the build log: \x1b[32mok\x1b[0m compiling crate-$i\r\n")
+    }
+    out.push(PROMPT)
+    out
+}
+
+/// The scenes' names, for `--scene` and its errors.
+pub const NAMES: [str; 25] = [
+    "ls", "vim", "vim-insert", "unicode", "tui", "sgr", "colors", "links", "bidi", "line-sizes", "replay", "selection",
+    "scrollback", "splits", "braille", "search", "clipboard-ask", "typing", "update", "update-latest", "update-ready",
+    "themes", "debug-overlay", "link-preview", "scrollbar",
+]
+
+namespace app.app
+
+/// Changes the first state to scene `name`. False when there is none. A match, where Rust has a
+/// table of closures.
+pub fn Term.scene(mut s: Term, name: str, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    let bytes = match name {
+        "ls" => app.scenes.ls(),
+        "vim" => app.scenes.vim(false),
+        "vim-insert" => app.scenes.vim(true),
+        "unicode" => app.scenes.unicode(),
+        "tui" => app.scenes.tui(),
+        "sgr" => app.scenes.sgr(),
+        "colors" => app.scenes.colors(),
+        "links" => app.scenes.links(),
+        "bidi" => app.scenes.bidi(),
+        "line-sizes" => app.scenes.LINE_SIZES.clone(),
+        "braille" => app.scenes.BRAILLE.clone(),
+        _ => return s.scene_state(name, mut tx),
+    }
+    s.show_text(bytes)
+    true
+}
+
+/// The scenes that are more than bytes.
+priv fn Term.scene_state(mut s: Term, name: str, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {
+    match name {
+        "replay" => s.replay(),
+        "selection" => {
+            // `ls` with lines 3 to 5 selected across a line break, as a drag leaves it.
+            s.show_text(app.scenes.ls())
+            s.select_start(engine.search.Point { line: 4, col: 11 }, .Simple)
+            s.select_extend(engine.search.Point { line: 7, col: 46 })
+        }
+        "scrollback" => {
+            // Three hundred lines of output, the view scrolled back twenty lines into history.
+            s.show_text(app.scenes.build_log())
+            let _ = s.refresh(.By(20), false)
+        }
+        "splits" => s.show_splits(mut tx),
+        "search" => {
+            s.show_text(app.scenes.ls())
+            s.toggle_search()
+            s.search_type("staff")
+        }
+        "clipboard-ask" => {
+            s.show_text(app.scenes.ls())
+            s.confirm = .Some(.ClipboardRead(s.tab().focus, 'c'))
+        }
+        "typing" => {
+            s.show_text(app.scenes.PROMPT)
+            let at = s.here()
+            s.tabs[s.active].panes[at].backend.local[0].echo = true
+        }
+        "update" => s.scene_update(),
+        "update-latest" => s.scene_update_latest(),
+        "update-ready" => s.scene_update_ready(),
+        "themes" => s.scene_themes(),
+        "debug-overlay" => s.scene_debug(),
+        "link-preview" => s.scene_link_preview(),
+        "scrollbar" => s.scene_scrollbar(),
+        _ => return false,
+    }
+    true
+}
+
+pub fn Term.show_text(mut s: Term, text: str) needs { app.tx.Sys } { s.show(std.bytes.of_str(text)) }
+
+/// A recorded byte stream, for comparing renders of real programs: TERMY_REPLAY=FILE, and
+/// TERMY_REPLAY_GRID=COLSxROWS for the grid the program drew at (with a `--size` that fits it).
+priv fn Term.replay(mut s: Term) needs { app.tx.Sys } {
+    let at = s.here()
+    if app.scenes.grid_of(std.sys.Env.var("TERMY_REPLAY_GRID") ?? "") is .Some(size) { s.tabs[s.active].panes[at].size = size }
+    let path = std.sys.Env.var("TERMY_REPLAY") ?? ""
+    let read = try std.sys.Fs.read(path)
+    match read {
+        .Ok(bytes) => {
+            // Fed after the theme, so colours the program sets (OSC 4, 10-12) stay set.
+            s.show([])
+            let _ = s.tabs[s.active].panes[at].backend.with_terminal { mut t => t.feed(bytes) }
+            let _ = s.refresh(.Keep, true)
+        }
+        .Err(err) => s.show_text("TERMY_REPLAY=$path: ${engine.config.io_text(err)}"),
+    }
+}
+
+/// Three tabs, the second split right: `ls` beside vim, the vim pane focused.
+priv fn Term.show_splits(mut s: Term, mut tx: app.tx.Tx) needs { app.tx.Sys } {
+    s.show_text(app.scenes.PROMPT)
+    let at = s.here()
+    s.tabs[s.active].panes[at].title = "cargo test"
+    s.new_tab(mut tx)
+    s.show_text(app.scenes.ls())
+    s.split(.Row, mut tx)
+    s.show_text(app.scenes.vim(false))
+    s.new_tab(mut tx)
+    s.show_text(app.scenes.PROMPT)
+    s.select_tab(1, mut tx)
+}
+
+namespace app.scenes
+
+/// `COLSxROWS`.
+pub fn grid_of(text: str) -> Option<(u16, u16)> {
+    let parts = std.text.split(text, "x")
+    if parts.len() != 2 { return .None }
+    let cols: Option<u64> = try std.num.parse_u64(parts[0])
+    let rows: Option<u64> = try std.num.parse_u64(parts[1])
+    if cols is .Some(c) && rows is .Some(r) && c <= 65535 && r <= 65535 { .Some((c.to_u16(), r.to_u16())) } else { .None }
+}
+
+test "a grid reads as columns and rows" {
+    assert grid_of("120x40") == .Some((120, 40))
+    assert grid_of("") is .None && grid_of("120") is .None && grid_of("ax4") is .None && grid_of("70000x4") is .None
+}
+
+test "every scene shows something" {
+    provide { app.tx.Sys } {
+        let fonts = app.metrics.Fonts {}
+        let config = engine.config.Config.default()
+        let m = app.metrics.Metrics.measure(config, 2.0, mut fonts)
+        // The scenes that are unknown or draw no text.
+        let empty = ""
+        for name in NAMES {
+            let s = app.app.Term.new(config.clone(), m)
+            let tx = app.tx.Tx {}
+            let known = s.scene(name, mut tx)
+            let drawn: u64 = 0
+            for y in 0..s.pane().screen.len() { drawn += s.pane().screen.row(y).spans.len() }
+            if !known || drawn == 0 { empty.push("$name ") }
+            s.close()
+        }
+        assert empty == ""
+        let s = app.app.Term.new(config, m)
+        let tx = app.tx.Tx {}
+        assert !s.scene("no such scene", mut tx)
+        s.close()
+    }
 }
