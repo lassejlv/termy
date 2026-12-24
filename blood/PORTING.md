@@ -537,6 +537,7 @@ test "platform" { provide { Sys } { assert probe()? >= 0 && Sys.getppid() > 0 &&
 | `moved_read_param` at `m.with { .. f(..) }` with a generic result | the closure captured something beside the locked value: put what it needs under the lock (`engine.session.Screen`) |
 | `E is not bound`, `a closure type forwards fails E` | a wrapper that does work after the closure cannot forward its failures: let the closure return `try ..` |
 | `signal 13` in a test | nothing ignores SIGPIPE: keep the other end of a wake-up socket open until the last write, as `engine.session.Io` does |
+| `view_escapes` on a result that passed through `with_mutex` and a closure parameter | the checker takes it for a view: `.clone()` it where it is returned on |
 | `requires_violation in std.hot.hot_check` at run time | wrong thread (`box_new`), or the box is already open |
 | ``pattern bindings cannot be marked `mut` `` | a payload cannot be changed in its place: take it out with `std.mem.replace`, change it, put it back (`engine/config/toml.blood`, `descend`) |
 | `match try f() {` does not parse | `match (try f()) {`: `try {` starts a block |

@@ -7,12 +7,23 @@
 /// jumps there and drags on from the pointer.
 namespace app.scrollbar
 
+/// Width of the strip that takes the pointer, and of the thumb at rest and under the pointer,
+/// in points.
+const STRIP: f32 = 14.0
+const THUMB: f32 = 6.0
+const THUMB_WIDE: f32 = 9.0
+/// How long the thumb stays after the view last moved, in seconds.
+pub const LINGER: f64 = 1.2
 /// Space around the thumb, and its least length.
-const INSET: f32 = 3.0
+pub const INSET: f32 = 3.0
 const MIN_THUMB: f32 = 24.0
 
 /// Which panes' thumbs show, under `on_scroll`.
-pub struct Showing { seen: Vec<Seen> = [] }
+pub struct Showing {
+    seen: Vec<Seen> = []
+    /// The pane whose thumb is being dragged.
+    dragging: Option<u32> = .None
+}
 
 @derive(Copy)
 pub struct Seen {
@@ -24,6 +35,8 @@ pub struct Seen {
     /// The pointer is over the strip, or drags the thumb.
     held: bool = false
     shown: bool = false
+    /// Where along the thumb a drag holds it, in points from its top.
+    grip: f32 = 0.0
 }
 
 pub fn Showing.get(s: Showing, pane: u32) -> Option<Seen> {
@@ -40,7 +53,7 @@ pub fn Showing.at(mut s: Showing, pane: u32, offset: u64) -> u64 {
 
 /// The track's length, then the thumb's top and length along it, for `history` lines of
 /// history scrolled back `offset` over `rows` rows, in a pane `h` points tall.
-priv fn thumb(history: u64, offset: u64, rows: u16, h: f32) -> (f32, f32, f32) {
+pub fn thumb(history: u64, offset: u64, rows: u16, h: f32) -> (f32, f32, f32) {
     let track = h - 2.0 * INSET
     let total = std.num.max(history + rows.to_u64(), 1).to_f32()
     let length = std.f32.clamp(rows.to_f32() / total * track, MIN_THUMB, track)
@@ -50,11 +63,135 @@ priv fn thumb(history: u64, offset: u64, rows: u16, h: f32) -> (f32, f32, f32) {
 }
 
 /// How far back the view goes with the thumb's top `top` points down a `track` long track.
-priv fn offset_for_top(top: f32, track: f32, length: f32, history: u64) -> u64 {
+pub fn offset_for_top(top: f32, track: f32, length: f32, history: u64) -> u64 {
     let room = std.f32.max(track - length, 1.0)
     let first = std.f32.clamp(top / room, 0.0, 1.0) * history.to_f32()
     history - std.num.min(std.f32.round(first).to_u64(), history)
 }
+
+/// The pointer on pane `id`'s strip.
+@derive(Copy, Eq, Show)
+pub enum Press {
+    Down { id: u32, y: f32 }
+    Drag { id: u32, y: f32 }
+    Up { id: u32 }
+    /// The pointer is over the strip, or left it.
+    Over { id: u32, inside: bool }
+}
+
+/// Pane `p`'s scrollbar, in its own coordinates: the strip along its right edge, and the thumb
+/// in it when it shows.
+pub fn scrollbar(s: app.app.Term, p: app.pane.Pane, mut v: ui.View<app.app.Msg>) {
+    let (history, offset) = p.scroll
+    let visibility = s.config.window.scrollbar_visibility
+    let (w, h) = (p.rect[2], p.rect[3])
+    if visibility is .Off || history == 0 || p.modes.alt_screen || w <= STRIP || h <= 2.0 * INSET + MIN_THUMB { return }
+    let (held, seen_shown) = if s.extras.scrollbars.get(p.id) is .Some(x) { (x.held, x.shown) } else { (false, false) }
+    let shown = visibility is .Always || seen_shown
+    let (_, top, length) = thumb(history, offset, p.size.1, h)
+    let theme = s.theme()
+    let ink = match s.config.window.scrollbar_style {
+        .Neutral => app.view.alpha(app.colors.color(theme.foreground), if held { 0.45 } else { 0.32 }),
+        .MutedTheme => app.view.alpha(app.colors.color(theme.palette[8]), if held { 0.9 } else { 0.7 }),
+        .Theme => app.view.alpha(app.colors.color(theme.palette[4]), if held { 0.95 } else { 0.8 }),
+    }
+    let id = p.id
+    app.view.at(mut v, "scrollbar-place", w - STRIP, 0.0) { mut v =>
+        let strip = v.style(ui.Style {})
+        v.stack("scrollbar-strip", app.view.sized(STRIP, h, strip)) { mut v =>
+            if shown {
+                let width = if held { THUMB_WIDE } else { THUMB }
+                app.view.at(mut v, "thumb-place", STRIP - INSET - width, INSET + top) { mut v =>
+                    let look = v.style(ui.Style { bg: .Some(ink), radius: width / 2.0, fade_enter: true, fade_exit: true, blocks_input: false })
+                    v.spacer_styled("scrollbar", .Fixed { pt: width }, .Fixed { pt: length }, look)
+                }
+            }
+        }
+        v.on_input() { move e => strip_input(id, move e) }
+    }
+}
+
+priv fn strip_input(id: u32, move e: ui.InputEvent) -> ui.Reply<app.app.Msg> {
+    match e.kind {
+        .Down { button, .. } => if button is .Left { .Send(app.app.Msg.Scrollbar { press: .Down { id, y: e.y } }) } else { .Pass },
+        .Move => .Send(app.app.Msg.Scrollbar { press: .Drag { id, y: e.y } }),
+        .Up { .. } | .Cancel => .Send(app.app.Msg.Scrollbar { press: .Up { id } }),
+        .Leave => .Send(app.app.Msg.Scrollbar { press: .Over { id, inside: false } }),
+        _ => .Pass,
+    }
+}
+
+namespace app.app
+
+/// Notes which panes on screen scrolled, and shows or hides their thumbs, asking for a
+/// wake when one should go. Returns whether any showed or went.
+pub fn Term.track_scrollbars(mut s: Term, now: f64, mut tx: app.tx.Tx) -> bool {
+    if !(s.config.window.scrollbar_visibility is .OnScroll) { return false }
+    let kept: Vec<app.scrollbar.Seen> = [x for x in s.extras.scrollbars.seen if s.tabs[s.active].place(x.pane) is .Some(_)]
+    s.extras.scrollbars.seen = move kept
+    let changed = false
+    let next: Option<f64> = .None
+    for i in 0..s.tabs[s.active].panes.len() {
+        let id = s.tabs[s.active].panes[i].id
+        if !s.tabs[s.active].shows(id) { continue }
+        let offset = s.tabs[s.active].panes[i].scroll.1
+        let at = s.extras.scrollbars.at(id, offset)
+        let seen = s.extras.scrollbars.seen[at]
+        if seen.offset != offset {
+            seen.offset = offset
+            seen.moved = now
+        }
+        let left = app.scrollbar.LINGER - (now - seen.moved)
+        let shown = seen.held || left > 0.0
+        if left > 0.0 && !seen.held { next = .Some(std.num.min(next ?? left, left)) }
+        if shown != seen.shown { changed = true }
+        seen.shown = shown
+        s.extras.scrollbars.seen[at] = seen
+    }
+    if next is .Some(left) { tx.wake_after(left) }
+    changed
+}
+
+priv fn Term.hold_scrollbar(mut s: Term, id: u32, held: bool) {
+    let offset: u64 = if s.find_pane(id) is .Some((t, p)) { s.tabs[t].panes[p].scroll.1 } else { 0 }
+    let at = s.extras.scrollbars.at(id, offset)
+    s.extras.scrollbars.seen[at].held = held
+    if held { s.extras.scrollbars.seen[at].shown = true }
+}
+
+/// The pointer on a pane's scrollbar: over it, holding the thumb, or pressing the track beside it,
+/// which jumps there and drags on from the pointer.
+pub fn Term.scrollbar_press(mut s: Term, press: app.scrollbar.Press) needs { app.tx.Sys } {
+    match press {
+        .Over { id, inside } => s.hold_scrollbar(id, inside),
+        .Up { id } => {
+            s.extras.scrollbars.dragging = .None
+            s.hold_scrollbar(id, false)
+        }
+        .Down { id, y } => {
+            s.extras.scrollbars.dragging = .Some(id)
+            s.drag_scrollbar(id, y, true)
+            s.hold_scrollbar(id, true)
+        }
+        .Drag { id, y } => {
+            if s.extras.scrollbars.dragging == .Some(id) { s.drag_scrollbar(id, y, false) }
+            s.hold_scrollbar(id, true)
+        }
+    }
+}
+
+priv fn Term.drag_scrollbar(mut s: Term, id: u32, y: f32, down: bool) needs { app.tx.Sys } {
+    let .Some((t, p)) = s.find_pane(id) else { return }
+    let (history, offset) = s.tabs[t].panes[p].scroll
+    let (track, top, length) = app.scrollbar.thumb(history, offset, s.tabs[t].panes[p].size.1, s.tabs[t].panes[p].rect[3])
+    let along = y - app.scrollbar.INSET
+    let at = s.extras.scrollbars.at(id, offset)
+    if down { s.extras.scrollbars.seen[at].grip = if along >= top && along <= top + length { along - top } else { length / 2.0 } }
+    let want = app.scrollbar.offset_for_top(along - s.extras.scrollbars.seen[at].grip, track, length, history)
+    let _ = s.on_pane(id) { mut s => s.refresh(View.By(want.to_i64() - offset.to_i64()), false) }
+}
+
+namespace app.scrollbar
 
 test "the thumb shows the view in the history" {
     let (track, top, length) = thumb(76, 0, 24, 406.0)

@@ -15,9 +15,13 @@ pub struct Local {
 pub struct Backend {
     /// No terminal yet: the shell starts once the window knows its size, and gets this input.
     pending: Vec<u8> = []
+    /// A session's pane, whose shell the server runs.
+    remote: Option<server.desktop.RemotePane> = .None
     /// One, for a terminal the app feeds.
     local: Vec<Local> = []
 }
+
+pub fn Backend.remote(move pane: server.desktop.RemotePane) -> Backend { Backend { remote: .Some(move pane) } }
 
 pub fn Backend.local(config: engine.config.Config, cols: u16, rows: u16, bytes: [u8]) -> Backend needs { app.tx.Sys } {
     let sip = std.crypto.SipKey.random() ?? engine.intern.fixed_key()
@@ -29,7 +33,23 @@ pub fn Backend.local(config: engine.config.Config, cols: u16, rows: u16, bytes: 
 }
 
 /// No terminal yet.
-pub fn Backend.is_pending(b: Backend) -> bool { b.local.is_empty() }
+pub fn Backend.is_pending(b: Backend) -> bool { b.local.is_empty() && b.remote is .None }
+
+/// Whether this is the terminal `pane` shows.
+pub fn Backend.shows(b: Backend, pane: server.desktop.RemotePane) -> bool {
+    if b.remote is .Some(p) { p.same_terminal(pane) } else { false }
+}
+
+/// Detaches from a session's pane; its shell runs on.
+pub fn Backend.close(mut b: Backend) needs { app.tx.Sys } {
+    if move std.mem.replace(mut b.remote, .None) is .Some(p) { p.close() }
+}
+
+/// Tells the server of a session's pane to clear its screen as well.
+pub fn Backend.clear_screen(b: Backend) needs { app.tx.Sys } { if b.remote is .Some(p) { p.clear_screen() } }
+
+/// Tells the server of a session's pane to clear its history as well.
+pub fn Backend.clear_history(b: Backend) needs { app.tx.Sys } { if b.remote is .Some(p) { p.clear_history() } }
 
 /// Takes the input that waited for the shell.
 pub fn Backend.take_pending(mut b: Backend) -> Vec<u8> { std.mem.take(mut b.pending) }
@@ -38,8 +58,10 @@ pub fn Backend.take_pending(mut b: Backend) -> Vec<u8> { std.mem.take(mut b.pend
 /// (the Rust app's tests) could tell; the server says so of a remote pane.
 pub fn Backend.exited(b: Backend) -> bool { false }
 
-/// Runs `f` on the terminal, when there is one.
+/// Runs `f` on the terminal, when there is one. The checker takes the result for a view of the
+/// backend, because a remote pane's went through its lock: `.clone()` one that is returned on.
 pub fn Backend.with_terminal<R>(mut b: Backend, f: |mut engine.terminal.Terminal| -> R) -> Option<R> needs { app.tx.Sys } {
+    if b.remote is .Some(p) { return .Some(p.with_terminal(f)) }
     if b.local.is_empty() { return .None }
     let out = f(mut b.local[0].terminal)
     b.local[0].terminal.read_image_files()
@@ -47,16 +69,34 @@ pub fn Backend.with_terminal<R>(mut b: Backend, f: |mut engine.terminal.Terminal
     .Some(move out)
 }
 
-/// `with_terminal`, sending the program what the terminal answers.
-pub fn Backend.with_reply<R>(mut b: Backend, f: |mut engine.terminal.Terminal| -> R) -> Option<R> needs { app.tx.Sys } {
-    b.with_terminal(f)
+/// `with_terminal` for a change that may make the terminal answer: the program gets the answer.
+pub fn Backend.with_reply(mut b: Backend, f: |mut engine.terminal.Terminal| -> bool) -> Option<bool> needs { app.tx.Sys } {
+    if b.remote is .None { return b.with_terminal(f) }
+    let reply: Option<Vec<u8>> = .None
+    let done = false
+    let _ = b.with_terminal { mut t => answered(mut t, mut reply, mut done, f) }
+    if reply is .Some(bytes) { b.write(bytes) }
+    .Some(done)
+}
+
+/// Under one lock: a remote pane's terminal drops its answers after each look, as the server sends
+/// its own.
+priv fn answered(mut t: engine.terminal.Terminal, mut reply: Option<Vec<u8>>, mut done: bool, f: |mut engine.terminal.Terminal| -> bool) {
+    done = f(mut t)
+    reply = t.take_output()
 }
 
 pub fn Backend.answer_clipboard(mut b: Backend, selection: u8, data: Option<[u8]>) needs { app.tx.Sys } {
+    if b.remote is .Some(p) {
+        p.answer_clipboard(selection, data)
+        let _ = b.with_terminal { mut t => t.answer_clipboard_read(.None) }
+        return
+    }
     let _ = b.with_terminal { mut t => t.answer_clipboard_read(data) }
 }
 
 pub fn Backend.set_font(mut b: Backend, family: str, size: f32) needs { app.tx.Sys } {
+    if b.remote is .Some(p) { p.font(family, size) }
     let _ = b.with_terminal { mut t => t.set_font(family, size) }
 }
 
@@ -74,6 +114,7 @@ pub fn Backend.commit_due_sync(mut b: Backend) -> Option<u64> needs { app.tx.Sys
 const PENDING_LIMIT: u64 = 16 << 20
 
 pub fn Backend.write(mut b: Backend, bytes: [u8]) needs { app.tx.Sys } {
+    if b.remote is .Some(p) { p.write(bytes); return }
     if b.local.is_empty() {
         if b.pending.len() + bytes.len() <= PENDING_LIMIT { b.pending.push_bytes(bytes) }
         else { std.sys.Stdio.eprintln("termy: startup input exceeds 16 MiB; input was not sent") }
@@ -84,6 +125,7 @@ pub fn Backend.write(mut b: Backend, bytes: [u8]) needs { app.tx.Sys } {
 }
 
 pub fn Backend.resize(mut b: Backend, cols: u16, rows: u16, px: (u16, u16)) needs { app.tx.Sys } {
+    if b.remote is .Some(p) { p.resize(cols, rows, px) }
     if !b.local.is_empty() { b.local[0].terminal.resize(cols, rows) }
 }
 

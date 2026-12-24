@@ -40,6 +40,8 @@ pub enum Msg {
     Searchbar { press: app.searchbar.Press }
     /// A press in a text field.
     Field { press: app.field.Press }
+    /// The pointer on a pane's scrollbar.
+    Scrollbar { press: app.scrollbar.Press }
     /// A message dialog was answered.
     Answered { then: app.dialog.Then, choice: Option<u64> }
 }
@@ -283,7 +285,7 @@ pub fn Term.copy_selection(mut s: Term, mut tx: app.tx.Tx) needs { app.tx.Sys } 
     if !text.is_empty() { tx.copy_text(text) }
 }
 
-pub fn Term.selected_text(mut s: Term) -> str needs { app.tx.Sys } { s.with_terminal({ mut t => t.selection_text() }) ?? "" }
+pub fn Term.selected_text(mut s: Term) -> str needs { app.tx.Sys } { (s.with_terminal({ mut t => t.selection_text() }) ?? "").clone() }
 
 /// The input pane's selection.
 pub fn Term.selection(mut s: Term) -> Option<engine.selection.Selection> needs { app.tx.Sys } {
@@ -349,6 +351,7 @@ pub fn on(mut s: Term, move msg: Msg, mut tx: app.tx.Tx) needs { app.tx.Sys } {
         }
         .HostWarning { text } => s.app_notice(text, true, tx),
         .Field { press } => s.field_press(press),
+        .Scrollbar { press } => s.scrollbar_press(press),
         .Answered { then, choice } => s.answered(move then, choice, mut tx),
         .Notified { msg } => app.platform.system_notify.on(mut s, move msg, mut tx),
         .Updates { msg } => app.updates.on(mut s, move msg, mut tx),

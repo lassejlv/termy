@@ -236,9 +236,9 @@ priv fn Term.detect_options(s: Term) -> engine.detect.DetectOptions {
 
 /// The link in the input pane's text at a viewport cell; none past the screen's edge.
 priv fn Term.detect(mut s: Term, col: u16, row: u16, options: engine.detect.DetectOptions) -> Option<engine.detect.Detected> needs { app.tx.Sys } {
-    s.with_terminal({ mut t =>
+    (s.with_terminal({ mut t =>
         if row >= t.rows() || col >= t.cols() { Option<engine.detect.Detected>.None } else { t.detect_at(engine.search.Point { line: t.viewport_line(row), col }, options) }
-    }) ?? .None
+    }) ?? .None).clone()
 }
 
 /// Looks for path `d` on disk on a thread; the first candidate there becomes the hovered

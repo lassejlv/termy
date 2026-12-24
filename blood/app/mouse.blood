@@ -215,7 +215,7 @@ priv fn logical(mut t: engine.terminal.Terminal, col: u16, row: u16) -> u16 {
 
 /// The OSC 8 link of a viewport cell.
 pub fn Term.link_at(mut s: Term, cell: (u16, u16)) -> Option<engine.terminal.Hyperlink> needs { app.tx.Sys } {
-    s.with_terminal({ mut t => link(t, cell.0, cell.1) }) ?? .None
+    (s.with_terminal({ mut t => link(t, cell.0, cell.1) }) ?? .None).clone()
 }
 
 priv fn link(t: engine.terminal.Terminal, col: u16, row: u16) -> Option<engine.terminal.Hyperlink> {
