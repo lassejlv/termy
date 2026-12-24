@@ -1,0 +1,47 @@
+/// What a screen reader is told of the app beyond the grid's text, and what it changes.
+namespace app.tests
+
+/// Each element that has a name, as `key: name`.
+priv fn named(rt: Runtime) -> Vec<str> {
+    let tree = rt.scene.a11y.curr
+    let out: Vec<str> = []
+    for node in tree.nodes {
+        let .Some(a) = node.access else { continue }
+        if node.label_len == 0u32 || a.key_len == 0u32 { continue }
+        let (k, n) = (a.key_at.to_u64(), node.label_at.to_u64())
+        let bytes = tree.bytes.view_of()
+        out.push("${std.text.from_utf8_lossy(bytes[k..k + a.key_len.to_u64()])}: ${std.text.from_utf8_lossy(bytes[n..n + node.label_len.to_u64()])}, ${node.role is .Button}")
+    }
+    out
+}
+
+test "a reader finds the buttons of the window's own frame by name" {
+    provide { app.tx.Sys } {
+        let rt = runtime("$$ ")
+        rt.scene.set_reading(ui.engine.READING_TREE)
+        let frame = ui.WindowFrame { buttons: (1u8, 2u8, 3u8), leading: false, edges: 15u8 }
+        rt.state.term.caption = .Some(app.caption.Caption { frame, scale: 1.0, maximized: false })
+        rt.frame(FRAME)
+        let all = named(rt)
+        for want in ["rune-caption-minimize: Minimize, true", "rune-caption-maximize: Maximize, true", "rune-caption-close: Close, true"] {
+            assert all.contains(want)
+        }
+        rt.state.term.caption = .Some(app.caption.Caption { frame, scale: 1.0, maximized: true })
+        rt.frame(FRAME)
+        assert named(rt).contains("rune-caption-maximize: Restore, true")
+    }
+}
+
+test "nothing is told while nobody reads" {
+    provide { app.tx.Sys } {
+        let rt = runtime("$$ ")
+        rt.scene.set_reading(ui.engine.READING_NONE)
+        let built = rt.scene.a11y.diffs
+        rt.feed("more")
+        rt.frame(FRAME)
+        assert rt.scene.a11y.diffs == built
+        rt.scene.set_reading(ui.engine.READING_TREE)
+        rt.frame(FRAME)
+        assert rt.scene.a11y.diffs > built
+    }
+}

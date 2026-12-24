@@ -151,10 +151,12 @@ pub fn View.access_text<Msg>(mut v: ui.View<Msg>, key: str, name: str, t: Access
 /// Starts or stops building the accessibility tree as the host wants it. With none wanted a frame
 /// spends nothing on it. A change draws the window again, and a tree that starts is sent whole.
 pub fn Scene.set_reading<Msg>(mut w: ui.Scene<Msg>, reading: u8) {
-    if w.slab.v.reading == reading && w.draft.reading == reading { return }
+    // A scene builds its tree until it is told that nobody reads.
+    let idle = reading == ui.engine.READING_NONE
+    if w.slab.v.reading == reading && w.draft.reading == reading && w.a11y.deferred() == idle { return }
     w.slab.v.reading = reading
     w.draft.reading = reading
-    let _ = w.a11y.swap_defer_sync(reading == ui.engine.READING_NONE)
+    let _ = w.a11y.swap_defer_sync(idle)
     w.a11y.restart()
     w.invalidate()
 }
