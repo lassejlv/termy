@@ -8,6 +8,8 @@ const BOTTOM: (u64, u64) = (0, 0)
 
 pub struct Pane {
     id: u32
+    backend: app.backend.Backend = app.backend.Backend {}
+    screen: app.screen.Screen = app.screen.Screen {}
     /// Columns and rows of the grid.
     size: (u16, u16) = GRID
     /// The pane's cells: the window's, or its own at a zoomed font size.
@@ -47,6 +49,8 @@ pub struct Pane {
     search: Option<app.search.Search> = .None
     /// What the pane's programs say about their work.
     work: app.status.Work = app.status.Work {}
+    /// Inline images, as last read from the terminal.
+    images: app.images.Images = app.images.Images {}
     /// The badge a program set (OSC 1337 SetBadgeFormat), shown large in the top right corner.
     badge: str = ""
     /// The colour a program gave its tab (iTerm2's OSC 6).
@@ -55,4 +59,163 @@ pub struct Pane {
 
 pub fn Pane.new(id: u32, cwd: Option<str>, metrics: app.metrics.Metrics) -> Pane {
     Pane { id, metrics, cwd: cwd.clone() }
+}
+
+priv fn cell_side(len: f32, scale: f32) -> u16 { std.f32.clamp(std.f32.round(len * scale), 1.0, 65535.0).to_u16() }
+
+/// A cell's size in device pixels.
+priv fn device_cell(m: app.metrics.Metrics, scale: f32) -> (u16, u16) { (cell_side(m.cell_w, scale), cell_side(m.cell_h, scale)) }
+
+/// What a refresh draws with besides the pane.
+pub struct Drawing {
+    theme: engine.config.Theme
+    blink_off: bool = false
+    cell_alpha: f32 = 1.0
+    fade: Option<app.focus.Fade> = .None
+}
+
+/// Moves the view through the terminal's history.
+priv fn move_view(mut t: engine.terminal.Terminal, to: app.app.View) {
+    let delta = match to {
+        .Keep => 0i64,
+        .Top => (t.history_len() - t.display_offset()).to_i64(),
+        .Line(line) => t.viewport_line(0).to_i64() - line.to_i64(),
+        .By(n) => n,
+        .Bottom => 0i64 - t.display_offset().to_i64(),
+    }
+    if delta != 0 { t.scroll_display(delta) }
+}
+
+/// Brings the screen up to date with the terminal, moving the view first. Returns whether
+/// anything drawn changed.
+pub fn Pane.refresh(mut p: Pane, fonts: app.metrics.Fonts, with: Drawing, to: app.app.View, full: bool) -> bool needs { app.tx.Sys } {
+    // The terminal is lent out by the backend, so the parts that read it leave the pane meanwhile.
+    let screen = std.mem.replace(mut p.screen, app.screen.Screen {})
+    let images = std.mem.replace(mut p.images, app.images.Images {})
+    let search = std.mem.replace(mut p.search, .None)
+    let metrics = p.metrics
+    let hover = p.hover.clone()
+    let link: Option<(engine.search.Point, engine.search.Point)> = if p.links.link is .Some(l) { .Some((l.start, l.end)) } else { .None }
+    let scroll = p.scroll
+    let modes = p.modes
+    let changed = p.backend.with_terminal { mut t =>
+        // A replay or the first frame can arrive before the first regrid.
+        let cell = device_cell(metrics, metrics.scale)
+        t.set_cell_pixel_size(cell.0, cell.1)
+        move_view(mut t, to)
+        scroll = (t.history_len(), t.display_offset())
+        modes = t.input_modes()
+        if search is .Some(_) { find_visible(mut search, t) }
+        synced(mut t, mut screen, mut images, search, metrics, hover, link, fonts, with, full)
+    }
+    p.screen = move screen
+    p.images = move images
+    p.search = move search
+    p.scroll = scroll
+    p.modes = modes
+    changed ?? false
+}
+
+priv fn find_visible(mut search: Option<app.search.Search>, t: engine.terminal.Terminal) {
+    if move std.mem.replace(mut search, .None) is .Some(s) {
+        let found = move s
+        found.find_visible(t)
+        search = .Some(move found)
+    }
+}
+
+priv fn synced(
+    mut t: engine.terminal.Terminal, mut screen: app.screen.Screen, mut images: app.images.Images, search: Option<app.search.Search>,
+    metrics: app.metrics.Metrics, hover: Option<engine.terminal.Hyperlink>, link: Option<(engine.search.Point, engine.search.Point)>,
+    fonts: app.metrics.Fonts, with: Drawing, full: bool,
+) -> bool needs { ui.WindowHost } {
+    let theme = with.theme
+    let look = app.screen.Look {
+        metrics
+        selection: t.selection()
+        selection_bg: t.palette().selection_background ?? theme.selection
+        selection_fg: t.palette().selection_foreground
+        hover: hover.clone()
+        link
+        blink_off: with.blink_off
+        search: if search is .Some(s) { .Some(app.search.Found {
+            matches: s.visible.view_of(), current: s.current
+            bg: app.colors.mix(theme.background, theme.palette[3], 0.35), current_bg: theme.palette[3], fg: theme.background
+        }) } else { .None }
+        cell_alpha: with.cell_alpha
+        fade: with.fade
+    }
+    let images_changed = images.sync(t, !t.damage().is_empty() || full, fonts.host)
+    screen.split_background = images.split_background()
+    let out = screen.sync(mut t, look, fonts, full)
+    if out.selection_hit {
+        t.clear_selection()
+        look.selection = .None
+        let _ = screen.sync(mut t, look, fonts, true)
+        out.changed = true
+    }
+    t.clear_damage()
+    images_changed || out.changed
+}
+
+/// Fits the grid to the pane's rectangle at `scale` device pixels a point, resizing (and
+/// reflowing) the terminal when its size changes. Returns whether it did.
+pub fn Pane.regrid(mut p: Pane, metrics: app.metrics.Metrics, scale: f32) -> bool needs { app.tx.Sys } {
+    let size = metrics.grid_size(p.rect[2], p.rect[3])
+    let resized = size != p.size
+    p.size = size
+    p.send_size(metrics, scale, resized)
+    resized
+}
+
+/// Tells the terminal its cell size in device pixels and, when the grid or the cells
+/// changed (or `force`), the program its size in cells and pixels: image programs
+/// (`kitten icat`, chafa) size what they send by the pixels.
+pub fn Pane.send_size(mut p: Pane, metrics: app.metrics.Metrics, scale: f32, force: bool) needs { app.tx.Sys } {
+    let cell = device_cell(metrics, scale)
+    let _ = p.backend.with_terminal { mut t => t.set_cell_pixel_size(cell.0, cell.1) }
+    if !force && cell == p.cell_px { return }
+    p.cell_px = cell
+    p.backend.resize(p.size.0, p.size.1, (pixels(p.size.0, cell.0), pixels(p.size.1, cell.1)))
+}
+
+priv fn pixels(cells: u16, cell: u16) -> u16 { std.num.min(cells.to_u32() * cell.to_u32(), 65535).to_u16() }
+
+/// The program in the foreground of the terminal when it isn't the shell, by name: what a close
+/// asks about. As in the Rust app, only a session run in the app itself (its tests) could tell;
+/// for a remote pane the server decides, and a terminal the app feeds has no program.
+pub fn Pane.running(p: Pane) -> Option<str> { .None }
+
+/// Lets go of what the closed pane held of its window.
+pub fn Pane.close(mut p: Pane, fonts: app.metrics.Fonts) needs { ui.WindowHost } { p.images.close(fonts.host) }
+
+priv fn test_pane(bytes: [u8]) -> Pane needs { app.tx.Sys } {
+    let config = engine.config.Config.default()
+    let fonts = app.metrics.Fonts {}
+    let p = Pane.new(1, .None, app.metrics.Metrics.measure(config, 2.0, mut fonts))
+    p.backend = app.backend.Backend.local(config, 80, 24, bytes)
+    p
+}
+
+test "a pane refreshes its screen, moves its view and fits its rectangle" {
+    provide { app.tx.Sys } {
+        let fonts = app.metrics.Fonts {}
+        let with = Drawing { theme: engine.config.Theme.default() }
+        let out: Vec<u8> = []
+        for i: u32 in 0..100 { out.push_bytes(std.bytes.of_str("line $i\r\n")) }
+        let p = test_pane(out)
+        assert p.refresh(fonts, with, .Keep, false)
+        assert !p.refresh(fonts, with, .Keep, false)
+        assert p.scroll == (77, 0) && p.screen.len() == 24
+        assert p.refresh(fonts, with, .Top, false)
+        assert p.scroll == (77, 77) && p.screen.row(0).text.starts_with("line 0 ")
+        assert p.refresh(fonts, with, .Line(10), false) && p.screen.row(0).text.starts_with("line 10 ")
+        assert p.refresh(fonts, with, .Bottom, false) && p.scroll.1 == 0
+        let m = p.metrics
+        let (w, h) = m.window_size(40, 10)
+        p.rect = [0.0, 0.0, w, h]
+        assert p.regrid(m, 2.0) && p.size == (40, 10)
+        assert p.backend.with_terminal { mut t => (t.cols(), t.rows()) } == .Some((40, 10))
+        assert !p.regrid(m, 2.0)
+    }
 }
