@@ -50,7 +50,7 @@ pub fn find_panel(s: app.app.Term, p: app.pane.Pane, top: f32, search: app.searc
                 app.icons.view(mut v, s.icons, .Search, 14.0, quiet)
             }
             app.field.view(mut v, search.field, .Find, FIELD, "Find", app.field.Look {
-                style, ink: fg, placeholder_ink: muted, width: field_w, focused: search.focused && s.focused
+                style, ink: fg, placeholder_ink: muted, width: field_w, focused: search.focused && s.focused && s.extras.caret.shown
             })
             if count is .Some((text, wrong)) {
                 let ink = if wrong { app.view.alpha(app.colors.color(theme.palette[1]), 0.85) } else { muted }

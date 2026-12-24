@@ -13,8 +13,10 @@ pub fn text(mut v: ui.View<app.app.Msg>, key: str, s: str, style: app.metrics.Te
 
 /// One line of text in `w`, ending in "…" when it is longer.
 pub fn text_in(mut v: ui.View<app.app.Msg>, key: str, s: str, style: app.metrics.TextStyle, ink: ui.Color, w: ui.Sizing) {
-    // The toolkit centres a line in a box up to 2.2 times its size; every parent here centres the rest.
-    v.text_box(key, s, w, ui.Sizing.fixed(std.num.min(style.line_height, style.size * 2.2)), v.style(ui.Style { color: .Some(ink), font: style.font() }))
+    // The toolkit centres a line in a box up to 2.2 times its size; every parent here centres the
+    // rest, which is whole points above and below so the line lands on the same pixel.
+    let over = std.num.max(((style.line_height - style.size * 2.2) / 2.0).ceil(), 0.0)
+    v.text_box(key, s, w, ui.Sizing.fixed(style.line_height - 2.0 * over), v.style(ui.Style { color: .Some(ink), font: style.font() }))
 }
 
 /// How wide `s` is, in points.

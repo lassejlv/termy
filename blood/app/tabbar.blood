@@ -188,7 +188,7 @@ priv fn title_row(mut v: ui.View<app.app.Msg>, s: app.app.Term, tab: app.tabs.Ta
         if !number.is_empty() { app.el.text(mut v, "hint", number, hint_style, muted) }
         if mark is .Some(c) { app.el.fill(mut v, "mark", ui.Sizing.fixed(MARK), ui.Sizing.fixed(MARK), MARK / 2.0, app.colors.color(c)) }
         if tab.rename is .Some(field) {
-            app.rename.field(mut v, field, style, fg, room, s.focused)
+            app.rename.field(mut v, field, style, fg, room, s.focused && s.extras.caret.shown)
         } else {
             let title = app.title.tab(tab, s.config.tabs, s.home)
             let ink = if tab.focused().work.title_color is .Some(c) { app.colors.color(c) } else if active { fg } else { muted }

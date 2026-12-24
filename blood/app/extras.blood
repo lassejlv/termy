@@ -20,6 +20,8 @@ pub struct Extras {
     /// The automatic update checks were started (from the first window) or passed over.
     update_started: bool = false
     picker: Option<app.themes.Picker> = .None
+    /// The blink of the caret in the find or name field.
+    caret: app.field.Blink = app.field.Blink {}
     /// The notice of a newer release, or of a check's answer.
     update: Option<app.updates.Notice> = .None
     /// A `termy://` link's tab or window, waiting for the person to agree to its command.

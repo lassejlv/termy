@@ -386,6 +386,7 @@ pub fn Term.setup(mut s: Term) needs { app.tx.Sys } {
 /// Handles one message for a window, then brings the window up to date with its terminals.
 pub fn on(mut s: Term, move msg: Msg, mut tx: app.tx.Tx) needs { app.tx.Sys } {
     tx.focused = s.focused_field()
+    let typed = msg is .Input { .. } | .Field { .. } | .Paste { .. }
     match move msg {
         .Window { info } => on_window(mut s, info, mut tx),
         .Input { event } => on_input(mut s, event, mut tx),
@@ -417,6 +418,8 @@ pub fn on(mut s: Term, move msg: Msg, mut tx: app.tx.Tx) needs { app.tx.Sys } {
         .Wake | .Due => {}
     }
     let _ = poll(mut s, tx.clock, mut tx)
+    if s.closed { return }
+    if s.extras.caret.step(s.focused && !s.focused_field().is_empty(), typed, tx.clock) is .Some(next) { tx.wake_after(next) }
 }
 
 pub fn poll(mut s: Term, now: f64, mut tx: app.tx.Tx) -> bool needs { app.tx.Sys } {

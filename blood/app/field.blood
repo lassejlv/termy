@@ -54,6 +54,39 @@ pub struct Look {
     focused: bool
 }
 
+/// Half a cycle of a field's caret, in seconds: AppKit's default on macOS, Rune's elsewhere.
+const HALF: f64 = if std.os.macos() { 0.56 } else { 0.5 }
+/// A caret left alone this long stays shown, in seconds.
+const STILL: f64 = 60.0
+
+/// The caret of the field with the keyboard: shown, then hidden, from the last thing typed.
+@derive(Copy, Eq, Show)
+pub struct Blink { shown: bool = true, since: f64 = 0.0, on: bool = false }
+
+/// Steps the blink at `now`; `typed` restarts it, as taking the keyboard does. Returns the
+/// seconds until the next step while a field (`on`) blinks.
+pub fn Blink.step(mut b: Blink, on: bool, typed: bool, now: f64) -> Option<f64> {
+    if on && (typed || !b.on) { b.since = now }
+    b.on = on
+    let idle = std.num.max(now - b.since, 0.0)
+    if !on || idle >= STILL { b.shown = true; return .None }
+    // A wake may come a hair early.
+    let phase = ((idle + 0.001) / HALF).floor()
+    b.shown = phase.to_u64() % 2 == 0
+    .Some((phase + 1.0) * HALF - idle)
+}
+
+test "a field's caret blinks from the last key and rests after a minute" {
+    let b = Blink {}
+    assert b.step(false, true, 5.0) is .None && b.shown
+    assert b.step(true, false, 10.0) is .Some(_) && b.shown
+    let _ = b.step(true, false, 10.0 + HALF)
+    assert !b.shown
+    let _ = b.step(true, true, 10.1 + HALF)
+    assert b.shown
+    assert b.step(true, false, 100.0) is .None && b.shown
+}
+
 /// Width of the caret and the least room kept between it and the field's end.
 pub const CARET: f32 = 1.5
 
