@@ -74,6 +74,34 @@ test "placements follow their text through resize" {
     assert (l[0].cols, l[0].rows, l[0].dest) == (2, 2, [0.0, 0.0, 10.0, 20.0])
 }
 
+test "old checkpoints restore integer source rectangles" {
+    provide { std.sys.Host } {
+        let bytes = engine.tests.common.fixture("tests/data/images/kitty-placement-v1.bin")?
+        let t = engine.terminal.Terminal.decode_snapshot(bytes, engine.intern.fixed_key())?
+        let p = layers(t)[0]
+        assert (p.id, p.placement) == (4, 9)
+        assert p.src == [0.0, 1.0, 1.0, 2.0]
+        assert p.dest == [0.0, 0.0, 10.0, 40.0]
+        assert rgba(t, p.image) == [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]
+    }
+}
+
+test "fractional clips survive checkpoints and rescaling" {
+    let t = screen(10, 5, 10, 20)
+    t.feed(b"\x1b[1;2r")
+    let _ = send(mut t, "a=T,i=7,s=1,v=1,c=4,r=2", [0, 255, 0, 255])
+    t.feed(b"\x1bD")
+    assert layers(t).len() == 1
+    let restored = engine.terminal.Terminal.decode_snapshot(t.encode_snapshot(), engine.intern.fixed_key())?
+    assert layers(restored) == layers(t)
+    restored.set_cell_pixel_size(5, 10)
+    let p = layers(restored)[0]
+    assert p.src == [0.0, 0.5, 1.0, 0.5]
+    assert p.dest == [0.0, 0.0, 20.0, 10.0]
+    restored.feed(b"\x1bD")
+    assert layers(restored).is_empty()
+}
+
 test "the budget evicts unplaced images first" {
     let t = engine.terminal.Terminal.new(engine.terminal.TerminalOptions {
         sip: engine.intern.fixed_key(),
