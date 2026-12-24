@@ -1,0 +1,49 @@
+/// Search over scrollback and screen, for literal text or a regular expression ([`engine.search.regex`]).
+///
+/// Lines are searched as text: a cell contributes its character or grapheme
+/// cluster, a blank cell within a row's written part a space, and wide and
+/// wrap spacers nothing; a soft-wrapped row continues the line it wraps from,
+/// so a match can span rows. A match starts and ends on cell boundaries.
+/// Case-insensitive search folds each code point to its lowercase form when
+/// that is a single code point.
+///
+/// Positions are absolute line numbers that stay valid while output scrolls
+/// lines into and out of scrollback; a width change renumbers lines.
+namespace engine.search
+
+/// A cell position: `line` counts every line the screen has had, scrollback
+/// included (see `Terminal.lines`); `col` is a column.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Point { line: u64, col: u16 }
+
+impl engine.snapshot.Wire for Point {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.line, mut w)
+        engine.snapshot.Wire.write(x.col, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Point { line: engine.snapshot.Wire.read(mut r)?, col: engine.snapshot.Wire.read(mut r)? }
+    }
+}
+
+/// A match from its first cell to its last cell, inclusive; a wide character
+/// at the end ends on its first column.
+@derive(Copy, Eq, Hash, Show)
+pub struct Match { start: Point, end: Point }
+
+/// Letter case handling.
+@derive(Copy, Eq, Show)
+pub enum Case {
+    Sensitive,
+    Insensitive,
+    /// Insensitive unless the text has an uppercase letter.
+    Smart,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    /// Toward newer lines.
+    Forward,
+    /// Toward older lines.
+    Backward,
+}

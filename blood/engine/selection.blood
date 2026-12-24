@@ -1,0 +1,116 @@
+/// Selection: the cells the user marked, kept in absolute line numbers (`engine.search.Point`) so it
+/// stays on its text while the view scrolls and while a full scrollback drops its oldest lines.
+///
+/// Four modes: `Simple` from cell to cell (a wide character is taken whole), `Word` (double click)
+/// grown to whole words across soft wraps, `Line` (triple click) grown to whole logical lines, and
+/// `Block`, a rectangle of columns. A word is a run of cells that are neither blank nor one of the
+/// terminal's word separators (`TerminalOptions.word_separators`, [`DEFAULT_WORD_SEPARATORS`] by
+/// default). The terminal ends a selection when its first line leaves the scrollback, when the
+/// screen switches, and when a resize changes the width (reflow renumbers the lines); a height
+/// change keeps it. Clearing it when output overwrites it is the renderer's call.
+namespace engine.selection
+
+/// Characters besides whitespace that end a word for `SelectionMode.Word`.
+pub const DEFAULT_WORD_SEPARATORS: str = "\"'`()[]{}<>|;,│"
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SelectionMode {
+    /// Cell to cell, wrapping onto the lines between.
+    Simple,
+    /// Whole words at both ends.
+    Word,
+    /// Whole logical lines (soft-wrapped rows together).
+    Line,
+    /// A rectangle: the same columns on every line.
+    Block,
+}
+
+impl engine.snapshot.Wire for SelectionMode {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        w.tag(match x { .Simple => 0, .Word => 1, .Line => 2, .Block => 3 })
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        match r.tag()? {
+            0 => .Simple,
+            1 => .Word,
+            2 => .Line,
+            3 => .Block,
+            _ => fail .Invalid,
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Selection {
+    mode: SelectionMode,
+    /// Where it started.
+    anchor: engine.search.Point,
+    /// First and last selected cells, inclusive (for `Block`, the top-left and bottom-right
+    /// corners); `.None` while a simple or block selection hasn't left the cell it started in.
+    span: Option<(engine.search.Point, engine.search.Point)>,
+}
+
+impl engine.snapshot.Wire for Selection {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.mode, mut w)
+        engine.snapshot.Wire.write(x.anchor, mut w)
+        engine.snapshot.Wire.write(x.span, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Selection {
+            mode: engine.snapshot.Wire.read(mut r)?,
+            anchor: engine.snapshot.Wire.read(mut r)?,
+            span: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+pub fn Selection.mode(s: Selection) -> SelectionMode { s.mode }
+
+/// First and last selected cells, inclusive; the corners of a block. `.None` while nothing
+/// is covered yet.
+pub fn Selection.range(s: Selection) -> Option<(engine.search.Point, engine.search.Point)> { s.span }
+
+/// Whether the cell at `p` is selected.
+@inline
+pub fn Selection.contains(s: Selection, p: engine.search.Point) -> bool {
+    let .Some((a, b)) = s.span else { return false }
+    match s.mode {
+        .Block => a.line <= p.line && p.line <= b.line && a.col <= p.col && p.col <= b.col,
+        .Simple | .Word | .Line => a <= p && p <= b,
+    }
+}
+
+/// The selected columns of `line` as `start..end`, for a row `cols` wide.
+@inline
+pub fn Selection.columns(s: Selection, line: u64, cols: u16) -> Option<(u16, u16)> {
+    let .Some((a, b)) = s.span else { return .None }
+    if line < a.line || line > b.line { return .None }
+    let block = s.mode == .Block
+    let start = if block || line == a.line { a.col } else { 0 }
+    let end = std.num.min(if block || line == b.line { b.col.saturating_add(1) } else { cols }, cols)
+    if end > start { .Some((start, end)) } else { .None }
+}
+
+/// The oldest line it reaches.
+priv fn Selection.first_line(s: Selection) -> u64 {
+    if s.span is .Some((a, _)) { a.line } else { s.anchor.line }
+}
+
+/// A terminal's selection and the characters that end its words.
+pub struct SelectionState { current: Option<Selection>, separators: str }
+
+impl engine.snapshot.Wire for SelectionState {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.current, mut w)
+        engine.snapshot.Wire.write(x.separators, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        SelectionState { current: engine.snapshot.Wire.read(mut r)?, separators: engine.snapshot.Wire.read(mut r)? }
+    }
+}
+
+pub fn SelectionState.new(move separators: str) -> SelectionState { SelectionState { current: .None, separators } }
+
+/// Ends the selection (screen switch, width change), keeping the separators.
+pub fn SelectionState.clear(mut s: SelectionState) { s.current = .None }
