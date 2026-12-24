@@ -1,0 +1,276 @@
+/// How Termy is opened: its own command line, a later launch handed to the running instance
+/// (macOS's Launch Services does this itself), `termy://` links, and files and folders opened
+/// with it (Finder's "Open With", a desktop entry's `%F`, a script whose default terminal Termy
+/// is).
+///
+/// Command line: `termy [--new-tab] [--working-directory DIR | DIR] [-e PROGRAM ARGS...]`.
+/// `-e` (or `--`) runs the program in place of the shell, as xterm does and
+/// `X-TerminalArgExec=-e` tells `xdg-terminal-exec`. A later launch opens a window in the
+/// running instance, or a tab in its front window with `--new-tab`. A launch without a folder or
+/// program, the first one or a later one, reattaches the detached session that most recently
+/// lost its windows, with all its tabs and splits, and starts a session only when none is.
+///
+/// Links: `termy://` brings Termy forward; `termy://new` opens a tab and `termy://window` a
+/// window, both with `?dir=` (an absolute folder) and `?cmd=`, a command typed into the new
+/// shell only after a native dialog shows it and the person agrees, since any web page can open
+/// a `termy://` link; `termy://open/config` (and `termy://settings`) opens the config file.
+namespace app.platform.launch
+
+/// A launch's own arguments, read.
+@derive(Eq, Show, Default)
+pub struct Launch {
+    /// The folder the shell starts in.
+    dir: Option<str> = .None
+    /// A program to run in place of the shell.
+    command: Vec<str> = []
+    /// In a tab of the front window rather than a window of its own (later launches).
+    tab: bool = false
+}
+
+pub fn Launch.initial(args: [str], cwd: Option<str>, after: Option<u32>) -> Launch
+    needs { std.sys.Fs, std.sys.Process }
+    fails { app.platform.Error }
+{
+    if after is .Some(pid) && pid != 0 && pid != std.sys.Process.pid() { return Launch {} }
+    Launch.parse(args, cwd)?
+}
+
+const DIR_FLAG: str = "--working-directory="
+
+/// Reads `args` (without the program name), relative folders against `cwd`. A file names
+/// its folder.
+pub fn Launch.parse(args: [str], cwd: Option<str>) -> Launch needs { std.sys.Fs } fails { app.platform.Error } {
+    let launch = Launch {}
+    let at: u64 = 0
+    while at < args.len() {
+        let arg = args[at].clone()
+        at += 1
+        match arg {
+            "-e" | "--command" | "-x" | "--" => {
+                launch.command = [a.clone() for a in args[at..]]
+                at = args.len()
+                if launch.command.is_empty() { fail app.platform.err("$arg needs a program to run") }
+            }
+            "--new-tab" => launch.tab = true,
+            "--working-directory" | "-d" | "--cwd" => {
+                if at >= args.len() { fail app.platform.err("$arg needs a folder") }
+                launch.dir = .Some(folder(args[at], cwd))
+                at += 1
+            }
+            _ => {
+                if arg.starts_with(DIR_FLAG) {
+                    let dir = arg[DIR_FLAG.len()..].clone()
+                    launch.dir = .Some(folder(dir, cwd))
+                } else if arg.starts_with("-") { fail app.platform.err("unknown option $arg") }
+                else if !arg.contains("://") { launch.dir = .Some(folder(arg, cwd)) }
+            }
+        }
+    }
+    launch
+}
+
+/// The folder `path` names: itself, or a file's folder; relative to `cwd`.
+priv fn folder(path: str, cwd: Option<str>) -> str needs { std.sys.Fs } {
+    let full = match cwd {
+        .Some(cwd) if !std.path.is_abs(path) => std.path.join(cwd, path),
+        _ => path.clone(),
+    }
+    if !app.platform.is_file(full) { return full }
+    std.path.parent(full) catch { std.NotFound {} => full }
+}
+
+/// What a `termy://` link asks for.
+@derive(Eq, Show)
+pub enum Link {
+    /// Bring Termy forward.
+    Activate,
+    /// A tab (or with `window` a window) in `dir`, with `command` typed into its shell once
+    /// the person agrees.
+    Open { window: bool, dir: Option<str>, command: Option<str> },
+    OpenConfig,
+}
+
+/// The longest `dir` or `cmd` a link may carry, in bytes.
+const MAX_VALUE: u64 = 4096
+
+pub fn Link.parse(url: str) -> Link fails { app.platform.Error } {
+    if url.len() < 6 || !std.text.eq_ignore_ascii_case(prefix(url, 6), "termy:") {
+        fail app.platform.err("not a termy:// link: $url")
+    }
+    let from: u64 = 6
+    while from < url.len() && url.byte(from) == '/' { from += 1 }
+    let mark = url.find_from("?", from) ?? url.len()
+    let hash = std.num.min(url.find_from("#", from) ?? mark, mark)
+    let path = url[from..hash].clone()
+    let segments = [s.clone() for s in path.split("/") if !s.is_empty()]
+    let dir: Option<str> = .None
+    let command: Option<str> = .None
+    let query = if mark < url.len() { url[mark + 1..].clone() } else { "" }
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let eq = pair.find("=") ?? pair.len()
+        let key = pair[..eq].clone()
+        let coded = if eq < pair.len() { pair[eq + 1..].clone() } else { "" }
+        let value = decode(coded)?
+        if value.len() > MAX_VALUE { fail app.platform.err("the link's $key is too long") }
+        if app.platform.has_control(value) { fail app.platform.err("the link's $key holds control characters") }
+        if app.platform.trim(value).is_empty() { continue }
+        match std.text.ascii_lower_str(key) {
+            "dir" => dir = .Some(link_dir(value)?),
+            "cmd" | "command" => command = .Some(value),
+            _ => {}
+        }
+    }
+    if segments.is_empty() { return .Activate }
+    if segments.len() == 1 {
+        match std.text.ascii_lower_str(segments[0]) {
+            "new" | "tab" => return .Open { window: false, dir, command },
+            "window" => return .Open { window: true, dir, command },
+            _ => {}
+        }
+        if segments[0] == "settings" { return .OpenConfig }
+    }
+    if segments.len() == 2 && segments[0] == "open" && segments[1] == "config" { return .OpenConfig }
+    fail app.platform.err("termy:// can't open $path")
+}
+
+/// The first `n` bytes of `s`, or nothing when they cut a character.
+priv fn prefix(s: str, n: u64) -> str { if s.is_char_boundary(n) { s[..n].clone() } else { "" } }
+
+/// A link's `dir`: absolute, and never a network share, which Windows would sign in
+/// to with the person's credentials.
+priv fn link_dir(value: str) -> str fails { app.platform.Error } {
+    if network_path(value) { fail app.platform.err("the link's dir must be on this computer") }
+    if !value.starts_with("/") { fail app.platform.err("the link's dir must be an absolute path") }
+    value.clone()
+}
+
+/// `\\host\share`, `//host/share`, `\\?\UNC\...` or `\\.\device` (but not `\\?\C:\`).
+priv fn network_path(value: str) -> bool {
+    let v = std.text.replace_ascii_byte(trim_start(value), '/', '\\')
+    if !v.starts_with("\\\\") { return false }
+    if !v.starts_with("\\\\?\\") { return true }
+    !(v.len() >= 6 && std.text.is_ascii_alpha(v.byte(4)) && v.byte(5) == ':')
+}
+
+/// `str::trim_start`: a character on the end keeps the space there.
+priv fn trim_start(s: str) -> str {
+    let held = "$s."
+    let kept = app.platform.trim(held)
+    kept[..kept.len() - 1].clone()
+}
+
+/// Percent-decodes a query value (`+` is a space).
+pub fn decode(value: str) -> str fails { app.platform.Error } {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == '+' { out.push(' ') }
+        else if b == '%' {
+            let .Some(hex) = hex_pair(value, i + 1) else { fail app.platform.err("a bad %-escape in the link") }
+            out.push(hex)
+            i += 2
+        }
+        else { out.push(b) }
+        i += 1
+    }
+    out.into_str() catch { std.Malformed { .. } => fail app.platform.err("the link isn't UTF-8") }
+}
+
+/// `u8::from_str_radix(h, 16)` on the two bytes at `at`, which lets a `+` stand first.
+priv fn hex_pair(s: str, at: u64) -> Option<u8> {
+    if at + 2 > s.len() { return .None }
+    let .Some(low) = app.platform.hex_digit(s.byte(at + 1)) else { return .None }
+    if s.byte(at) == '+' { return .Some(low) }
+    let .Some(high) = app.platform.hex_digit(s.byte(at)) else { return .None }
+    .Some(high << 4 | low)
+}
+
+priv fn parsed(args: [str], cwd: Option<str>) -> Launch needs { std.sys.Fs } fails { app.platform.Error } {
+    Launch.parse(args, cwd)?
+}
+
+test "a rune relaunch does not replay the original launch request" {
+    provide { std.sys.Host } {
+        assert Launch.initial(["--new-tab"], .None, .None)? != Launch {}
+        assert Launch.initial(["--new-tab"], .None, .Some(42))? == Launch {}
+        assert Launch.initial(["-e", "make"], .None, .None)? != Launch {}
+        assert Launch.initial(["-e", "make"], .None, .Some(42))? == Launch {}
+        assert Launch.initial(["--cwd", "/tmp"], .None, .None)? != Launch {}
+        assert Launch.initial(["--cwd", "/tmp"], .None, .Some(42))? == Launch {}
+        assert Launch.initial(["--new-tab"], .None, .Some(std.sys.Process.pid()))?.tab
+    }
+}
+
+test "the command line names a folder a program or a tab" {
+    provide { std.sys.Host } {
+        assert parsed([], .None)? == Launch {}
+        // Everything after -e is the program's.
+        assert parsed(["--working-directory", "/tmp", "-e", "htop", "-d"], .None)?
+            == Launch { dir: .Some("/tmp"), command: ["htop", "-d"], tab: false }
+        assert parsed(["--new-tab", "src"], .Some("/home/a"))? == Launch { dir: .Some("/home/a/src"), command: [], tab: true }
+        assert parsed(["--working-directory=/srv"], .None)?.dir == .Some("/srv")
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("script")?
+        std.sys.write_text(file, "")?
+        // A file opens its folder.
+        assert parsed([file.clone()], .None)?.dir == .Some(std.path.parent(file)?)
+        assert (try parsed(["-e"], .None)) == .Err(app.platform.err("-e needs a program to run"))
+        assert (try parsed(["-d"], .None)) == .Err(app.platform.err("-d needs a folder"))
+        assert (try parsed(["--frobnicate"], .None)) == .Err(app.platform.err("unknown option --frobnicate"))
+        // Links go to the link handler.
+        assert parsed(["termy://new"], .None)? == Launch {}
+    }
+}
+
+test "links open tabs and windows" {
+    assert Link.parse("termy://")? == .Activate
+    assert Link.parse("termy:///")? == .Activate
+    assert Link.parse("termy://new?dir=%2Fhome%2Fa%20b")? == .Open { window: false, dir: .Some("/home/a b"), command: .None }
+    assert Link.parse("TERMY://window?cmd=git+status&dir=/srv")?
+        == .Open { window: true, dir: .Some("/srv"), command: .Some("git status") }
+    assert Link.parse("termy://open/config")? == .OpenConfig
+    assert Link.parse("termy://settings")? == .OpenConfig
+    assert Link.parse("termy://NEW#x?cmd=ls")? == .Open { window: false, dir: .None, command: .Some("ls") }
+    assert Link.parse("termy://tab?cmd=%20&dir")? == .Open { window: false, dir: .None, command: .None }
+}
+
+priv fn refused(url: str) -> bool { (try Link.parse(url)) is .Err(_) }
+
+test "bad links are refused" {
+    assert refused("https://example.com")
+    assert refused("termy://delete-everything")
+    assert refused("termy://SETTINGS")
+    assert refused("termy://new?dir=relative/path")
+    // A newline would run more.
+    assert refused("termy://new?cmd=ls%0Arm")
+    assert refused("termy://new?cmd=%1b%5b")
+    assert refused("termy://new?dir=%zz")
+    assert refused("termy://new?dir=%2F%2Fhost%2Fshare")
+    assert refused("termy://new?dir=%5C%5Chost%5Cshare")
+    assert !refused("termy://new?cmd=${"a".repeat(MAX_VALUE)}")
+    assert refused("termy://new?cmd=${"a".repeat(MAX_VALUE + 1)}")
+    // An unknown key is checked like the others.
+    assert refused("termy://new?x=%00")
+}
+
+test "network paths are told from local ones" {
+    assert network_path("\\\\host\\share")
+    assert network_path("//host/share")
+    assert network_path(" //host/share")
+    assert network_path("\\\\?\\UNC\\host\\share")
+    assert network_path("\\\\.\\pipe\\x")
+    assert !network_path("\\\\?\\C:\\Users")
+    assert !network_path("/home/a")
+    assert !network_path("C:\\Users")
+}
+
+test "percent decoding" {
+    assert decode("a%20b+c%2B")? == "a b c+"
+    assert decode("%C3%A6%C3%B8%C3%A5")? == "æøå"
+    assert (try decode("%")) is .Err(_)
+    // Not UTF-8.
+    assert (try decode("%ff")) == .Err(app.platform.err("the link isn't UTF-8"))
+}

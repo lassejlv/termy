@@ -1,0 +1,323 @@
+/// Where each window was, remembered between launches: its frame, scale and whether it was
+/// maximized or full screen. Windows take slots in the order they open (the first window
+/// slot 0, then the lowest slot no open window holds), so the first window of a launch opens
+/// where the first window of the last one closed. A placement is checked against the displays
+/// there are now: one no longer on any display moves to the primary display, and one larger
+/// than its display shrinks to fit. The file (`windows` in the state folder) is written a
+/// second after the last move and when a window closes, never on every step of a drag.
+namespace app.platform.placement
+
+/// The least of a saved frame that must stay on a display, in physical pixels, for it to keep
+/// its position.
+const VISIBLE: i64 = 64
+/// How long after the last move the placements are written, in nanoseconds.
+const SETTLE: u64 = 1_000_000_000
+
+/// A screen, in physical desktop pixels.
+@derive(Copy, Eq, Show)
+pub struct Display {
+    position: (i32, i32)
+    size: (u32, u32)
+    scale: f64
+    primary: bool
+}
+
+const ORIGIN: (i32, i32) = (0, 0)
+const NO_SIZE: (u32, u32) = (0, 0)
+
+/// Where a window is, as the host reports and takes it, in physical desktop pixels.
+@derive(Copy, Eq, Show)
+pub struct WindowPlacement {
+    /// The frame's top-left.
+    position: (i32, i32) = ORIGIN
+    content_position: (i32, i32) = ORIGIN
+    content_size: (u32, u32) = NO_SIZE
+    scale: f64 = 1.0
+    maximized: bool = false
+    full_screen: bool = false
+    minimized: bool = false
+    /// The position and content size a maximized window goes back to.
+    restore: Option<((i32, i32), (u32, u32))> = .None
+}
+
+/// A window's place as saved.
+@derive(Copy, Eq, Show)
+pub struct Saved {
+    /// The frame's top-left, in physical desktop pixels.
+    position: (i32, i32)
+    /// The content's size, in physical pixels.
+    size: (u32, u32)
+    scale: f64
+    maximized: bool
+    full_screen: bool
+}
+
+pub fn Saved.from_placement(p: WindowPlacement) -> Saved {
+    let (position, size) = match p.restore {
+        .Some(frame) if p.maximized => frame,
+        _ => (p.position, p.content_size),
+    }
+    Saved { position, size, scale: p.scale, maximized: p.maximized, full_screen: p.full_screen }
+}
+
+pub fn Saved.placement(s: Saved) -> WindowPlacement {
+    WindowPlacement {
+        position: s.position,
+        content_position: s.position,
+        content_size: s.size,
+        scale: s.scale,
+        maximized: s.maximized,
+        full_screen: s.full_screen,
+    }
+}
+
+priv fn flag(on: bool) -> u8 { if on { 1 } else { 0 } }
+
+/// One line of the file: `x y width height scale maximized full_screen`.
+priv fn Saved.line(s: Saved) -> str {
+    let scale = ""
+    scale.push_f64_shortest_compact(s.scale)
+    "${s.position.0} ${s.position.1} ${s.size.0} ${s.size.1} $scale ${flag(s.maximized)} ${flag(s.full_screen)}"
+}
+
+/// A coordinate within `i32`.
+priv fn signed(s: str) -> i32 fails { std.Malformed, std.Overflow } {
+    let n = std.num.parse_i64(s)?
+    if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { fail std.Overflow {} }
+    n.to_i32()
+}
+
+/// A size within `u32`.
+priv fn length(s: str) -> u32 fails { std.Malformed, std.Overflow } {
+    let n = std.num.parse_u64(s)?
+    if n > std.u32.MAX.to_u64() { fail std.Overflow {} }
+    n.to_u32()
+}
+
+priv fn read_line(line: str) -> Saved fails { std.Malformed, std.Overflow, std.NotFound } {
+    let f = std.text.split_whitespace(line)
+    if f.len() < 7 { fail std.NotFound {} }
+    let saved = Saved {
+        position: (signed(f[0])?, signed(f[1])?),
+        size: (length(f[2])?, length(f[3])?),
+        scale: std.num.parse_f64(f[4])?,
+        maximized: f[5] == "1",
+        full_screen: f[6] == "1",
+    }
+    if !saved.scale.is_finite() || saved.scale <= 0.0 || saved.size.0 == 0 || saved.size.1 == 0 { fail std.NotFound {} }
+    saved
+}
+
+/// How much of the frame shows on `d`, in pixels, where at least `VISIBLE` each way does.
+priv fn Saved.overlap(s: Saved, d: Display) -> Option<i64> {
+    let (x, y) = (s.position.0.to_i64(), s.position.1.to_i64())
+    let (w, h) = (s.size.0.to_i64(), s.size.1.to_i64())
+    let (dx, dy) = (d.position.0.to_i64(), d.position.1.to_i64())
+    let (dw, dh) = (d.size.0.to_i64(), d.size.1.to_i64())
+    let across = std.num.min(x + w, dx + dw) - std.num.max(x, dx)
+    let down = std.num.min(y + h, dy + dh) - std.num.max(y, dy)
+    if across >= std.num.min(VISIBLE, w) && down >= std.num.min(VISIBLE, h) { .Some(across * down) } else { .None }
+}
+
+/// The display with the most of the frame on it, the last of equals.
+priv fn Saved.shown_on(s: Saved, displays: [Display]) -> Option<Display> {
+    let best: Option<Display> = .None
+    let area: i64 = 0
+    for d in displays {
+        if s.overlap(d) is .Some(a) && a >= area { best = .Some(d); area = a }
+    }
+    best
+}
+
+priv fn primary(displays: [Display]) -> Option<Display> {
+    for d in displays { if d.primary { return .Some(d) } }
+    if displays.is_empty() { .None } else { .Some(displays[0]) }
+}
+
+/// This placement on `displays` as they are now: kept where at least `VISIBLE` pixels of
+/// it each way are on a display, else centred on the primary one; never larger than the
+/// display it ends up on. Unchanged when no display is known.
+pub fn Saved.fit(s: Saved, displays: [Display]) -> Saved {
+    let on = s.shown_on(displays)
+    let chosen = if on.is_some() { on } else { primary(displays) }
+    let .Some(display) = chosen else { return s }
+    let size = (std.num.min(s.size.0, display.size.0), std.num.min(s.size.1, display.size.1))
+    let position = if on.is_some() { s.position } else {
+        (centre(display.position.0, display.size.0, size.0), centre(display.position.1, display.size.1, size.1))
+    }
+    Saved { position, size, ..s }
+}
+
+priv fn centre(at: i32, room: u32, len: u32) -> i32 { at + (room.saturating_sub(len) / 2).to_i32() }
+
+/// The file's lines as slots; a line that doesn't read is an empty slot.
+pub fn parse(text: str) -> Vec<Option<Saved>> {
+    let slots: Vec<Option<Saved>> = []
+    for line in text.lines() {
+        let saved: Option<Saved> = try read_line(line)
+        slots.push(saved)
+    }
+    slots
+}
+
+pub fn format(slots: [Option<Saved>]) -> str {
+    let text = ""
+    for s in slots {
+        match s {
+            .Some(s) => text.push(s.line()),
+            .None => text.push("-"),
+        }
+        text.push("\n")
+    }
+    text
+}
+
+/// Every window's slot and the placements saved for them.
+pub struct Slots {
+    saved: Vec<Option<Saved>> = []
+    /// The key of the open window holding each slot.
+    holders: Vec<Option<str>> = []
+    loaded: bool = false
+    /// Changed since the last write, at this moment.
+    dirty: Option<engine.time.Instant> = .None
+}
+
+priv fn path() -> Option<str> needs { std.sys.Env } {
+    let .Some(dirs) = app.platform.Dirs.get() else { return .None }
+    .Some(std.path.join(dirs.state, "windows"))
+}
+
+/// Reads the file, once.
+priv fn Slots.load(mut s: Slots) needs { std.sys.Env, std.sys.Fs } {
+    if s.loaded { return }
+    s.loaded = true
+    let .Some(from) = path() else { return }
+    let text: Option<str> = try std.sys.Fs.read_text(from)
+    if text is .Some(t) { s.saved = parse(t) }
+}
+
+priv fn Slots.slot_of(s: Slots, key: str) -> Option<u64> {
+    for i in 0..s.holders.len() { if s.holders[i] is .Some(k) && k == key { return .Some(i) } }
+    .None
+}
+
+/// Gives window `key` the lowest free slot; the placement saved there, fitted to the displays
+/// there are now, if any.
+pub fn Slots.claim(mut s: Slots, key: str, displays: [Display]) -> Option<WindowPlacement> needs { std.sys.Env, std.sys.Fs } {
+    s.load()
+    let slot: u64 = 0
+    while slot < s.holders.len() && s.holders[slot].is_some() { slot += 1 }
+    if slot == s.holders.len() { s.holders.push(.None) }
+    s.holders[slot] = .Some(key.clone())
+    if slot >= s.saved.len() { return .None }
+    let .Some(saved) = s.saved[slot] else { return .None }
+    .Some(saved.fit(displays).placement())
+}
+
+/// Window `key` is now at `placement`. Returns whether that changed what is saved.
+pub fn Slots.moved(mut s: Slots, key: str, placement: WindowPlacement) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if placement.minimized || placement.content_size.0 == 0 || placement.content_size.1 == 0 { return false }
+    s.load()
+    let .Some(slot) = s.slot_of(key) else { return false }
+    while s.saved.len() <= slot { s.saved.push(.None) }
+    let saved = Saved.from_placement(placement)
+    if s.saved[slot] is .Some(was) && was == saved { return false }
+    s.saved[slot] = .Some(saved)
+    s.dirty = .Some(engine.time.Instant.now())
+    true
+}
+
+/// Window `key` closed: its slot is free for the next window, its placement stays saved.
+pub fn Slots.release(mut s: Slots, key: str) {
+    if s.slot_of(key) is .Some(i) { s.holders[i] = .None }
+}
+
+/// Writes the placements once a second has passed since the last change.
+pub fn Slots.flush_settled(mut s: Slots) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if s.dirty is .Some(at) && engine.time.Instant.now().since(at) >= SETTLE { s.flush() }
+}
+
+/// Writes the placements if any changed since the last write.
+pub fn Slots.flush(mut s: Slots) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if s.dirty is .None { return }
+    s.dirty = .None
+    let .Some(to) = path() else { return }
+    app.platform.write_atomic(to, format(s.saved)) catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("termy: could not save window placement: ${std.text.show(kind)}")
+    }
+}
+
+priv fn display(position: (i32, i32), size: (u32, u32), primary: bool) -> Display { Display { position, size, scale: 2.0, primary } }
+
+priv fn saved(position: (i32, i32), size: (u32, u32)) -> Saved {
+    Saved { position, size, scale: 2.0, maximized: false, full_screen: false }
+}
+
+test "the file round trips and skips bad lines" {
+    let slots: Vec<Option<Saved>> = [
+        .Some(Saved { maximized: true, ..saved((-1440, 25), (2600, 1600)) }),
+        .None,
+        .Some(Saved { full_screen: true, scale: 1.5, ..saved((10, 20), (800, 600)) }),
+    ]
+    let text = format(slots)
+    assert text == "-1440 25 2600 1600 2 1 0\n-\n10 20 800 600 1.5 0 1\n"
+    assert parse(text) == slots
+    let bad = parse("garbage\n1 2 0 600 1 0 0\n1 2 3 4 NaN 0 0\n1 2 3\n1 2 3 4294967296 1 0 0\n2147483648 2 3 4 1 0 0\n")
+    assert bad.len() == 6 && bad.all({ s => s is .None })
+}
+
+test "a placement on a display stays" {
+    let displays = [display((0, 0), (3024, 1964), true), display((3024, 0), (2560, 1440), false)]
+    let s = saved((3200, 100), (1600, 1000))
+    assert s.fit(displays) == s
+    // 100 px still show.
+    let partly = saved((-1500, 100), (1600, 1000))
+    assert partly.fit(displays) == partly
+}
+
+test "a placement off every display moves to the primary one" {
+    let displays = [display((0, 0), (1920, 1080), false), display((1920, 0), (2560, 1440), true)]
+    let fitted = saved((6000, 200), (1600, 1000)).fit(displays)
+    assert fitted.position == (2400, 220) && fitted.size == (1600, 1000)
+    // 20 px left on screen isn't enough.
+    assert saved((1900, 1060), (800, 600)).fit(displays[..1]).position == (560, 240)
+}
+
+test "a placement larger than its display shrinks" {
+    let big = saved((0, 0), (2600, 1600))
+    assert big.fit([display((0, 0), (1280, 800), true)]).size == (1280, 800)
+    // No displays known: unchanged.
+    assert big.fit([]) == big
+}
+
+test "a maximized window saves the frame it restores to" {
+    let p = WindowPlacement { content_size: (2560, 1400), maximized: true, restore: .Some(((100, 80), (1200, 800))) }
+    let s = Saved.from_placement(p)
+    assert s.position == (100, 80) && s.size == (1200, 800) && s.maximized
+    let back = s.placement()
+    assert back.maximized && !back.full_screen && back.content_size == (1200, 800)
+}
+
+test "windows take the lowest free slot and the file keeps their places" {
+    provide { std.sys.Host } { provide { std.sys.Env.Test } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        std.sys.Env.Test.set("HOME", dir.join("home")?)
+        std.sys.Env.Test.set("XDG_STATE_HOME", dir.join("state")?)
+        let s = Slots {}
+        assert s.claim("main", []) is .None && s.claim("termy-2", []) is .None
+        let at = WindowPlacement { position: (5, 6), content_size: (700, 500), scale: 2.0 }
+        assert s.moved("termy-2", at) && !s.moved("termy-2", at) && !s.moved("termy-9", at)
+        assert !s.moved("main", WindowPlacement { minimized: true, ..at })
+        s.flush_settled()
+        assert s.dirty is .Some(_)
+        s.flush()
+        assert s.dirty is .None
+        s.release("main")
+        assert s.claim("termy-3", []) is .None
+
+        let next = Slots {}
+        assert next.claim("main", []) is .None
+        assert next.claim("termy-2", []) is .Some(p) && p.position == (5, 6) && p.content_size == (700, 500)
+    } }
+}
