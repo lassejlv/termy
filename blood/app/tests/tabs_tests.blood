@@ -787,3 +787,20 @@ test "closes skip the question when running programs dont warn" {
         h.close()
     }
 }
+
+test "a session made after a resize starts at the window's new size" {
+    provide { app.tx.Sys } {
+        let .Some(h) = app.tests.hosted.open(WARNS) else { return }
+        let before = h.rt.state.term.pane().size
+        let (w, tall) = h.rt.state.term.size
+        h.rt.update { mut s, mut tx => app.app.on(mut s, .Window { info: ui.WindowInfo { w: w * 0.75, h: tall * 0.75, scale: 2.0, focused: true } }, mut tx) }
+        h.rt.frame(app.tests.FRAME)
+        let (cols, rows) = h.rt.state.term.pane().size
+        assert cols < before.0 && rows < before.1
+        // The pane's own size goes to the host after the window's.
+        h.host.until(["ls"]) { s => s.contains("${cols}x$rows") }
+        let made = h.host.ok(["session", "new", "--no-focus"])
+        assert h.host.ok(["capture", "-s", "$made", "--json"]).contains("\"cols\":$cols,\"rows\":$rows")
+        h.close()
+    }
+}

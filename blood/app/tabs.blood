@@ -469,6 +469,7 @@ pub fn Term.report_focus(mut s: Term, gained: bool) needs { app.tx.Sys } {
 pub fn Term.lay_out(mut s: Term) -> bool needs { app.tx.Sys } {
     let (area, scale, i) = (s.area, s.scale, s.active)
     if area[2] <= 0.0 || area[3] <= 0.0 { return false }
+    if s.client is .Some(client) { client.viewport(s.tabs[i].focus, s.metrics.grid_size(area[2], area[3])) }
     let rects: Vec<(u32, [f32; 4])> = []
     let dividers: Vec<server.layout.Divider> = []
     if s.tabs[i].is_zoomed() { rects.push((s.tabs[i].focus, area)) }
