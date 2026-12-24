@@ -19,6 +19,8 @@ pub enum Msg {
 
 /// One window.
 pub struct Term {
+    config: engine.config.Config
+    metrics: app.metrics.Metrics
     /// The system appearance as the view last saw it; picks the light theme when there is one.
     dark: bool = true
     /// A config reload's problem, shown until it is fixed or times out.
@@ -101,8 +103,8 @@ pub enum View {
 pub const SIZE: (f32, f32) = (740.0, 472.0)
 const STILL: (f32, f32) = (0.0, 0.0)
 
-pub fn Term.new(metrics: app.metrics.Metrics) -> Term {
-    Term { tabs: [app.tabs.Tab.new(app.pane.Pane.new(1, .None, metrics))], scale: metrics.scale }
+pub fn Term.new(move config: engine.config.Config, metrics: app.metrics.Metrics) -> Term {
+    Term { config, metrics, tabs: [app.tabs.Tab.new(app.pane.Pane.new(1, .None, metrics))], scale: metrics.scale }
 }
 
 pub fn Term.tab(s: Term) -> view app.tabs.Tab { s.tabs[s.active] }

@@ -1,0 +1,53 @@
+/// Files and folders dropped on the window: their paths typed into the pane under the drop,
+/// quoted for the shell and separated by spaces, as a paste (bracketed when the application
+/// asked for it), so dropping a file after `cd ` or `vim ` completes the command.
+namespace app.drop
+
+/// `path` as one word of a POSIX shell: as written when it holds only characters no shell
+/// treats specially, else in single quotes (a quote inside as `'\''`).
+pub fn quote(path: str) -> str {
+    if is_plain(path) { return path.clone() }
+    let out = "'"
+    out.push(path.replace("'", "'\\''"))
+    out.push("'")
+    out
+}
+
+priv fn is_plain(path: str) -> bool {
+    if path.is_empty() { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        let plain = b >= 0x80 || std.text.is_ascii_alnum(b)
+            || b == '_' || b == '-' || b == '.' || b == '/' || b == ',' || b == ':' || b == '@' || b == '%' || b == '+'
+            || b == '=' && i > 0
+        if !plain { return false }
+    }
+    true
+}
+
+/// What a drop of `paths` types: each quoted, a space after each.
+pub fn typed(paths: [str]) -> str {
+    let text = ""
+    for path in paths {
+        text.push(quote(path))
+        text.push(" ")
+    }
+    text
+}
+
+test "posix paths are quoted only when needed" {
+    assert quote("/usr/local/bin") == "/usr/local/bin"
+    assert quote("/tmp/a b") == "'/tmp/a b'"
+    assert quote("/tmp/it's") == "'/tmp/it'\\''s'"
+    assert quote("/tmp/$$HOME;rm") == "'/tmp/$$HOME;rm'"
+    assert quote("/tmp/*.rs") == "'/tmp/*.rs'"
+    // No tilde expansion, and no zsh = expansion.
+    assert quote("~/x") == "'~/x'"
+    assert quote("=ls") == "'=ls'"
+    assert quote("/a=b") == "/a=b"
+    assert quote("/home/søren/æble") == "/home/søren/æble"
+    assert quote("/tmp/new\nline") == "'/tmp/new\nline'"
+    assert quote("") == "''"
+}
+
+test "several paths are typed with spaces" { assert typed(["/a b", "/c"]) == "'/a b' /c " }

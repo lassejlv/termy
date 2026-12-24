@@ -30,7 +30,7 @@ priv fn on(mut s: Driven, move msg: app.app.Msg, move cmds: ui.Cmds<app.app.Msg>
 }
 
 pub fn runtime(w: f32, h: f32) -> Runtime needs { ui.WindowHost, app.tx.Sys } {
-    let rt = Runtime { sh: ui.Window.headless(.Dark), scene: ui.Scene.open<app.app.Msg>(256u64, w, h), state: Driven { term: app.app.Term.new(METRICS) } }
+    let rt = Runtime { sh: ui.Window.headless(.Dark), scene: ui.Scene.open<app.app.Msg>(256u64, w, h), state: Driven { term: app.app.Term.new(engine.config.Config.default(), METRICS) } }
     rt.scene.prefer(.Instant)
     rt.frame(0.0)
     rt.frame(FRAME)

@@ -1,8 +1,11 @@
-/// Links in plain text under the pointer: found while the open modifier is held, underlined, and
-/// opened by a click.
+/// URLs and file paths in plain text (`[links]`): while the open modifier is held, the one under
+/// the pointer is underlined, and a click with it opens it. URLs show at once; a path shows
+/// only once a thread has found it on disk (resolved against the shell's directory), so the UI
+/// thread never touches the file system. Directories open in the file manager, files in the
+/// system's app for them or, under `file_opener = "editor"`, in the editor at the line.
 namespace app.links
 
-/// What the pointer is over while the open modifier is held.
+/// The detected link under the pointer.
 pub struct Hover {
     /// Underlined, and opened by a click with the modifier.
     link: Option<Link> = .None
@@ -22,4 +25,129 @@ pub struct Link {
 pub enum Target {
     Url(str)
     Path { path: str, dir: bool, line: Option<u32>, column: Option<u32> }
+}
+
+/// How a link opens.
+@derive(Eq, Show)
+pub enum Launch {
+    /// Through the window (http, https and mailto).
+    Url(str)
+    /// A program and its arguments, run off the UI thread.
+    Run(Vec<str>)
+    /// A command for a new tab (a terminal editor).
+    Tab(Vec<str>)
+}
+
+/// Whether the open modifier is held; `change` is a modifier key just pressed or released.
+pub fn held(open: engine.config.OpenModifier, mods: app.keys.Mods, change: Option<(app.keys.Modifier, bool)>) -> bool {
+    if change is .Some((key, pressed)) {
+        let own = match open {
+            .Cmd => key is .SuperLeft | .SuperRight,
+            .Ctrl => key is .ControlLeft | .ControlRight,
+            .Alt => key is .AltLeft | .AltRight,
+        }
+        if own { return pressed }
+    }
+    match open { .Cmd => mods.logo, .Ctrl => mods.ctrl, .Alt => mods.alt }
+}
+
+/// `~` and `~/...` under `home`.
+pub fn expand(path: str, home: Option<str>) -> str {
+    if home is .Some(home) && (path == "~" || path.starts_with("~/")) { return "$home${path[1..]}" }
+    path.clone()
+}
+
+/// How `target` opens on `os`, given `$$VISUAL` and `$$EDITOR`.
+pub fn launch(target: Target, config: engine.config.LinksConfig, os: std.os.Os, visual: Option<str>, editor: Option<str>) -> Launch {
+    let (path, line, column) = match target {
+        .Url(url) => {
+            for scheme in ["http://", "https://", "mailto:"] {
+                if std.text.ascii_lower_str(url).starts_with(scheme) { return .Url(url.clone()) }
+            }
+            return system(os, url)
+        }
+        .Path { path, dir, .. } if dir => return system(os, path),
+        .Path { path, line, column, .. } => (path.clone(), line, column),
+    }
+    if config.file_opener is .Default { return system(os, path) }
+    let template = config.editor.trim()
+    if !template.is_empty() {
+        let .Some(args) = editor_args(template) else { return system(os, path) }
+        for i in 0..args.len() {
+            args[i] = args[i].replace("{line}", "${line ?? 1}").replace("{col}", "${column ?? 1}").replace("{path}", path)
+        }
+        return .Run(move args)
+    }
+    if !(visual is .Some(e) && !e.trim().is_empty()) && !(editor is .Some(e) && !e.trim().is_empty()) { return system(os, path) }
+    let command = app.editor.tab_editor(visual, editor, path)
+    if line is .Some(line) {
+        // The path stays last.
+        let _ = command.try_pop()
+        command.push("+$line")
+        command.push(path.clone())
+    }
+    .Tab(move command)
+}
+
+priv fn system(os: std.os.Os, what: str) -> Launch { .Run([if os is .MacOs { "open" } else { "xdg-open" }, what.clone()]) }
+
+/// Split trusted configuration before inserting any filename. Quotes group words; backslashes
+/// are literal. Never run the result through a shell.
+priv fn editor_args(template: str) -> Option<Vec<str>> {
+    let args: Vec<str> = []
+    let word = ""
+    let quote: u32 = 0
+    let started = false
+    for c in template.chars() {
+        let c: u32 = c
+        if quote != 0 && c == quote { quote = 0 }
+        else if quote == 0 && (c == '\'' || c == '"') { quote = c; started = true }
+        else if quote == 0 && std.text.is_whitespace(std.text.Char(c)) {
+            if started { args.push(std.mem.take(mut word)); started = false }
+        } else { word.push_scalar(c); started = true }
+    }
+    if started { args.push(move word) }
+    if quote != 0 || args.is_empty() || args[0].is_empty() || args[0].contains("{path}") { return .None }
+    .Some(move args)
+}
+
+priv fn a_path(dir: bool, line: Option<u32>) -> Target { .Path { path: "/w/it's.rs", dir, line, column: .None } }
+
+test "links open with the system or the editor" {
+    let config = engine.config.LinksConfig {}
+    assert launch(.Url("HTTPS://x.dev"), config, .Linux, .None, .None) == .Url("HTTPS://x.dev")
+    assert launch(.Url("mailto:a@b.c"), config, .MacOs, .None, .None) == .Url("mailto:a@b.c")
+    assert launch(.Url("ssh://h/x"), config, .Linux, .None, .None) == .Run(["xdg-open", "ssh://h/x"])
+    assert launch(a_path(false, .Some(3)), config, .MacOs, .None, .None) == .Run(["open", "/w/it's.rs"])
+
+    config.file_opener = .Editor
+    let vim: Option<str> = .Some("nvim")
+    assert launch(a_path(false, .Some(3)), config, .Linux, .None, vim) == .Tab([
+        "/bin/sh", "-c", "${app.editor.TITLE_FILE}nvim \"$$@\"", "nvim", "+3", "/w/it's.rs"
+    ])
+    // No terminal editor: the system's app. Directories open in the file manager.
+    assert launch(a_path(false, .Some(3)), config, .Linux, .None, .None) == .Run(["xdg-open", "/w/it's.rs"])
+    assert launch(a_path(true, .Some(3)), config, .Linux, .None, vim) == .Run(["xdg-open", "/w/it's.rs"])
+
+    config.editor = "code -g {path}:{line}:{col}"
+    assert launch(a_path(false, .Some(3)), config, .Linux, .None, vim) == .Run(["code", "-g", "/w/it's.rs:3:1"])
+    assert launch(a_path(false, .None), config, .Linux, .None, .None) == .Run(["code", "-g", "/w/it's.rs:1:1"])
+    config.editor = "\"My Editor\" --goto \"{path}:{line}\""
+    assert launch(a_path(false, .Some(3)), config, .Linux, .None, vim) == .Run(["My Editor", "--goto", "/w/it's.rs:3"])
+}
+
+test "the modifier counts from its own key events" {
+    let ctrl = app.keys.Mods { ctrl: true }
+    let none = app.keys.Mods {}
+    assert held(.Ctrl, ctrl, .None) && !held(.Cmd, ctrl, .None)
+    assert held(.Ctrl, none, .Some((.ControlRight, true)))
+    assert !held(.Ctrl, ctrl, .Some((.ControlLeft, false)))
+    assert held(.Ctrl, ctrl, .Some((.ShiftLeft, false)))
+    assert held(.Alt, none, .Some((.AltLeft, true))) && held(.Cmd, none, .Some((.SuperLeft, true)))
+}
+
+test "home expands" {
+    assert expand("~/x", .Some("/h")) == "/h/x" && expand("~", .Some("/h")) == "/h"
+    assert expand("~bob/x", .Some("/h")) == "~bob/x" && expand("~/x", .None) == "~/x"
+    assert expand("/a", .Some("/h")) == "/a"
 }

@@ -25,12 +25,13 @@ pub struct Mods { shift: bool = false, ctrl: bool = false, alt: bool = false, lo
 @derive(Eq, Show)
 pub struct KeyEvent { key: Key, mods: Mods = Mods {}, repeat: bool = false, input: Input = Input {} }
 
-/// Where a key sits, as the character it has on a US layout or its place on the keypad.
+/// Where a key sits, as the character it has on a US layout or its place on the keypad with Num
+/// Lock on. Rune's `PhysicalKeyCode`.
 @derive(Copy, Eq, Show)
 pub enum Physical {
     Char(u32)
     Pad(engine.input.Keypad)
-    /// Any other key, by its code.
+    /// Any other key, by the host's code for it.
     Other(u32)
 }
 
@@ -72,6 +73,310 @@ priv fn place(t: Taken, physical: Option<Physical>, key: Key) -> Option<u64> {
     .None
 }
 
+/// The action `keybindings` bind this key to. `base` is the character the key types with no
+/// modifiers, so Ctrl+Shift+C is `ctrl+shift+c`; a chord without Shift also matches the
+/// character Shift types (`ctrl+plus` is Ctrl+Shift+= on a US layout). A key that types a
+/// non-ASCII character also matches as the US key at its place, which arrives as
+/// `Key.Command` (Ctrl+Shift+С on a Russian layout is `ctrl+shift+c`). Scrolling through
+/// history and between prompts acts on the main screen only: a full-screen application gets
+/// those keys.
+pub fn binding(keybindings: engine.config.Keybindings, ev: KeyEvent, base: Option<u32>, alt_screen: bool) -> Option<engine.config.Action> {
+    let mods = chord_mods(ev.mods)
+    let .Some((key, typed)) = chord_key(ev.key, base) else { return .None }
+    let us: Option<engine.config.ChordKey> = if ev.key is .Command(c) && base is .Some(b) && b >= 0x80 { .Some(.Char(c)) } else { .None }
+    let shifted: Option<engine.config.ChordKey> = if mods.contains(engine.config.ChordMods.SHIFT) { typed } else { .None }
+    // A shifted glyph is a fallback, never a reason to shadow an exact
+    // binding later in the list (e.g. Cmd+Shift+D versus Cmd+D).
+    let fallback: Option<engine.config.Action> = .None
+    for (chord, action) in keybindings.iter() {
+        if alt_screen && history(action) { continue }
+        if chord.mods == mods && (chord.key == key || us == .Some(chord.key)) { return .Some(action) }
+        if shifted == .Some(chord.key) && chord.mods == mods.without(engine.config.ChordMods.SHIFT) { fallback = .Some(action) }
+    }
+    fallback
+}
+
+/// The held modifiers as a chord names them.
+priv fn chord_mods(m: Mods) -> engine.config.ChordMods {
+    let mods = engine.config.ChordMods.NONE
+    if m.ctrl { mods = mods.with(engine.config.ChordMods.CTRL) }
+    if m.shift { mods = mods.with(engine.config.ChordMods.SHIFT) }
+    if m.alt { mods = mods.with(engine.config.ChordMods.ALT) }
+    if m.logo { mods = mods.with(engine.config.ChordMods.SUPER) }
+    mods
+}
+
+/// The chord key a key is, and the character it typed when it types one.
+priv fn chord_key(key: Key, base: Option<u32>) -> Option<(engine.config.ChordKey, Option<engine.config.ChordKey>)> {
+    let named: engine.config.ChordKey = match key {
+        .Command(c) => return .Some(char_key(c, base)),
+        .Text(text) => {
+            let .Some(c) = single(text) else { return .None }
+            return .Some(char_key(c, base))
+        }
+        .Enter => .Enter, .Tab => .Tab, .Escape => .Escape, .Backspace => .Backspace, .Delete => .Delete
+        .Insert => .Insert, .Home => .Home, .End => .End, .PageUp => .PageUp, .PageDown => .PageDown
+        .Up => .Up, .Down => .Down, .Left => .Left, .Right => .Right, .Function(n) => .F(n)
+        .CapsLock | .NumLock | .ScrollLock | .PrintScreen | .Pause | .ContextMenu | .Modifier { .. } => return .None
+    }
+    .Some((named, .None))
+}
+
+priv fn char_key(typed: u32, base: Option<u32>) -> (engine.config.ChordKey, Option<engine.config.ChordKey>) {
+    let key = lower(base ?? typed)
+    (if key == ' ' { .Space } else { .Char(key) }, .Some(.Char(lower(typed))))
+}
+
+priv fn lower(c: u32) -> u32 { std.text.lower_char(std.text.Char(c)) }
+
+/// Actions that move through the main screen's history.
+priv fn history(action: engine.config.Action) -> bool {
+    action is .ScrollPageUp | .ScrollPageDown | .ScrollToTop | .ScrollToBottom | .ScrollToPromptPrev | .ScrollToPromptNext | .SelectLastOutput
+}
+
+pub fn manages_panes(action: engine.config.Action, panes: u64) -> bool {
+    action is .ClosePane && panes > 1
+        || action is .SplitRight | .SplitDown | .FocusPane(_) | .FocusPaneAt(_) | .FocusPaneNext | .FocusPanePrevious | .ResizePane(_) | .EqualizePanes | .ZoomPane
+}
+
+/// Actions that stay the window's while the find field has the keyboard: tabs, panes,
+/// windows, the font size and the config. Every other chord is the field's.
+pub fn window_level(action: engine.config.Action) -> bool {
+    !(action is .Copy | .Paste | .SelectAll | .SelectLastOutput | .ScrollPageUp | .ScrollPageDown | .ScrollToTop | .ScrollToBottom
+        | .ScrollToPromptPrev | .ScrollToPromptNext | .ClearScreen | .ClearScrollback)
+}
+
+/// Whether the tabs show their numbers (`[tabs] tab_switch_modifier_hints`): while exactly the
+/// modifiers of the `select_tab_1` chord are held, after a press or release of `modifier`.
+pub fn tab_hints(config: engine.config.Config, mods: Mods, modifier: Modifier, pressed: bool) -> bool {
+    if !config.tabs.tab_switch_modifier_hints { return false }
+    let chords = config.keybindings.chords(.SelectTab(1))
+    if chords.is_empty() { return false }
+    let bit = match modifier {
+        .ShiftLeft | .ShiftRight => engine.config.ChordMods.SHIFT,
+        .ControlLeft | .ControlRight => engine.config.ChordMods.CTRL,
+        .AltLeft | .AltRight => engine.config.ChordMods.ALT,
+        .SuperLeft | .SuperRight => engine.config.ChordMods.SUPER,
+    }
+    let held = if pressed { chord_mods(mods).with(bit) } else { chord_mods(mods).without(bit) }
+    held == chords[0].mods
+}
+
+/// The engine's view of a key; `None` for keys a terminal doesn't send.
+pub fn engine_key(ev: KeyEvent, input: Input, action: engine.input.KeyAction) -> Option<engine.input.KeyEvent> {
+    let m = ev.mods
+    let mods = engine.input.Mods.NONE
+    if m.shift { mods = mods.or(engine.input.Mods.SHIFT) }
+    if m.alt { mods = mods.or(engine.input.Mods.ALT) }
+    if m.ctrl { mods = mods.or(engine.input.Mods.CTRL) }
+    if m.logo { mods = mods.or(engine.input.Mods.SUPER) }
+    if input.caps_lock { mods = mods.or(engine.input.Mods.CAPS_LOCK) }
+    if input.num_lock { mods = mods.or(engine.input.Mods.NUM_LOCK) }
+    if input.mac && mac_editing(ev) is .Some((c, chord)) {
+        return .Some(engine.input.KeyEvent {
+            key: .Char(c), mods: mods.without(engine.input.Mods.ALT).without(engine.input.Mods.SUPER).or(chord)
+            action, text: "", base_layout_key: .Some(c)
+        })
+    }
+    let action = action
+    let pad = keypad(input.physical, ev.key)
+    let key: engine.input.Key = match ev.key {
+        .Text(text) => {
+            let typed = single(text)
+            let c: u32 = 0
+            if input.base is .Some(b) { c = b } else {
+                let .Some(t) = typed else { return .None }
+                c = lower(t)
+            }
+            // Text an Option (macOS) or AltGr (Ctrl+Alt elsewhere) layout produced is the
+            // character itself, not a chord.
+            if typed is .Some(t) && t != c && lower(t) != c {
+                if input.mac && m.alt && !m.ctrl { mods = mods.without(engine.input.Mods.ALT) }
+                else if !input.mac && m.ctrl && m.alt { mods = mods.without(engine.input.Mods.ALT).without(engine.input.Mods.CTRL) }
+            }
+            pad ?? .Char(c)
+        }
+        .Command(c) => .Char(input.base ?? c)
+        .Enter => pad ?? .Enter
+        .Tab => .Tab
+        .Backspace => .Backspace
+        .Escape => .Escape
+        .Up => pad ?? .Up
+        .Down => pad ?? .Down
+        .Left => pad ?? .Left
+        .Right => pad ?? .Right
+        .Home => pad ?? .Home
+        .End => pad ?? .End
+        .PageUp => pad ?? .PageUp
+        .PageDown => pad ?? .PageDown
+        .Insert => pad ?? .Insert
+        .Delete => pad ?? .Delete
+        .Function(n) => .F(n)
+        .CapsLock => .CapsLock
+        .NumLock => .NumLock
+        .ScrollLock => .ScrollLock
+        .PrintScreen => .PrintScreen
+        .Pause => .Pause
+        .ContextMenu => .Menu
+        .Modifier { modifier, pressed } => {
+            if !pressed { action = .Release }
+            .Modifier(modifier_key(modifier))
+        }
+    }
+    let text: view str = if ev.key is .Text(t) { t } else { "" }
+    let shifted_key: Option<u32> = if m.shift { single(text) } else { .None }
+    let base_layout_key: Option<u32> = if input.physical is .Some(.Char(c)) { .Some(c) } else { .None }
+    .Some(engine.input.KeyEvent { key, mods, action, text, shifted_key, base_layout_key })
+}
+
+/// macOS's text editing chords, sent as the Emacs chords a shell's line editor binds, as
+/// Terminal.app, iTerm2 and Ghostty send them: Option+Left/Right move by word (Meta+B/F),
+/// Cmd+Left/Right to the start or end of the line (Ctrl+A/E) and Cmd+Delete deletes to its start
+/// (Ctrl+U). Option+Delete needs nothing: Meta+Backspace already deletes the word before the
+/// cursor.
+priv fn mac_editing(ev: KeyEvent) -> Option<(u32, engine.input.Mods)> {
+    let m = ev.mods
+    if m.shift || m.ctrl || m.alt == m.logo { return .None }
+    match ev.key {
+        .Left => .Some(if m.alt { ('b', engine.input.Mods.ALT) } else { ('a', engine.input.Mods.CTRL) }),
+        .Right => .Some(if m.alt { ('f', engine.input.Mods.ALT) } else { ('e', engine.input.Mods.CTRL) }),
+        .Backspace if !m.alt => .Some(('u', engine.input.Mods.CTRL)),
+        _ => .None,
+    }
+}
+
+priv fn modifier_key(modifier: Modifier) -> engine.input.ModifierKey {
+    match modifier {
+        .ShiftLeft => .LeftShift, .ShiftRight => .RightShift, .ControlLeft => .LeftControl, .ControlRight => .RightControl
+        .AltLeft => .LeftAlt, .AltRight => .RightAlt, .SuperLeft => .LeftSuper, .SuperRight => .RightSuper
+    }
+}
+
+/// The only character of `text`.
+priv fn single(text: str) -> Option<u32> {
+    if text.is_empty() { return .None }
+    let c = std.text.scalar_at(text, 0)
+    if text.len() == std.text.from_scalar(c).len() { .Some(c) } else { .None }
+}
+
+/// The keypad key behind a key event, by where the key sits. With Num Lock off the digit keys
+/// move the cursor: the logical key says which.
+priv fn keypad(physical: Option<Physical>, key: Key) -> Option<engine.input.Key> {
+    let .Some(.Pad(at)) = physical else { return .None }
+    let digit = std.arena.Ordinal.index(at) <= std.arena.Ordinal.index(engine.input.Keypad.Decimal)
+    if !digit || key is .Text(_) { return .Some(.Keypad(at)) }
+    let moved: engine.input.Keypad = match key {
+        .Up => .Up, .Down => .Down, .Left => .Left, .Right => .Right, .Home => .Home, .End => .End
+        .PageUp => .PageUp, .PageDown => .PageDown, .Insert => .Insert, .Delete => .Delete
+        _ => .Begin
+    }
+    .Some(.Keypad(moved))
+}
+
+/// xkb keycodes of the US layout's characters, in the order of `US`.
+const XKB: [u32; 48] = [
+    38, 56, 54, 40, 26, 41, 42, 43, 31, 44, 45, 46, 58, 57, 32, 33, 24, 27, 39, 28, 30, 55, 25, 53, 29, 52
+    19, 10, 11, 12, 13, 14, 15, 16, 17, 18
+    49, 20, 21, 34, 35, 51, 47, 48, 59, 60, 61, 65
+]
+/// macOS virtual key codes of the same keys.
+const MAC: [u32; 48] = [
+    0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6
+    29, 18, 19, 20, 21, 23, 22, 26, 28, 25
+    50, 27, 24, 33, 30, 42, 41, 39, 43, 47, 44, 49
+]
+const US: [u8; 48] = b"abcdefghijklmnopqrstuvwxyz0123456789`-=[]\\;',./ "
+
+/// The keypad's keys, with their xkb and macOS codes.
+const PAD: [(engine.input.Keypad, u32, u32); 18] = [
+    (.D0, 90, 82), (.D1, 87, 83), (.D2, 88, 84), (.D3, 89, 85), (.D4, 83, 86), (.D5, 84, 87)
+    (.D6, 85, 88), (.D7, 79, 89), (.D8, 80, 91), (.D9, 81, 92), (.Decimal, 91, 65), (.Divide, 106, 75)
+    (.Multiply, 63, 67), (.Subtract, 82, 78), (.Add, 86, 69), (.Enter, 104, 76), (.Equal, 125, 81), (.Separator, 129, 95)
+]
+
+/// The modifier keys, with their xkb and macOS codes.
+const MODIFIERS: [(Modifier, u32, u32); 8] = [
+    (.ShiftLeft, 50, 56), (.ShiftRight, 62, 60), (.ControlLeft, 37, 59), (.ControlRight, 105, 62)
+    (.AltLeft, 64, 58), (.AltRight, 108, 61), (.SuperLeft, 133, 55), (.SuperRight, 134, 54)
+]
+
+/// macOS codes carry this bit, because the A key's code is 0.
+const MAC_CODE: u32 = 0x400
+
+/// Where the key with the host's `code` sits; none when the host gave no code.
+pub fn physical(code: u32, mac: bool) -> Option<Physical> {
+    if code == 0 { return .None }
+    let code = if mac { code & ~MAC_CODE } else { code }
+    for i in 0..US.len() { if (if mac { MAC[i] } else { XKB[i] }) == code { return .Some(.Char(US[i].to_u32())) } }
+    for (key, xkb, vk) in PAD { if (if mac { vk } else { xkb }) == code { return .Some(.Pad(key)) } }
+    .Some(.Other(code))
+}
+
+priv fn modifier(physical: Option<Physical>, mac: bool) -> Option<Modifier> {
+    let .Some(.Other(code)) = physical else { return .None }
+    for (key, xkb, vk) in MODIFIERS { if (if mac { vk } else { xkb }) == code { return .Some(key) } }
+    .None
+}
+
+/// The host's modifiers: `cmd` is Ctrl and `ctrl` is Super off macOS.
+pub fn held(m: ui.Mods, mac: bool) -> Mods {
+    if mac { Mods { shift: m.shift, ctrl: m.ctrl, alt: m.opt, logo: m.cmd } }
+    else { Mods { shift: m.shift, ctrl: m.cmd, alt: m.opt, logo: m.ctrl } }
+}
+
+/// What a key event of the window is, as Rune names it. None for text with no key behind it,
+/// which an input method committed, and for keys nothing here knows.
+pub fn event(e: ui.InputEvent, mac: bool) -> Option<KeyEvent> {
+    let input = Input {
+        physical: physical(e.code, mac), base: if e.base != 0 { .Some(e.base) } else { .None }
+        caps_lock: e.caps_lock, num_lock: e.num_lock, mac
+    }
+    let mods = held(e.mods, mac)
+    match e.kind {
+        .Text { text } => if e.code == 0 { .None } else { .Some(KeyEvent { key: .Text(text.clone()), mods, input }) },
+        .Key { key, repeat } => {
+            let .Some(key) = named(key, mods, input) else { return .None }
+            .Some(KeyEvent { key: move key, mods, repeat, input })
+        }
+        .KeyUp { key } => {
+            let .Some(key) = named(key, mods, input) else { return .None }
+            .Some(KeyEvent { key: move key, mods, input })
+        }
+        .Mods => {
+            let .Some(key) = modifier(input.physical, mac) else { return .None }
+            let pressed = match key {
+                .ShiftLeft | .ShiftRight => mods.shift, .ControlLeft | .ControlRight => mods.ctrl
+                .AltLeft | .AltRight => mods.alt, .SuperLeft | .SuperRight => mods.logo
+            }
+            .Some(KeyEvent { key: .Modifier { modifier: key, pressed }, mods, input })
+        }
+        _ => .None,
+    }
+}
+
+priv fn named(key: ui.KeyIn, mods: Mods, input: Input) -> Option<Key> {
+    let chord = mods.ctrl || mods.logo || input.mac && mods.alt
+    .Some(match key {
+        .Tab => .Tab, .Enter => .Enter, .Escape => .Escape, .Backspace => .Backspace, .Delete => .Delete
+        .Home => .Home, .End => .End, .PageUp => .PageUp, .PageDown => .PageDown
+        .Left => .Left, .Right => .Right, .Up => .Up, .Down => .Down
+        .Space => if chord { .Command(' ') } else { .Text(" ") }
+        .F { n } => .Function(n)
+        .Char { ch } => match ch {
+            0xF727 => .Insert, 0xF72E => .PrintScreen, 0xF72F => .ScrollLock, 0xF730 => .Pause
+            0xF735 => .ContextMenu, 0xF7F0 => .CapsLock, 0xF7F1 => .NumLock
+            _ => {
+                if ch >= 0xF710 && ch <= 0xF71B { return .Some(.Function((ch - 0xF710 + 13).to_u8())) }
+                if ch >= 0xF700 && ch <= 0xF8FF { return .None }
+                if !chord { return .Some(.Text(std.text.from_scalar(ch))) }
+                if ch >= 0x80 && input.physical is .Some(.Char(us)) { return .Some(.Command(us)) }
+                .Command(ch)
+            }
+        }
+        .Hotkey { .. } => return .None
+    })
+}
+
 test "a taken key is forgotten by its release, wherever its character went" {
     let t = Taken {}
     let at: Option<Physical> = .Some(.Char('c'))
@@ -80,4 +385,13 @@ test "a taken key is forgotten by its release, wherever its character went" {
     assert t.keys.len() == 1
     assert !t.release(.Some(.Char('d')), .Command('c'))
     assert t.release(at, .Text("C")) && !t.release(at, .Command('c'))
+}
+
+test "the hosts' key codes name the same places" {
+    for i in 0..US.len() {
+        assert physical(XKB[i], false) == .Some(.Char(US[i].to_u32()))
+        assert physical(MAC[i] | MAC_CODE, true) == .Some(.Char(US[i].to_u32()))
+    }
+    for (key, xkb, vk) in PAD { assert physical(xkb, false) == .Some(.Pad(key)) && physical(vk | MAC_CODE, true) == .Some(.Pad(key)) }
+    assert physical(0, false) is .None && physical(133, false) == .Some(.Other(133))
 }
