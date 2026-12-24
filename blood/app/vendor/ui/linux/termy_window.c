@@ -130,8 +130,30 @@ uint64_t blood_ui_displays(int64_t *out, uint64_t cap, uint8_t *names, uint64_t 
     return n;
 }
 
+// What the renderer leaves out shows what is behind the window: when the app asks for it, and under
+// a blur the compositor granted. An X11 window can only when it opened that way (x11_pick_visual),
+// as in winit.
+static uint64_t apply_transparent(LinuxShell *s) {
+    bool can = s->gpu && ui_gpu_can_be_transparent(s->gpu) && (s->kind != UI_SURFACE_XCB || s->x.depth == 32u);
+    if (s->gpu) ui_gpu_set_transparent(s->gpu, can && (s->transparent || s->w.blur));
+    ui_linux_request_repaint(s);
+    return can ? 1u : 0u;
+}
+
+uint64_t blood_ui_set_transparent(uint64_t host, uint64_t on) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead) return 0u;
+    s->transparent = on != 0u;
+    return apply_transparent(s);
+}
+
 uint64_t blood_ui_set_backdrop(uint64_t host, uint64_t kind) {
-    TERMY_DISPATCH(host, 0u, wl_set_blur(s, kind != 0u));
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || s->kind != UI_SURFACE_WAYLAND) return 0u;
+    uint64_t granted = wl_set_blur(s, kind != 0u);
+    (void)apply_transparent(s);
+    if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
+    return granted;
 }
 
 // What only the Mac has.

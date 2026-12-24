@@ -57,8 +57,7 @@ pub fn ask(mut sh: ui.Window, want: Request) -> bool needs { ui.WindowHost } {
     let light = match want.scheme { .Light => true, .Dark => false, .System => ui.system_dark() == .Some(false) }
     let _ = sh.set_theme(if light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark })
     let blurs = sh.set_backdrop(if want.backdrop == .Blur { ui.Backdrop.Blur } else { ui.Backdrop.None })
-    // The Linux host has no `set_transparent` yet: calling it there does not link.
-    if std.os.macos() { if want.transparent is .Some(on) { let _ = sh.set_transparent(on) } }
+    if want.transparent is .Some(on) { let _ = sh.set_transparent(on) }
     want.backdrop == .Blur && blurs
 }
 
