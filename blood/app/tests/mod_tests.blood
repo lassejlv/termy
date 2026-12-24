@@ -470,16 +470,20 @@ test "the working directory follows osc 7" {
     }
 }
 
-/// Blood's toolkit has no terminal role, nor a caret for a reader: only the name gets there.
-test "the grid reaches assistive technology by its name" {
+test "the grid reaches assistive technology as a terminal" {
     provide { app.tx.Sys } {
         let rt = runtime("hello from termy")
+        rt.scene.set_reading(ui.engine.READING_TEXT)
+        rt.frame(FRAME)
         let tree = rt.scene.a11y.curr
-        let named = false
+        let found = false
         for node in tree.nodes {
-            let at = node.label_at.to_u64()
-            if tree.bytes.view_of()[at..at + node.label_len.to_u64()] == std.bytes.of_str("Terminal") { named = true }
+            if !(node.role is .Terminal) { continue }
+            let .Some(access) = node.access else { continue }
+            let at = node.value_at.to_u64()
+            // The cursor is the reader's caret.
+            if std.text.from_utf8_lossy(tree.bytes.view_of()[at..at + node.value_len.to_u64()]).starts_with("hello from termy") && access.caret == 16 { found = true }
         }
-        assert named
+        assert found
     }
 }

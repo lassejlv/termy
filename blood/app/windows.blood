@@ -39,6 +39,9 @@ pub struct App { windows: Vec<Open> = [], next: u32 = 1, started: u64 = 0, syste
     relaunch: bool = false
     /// The first frame was drawn.
     drew: bool = false
+    /// The app with no window open, which macOS keeps in the Dock: it hears the menu bar, the Dock
+    /// and opened links.
+    hidden: Vec<Term> = []
 }
 
 pub fn App.open(mut a: App, move term: Term) needs { app.tx.Sys } {
@@ -118,6 +121,7 @@ pub fn run(move config: engine.config.Config, move notice: Option<app.reload.Not
 {
     let r = ui.app.Runner.open<u32, Msg>()
     defer r.close()
+    if std.os.macos() { r.set_quit_policy(.Explicit) }
     let a = App { started: std.sys.Clock.now(), system: move system }
     let notice = move notice
     for launch in move launches {
@@ -151,7 +155,7 @@ pub fn run(move config: engine.config.Config, move notice: Option<app.reload.Not
             }
             if a.settle(i, mut r) { i += 1 }
         }
-        if a.windows.is_empty() { r.request_quit() }
+        if a.windows.is_empty() && !(std.os.macos() && a.windowless()) { r.request_quit() }
         a.place_next()
         a.turned = 0
     }
@@ -159,6 +163,7 @@ pub fn run(move config: engine.config.Config, move notice: Option<app.reload.Not
         let Open { term, .. } = move w
         term.close()
     }
+    a.rest()
     app.platform.placement.flush(a.system)
     if claim is .Some(c) { app.platform.instance.release(c, a.system) }
     if a.relaunch { app.platform.instance.relaunch() }
@@ -239,9 +244,42 @@ priv fn App.settle(mut a: App, i: u64, mut r: ui.app.Runner<u32, Msg>) -> bool n
     if quit || relaunch { r.request_quit() }
     if !close { return true }
     let Open { term, .. } = a.windows.remove(i) catch { std.NotFound {} => return true }
+    if std.os.macos() && !quit && !relaunch && a.windows.is_empty() {
+        let rest = Term.new(term.config.clone(), term.metrics)
+        rest.closed = true
+        rest.mac = true
+        rest.system = a.system.share()
+        a.hidden.push(move rest)
+    }
     term.close()
     false
 }
+
+/// Hears what came for the app while no window is open, and opens what it asks for. False when it
+/// is to quit.
+priv fn App.windowless(mut a: App) -> bool needs { app.tx.Sys } {
+    if a.hidden.is_empty() { return false }
+    let tx = app.tx.Tx { clock: (std.sys.Clock.now() - a.started).to_f64() / 1.0e9 }
+    while ui.take_note() is .Some(note) { on(mut a.hidden[0], .Note { note: move note }, mut tx) }
+    for url in tx.urls { open_with_system(url) }
+    if tx.quit || tx.relaunch {
+        a.relaunch = tx.relaunch
+        return false
+    }
+    if tx.open.is_empty() { return true }
+    let config = a.hidden[0].config.clone()
+    let metrics = a.hidden[0].metrics
+    a.rest()
+    for launch in move tx.open {
+        let term = Term.new(config.clone(), metrics)
+        term.launch = .Some(move launch)
+        a.open(move term)
+    }
+    true
+}
+
+/// Lets go of the app that waited without a window.
+priv fn App.rest(mut a: App) needs { app.tx.Sys } { while a.hidden.try_pop() is .Some(t) { t.close() } }
 
 /// Carries out what a window's handlers asked of the native window, and draws its icons again
 /// when the theme's text colour or the scale changed.
