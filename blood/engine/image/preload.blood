@@ -66,7 +66,7 @@ pub fn Preload.prepare(move p: Preload, limit: u64) -> Ready {
         let (command, data) = move job
         if command is .Some(cmd) {
             let pixels = try engine.image.load.decode(cmd, data.clone(), remaining)
-            if pixels is .Ok(px) { remaining = remaining.saturating_sub(px.rgba.cap()) }
+            if pixels is .Ok(px) { remaining = remaining.saturating_sub(px.rgba.len()) }
             else if remaining != limit { break }
             ready.kitty.push_back((cmd, data, pixels))
         } else {

@@ -109,20 +109,26 @@ impl engine.snapshot.Wire for Image {
 
 pub fn Image.from_frame(screen: u64, client_id: u32, client_number: u32, width: u32, height: u32, move rgba: Vec<u8>) -> Image {
     let frames: Vec<Frame> = Vec.with_capacity(1)
-    frames.push(Frame { gap: 0, rgba })
+    frames.push(Frame { gap: 0, rgba: exact(move rgba) })
     Image { screen, client_id, client_number, width, height, frames }
 }
 
+/// The bytes an image counts for: every frame's pixels, and what else it takes to keep them.
 pub fn Image.cost(i: Image) -> u64 {
     // The root frame's metadata is included in IMAGE_OVERHEAD.
     let n = IMAGE_OVERHEAD + i.frames.len().saturating_sub(1) * std.mem.size_of<Frame>()
-    for f in i.frames { n += held(f.rgba) }
+    for f in i.frames { n += f.rgba.len() }
     n
 }
 
-/// Bytes a pixel buffer holds. Blood rounds small allocations up to a size class, which is
-/// not the image's doing: up to that size only the bytes in use count.
-priv fn held(rgba: Vec<u8>) -> u64 { if rgba.cap() <= 4096 { rgba.len() } else { rgba.cap() } }
+/// Pixels without the spare room a buffer has after growing chunk by chunk, so an image holds the
+/// memory it is counted for. (An allocation of up to 4096 bytes is rounded up in any case.)
+priv fn exact(move rgba: Vec<u8>) -> Vec<u8> {
+    if rgba.cap() <= std.num.max(rgba.len(), 4096) { return move rgba }
+    let out: Vec<u8> = Vec.with_capacity(rgba.len())
+    out.push_bytes(rgba)
+    out
+}
 
 /// The pixels on display.
 pub fn Image.pixels(i: Image) -> [u8] { i.frames[std.num.min(i.current, i.frames.len() - 1)].rgba.view_of() }
@@ -318,4 +324,12 @@ pub fn Store.trim(mut s: Store, placed: std.BTreeSet<u64>, keep: Option<engine.i
 /// Drops every image on `screen`.
 pub fn Store.clear_screen(mut s: Store, screen: u64) {
     for id in s.on_screen(screen) { s.remove(id) }
+}
+
+test "a stored image holds no spare room" {
+    let grown: Vec<u8> = []
+    for _ in 0..10u64 { grown.push_bytes(Vec.filled(1000, 1u8)) }
+    assert grown.cap() > 10_000
+    let image = Image.from_frame(0, 1, 0, 50, 50, move grown)
+    assert image.frames[0].rgba.cap() == 10_000 && image.cost() == 10_000 + IMAGE_OVERHEAD
 }

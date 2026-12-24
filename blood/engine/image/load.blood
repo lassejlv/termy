@@ -68,12 +68,30 @@ priv fn opaque_rgba(rgb: [u8], count: u64) -> Vec<u8> {
     out
 }
 
+/// A decoder's error as Rust's `Debug` prints it, which programs see in the reply.
+priv fn inflate_name(e: engine.image.inflate.InflateError) -> str {
+    match e { .Truncated => "Truncated", .Invalid => "Invalid", .TooLarge => "TooLarge", .Checksum => "Checksum" }
+}
+
+priv fn png_name(e: engine.image.png.PngError) -> str {
+    match e {
+        .Signature => "Signature",
+        .Chunk => "Chunk",
+        .Crc => "Crc",
+        .Header => "Header",
+        .Palette => "Palette",
+        .TooLarge => "TooLarge",
+        .Data(inner) => "Data(${inflate_name(inner)})",
+        .Filter => "Filter",
+    }
+}
+
 priv fn inflated(cmd: engine.image.command.Command, data: [u8], budget: u64) -> Vec<u8> fails { Failure } {
     let expected = if cmd.format != 100 {
         cmd.width.to_u64() * cmd.height.to_u64() * (cmd.format.to_u64() / 8)
     } else if cmd.size != 0 { cmd.size.to_u64() } else { budget }
     let out = engine.image.inflate.zlib(data, std.num.min(expected, budget)) catch {
-        e => fail Failure { code: "EINVAL", msg: "Failed to inflate image data with error: ${std.text.show(e)}" }
+        e => fail Failure { code: "EINVAL", msg: "Failed to inflate image data with error: ${inflate_name(e)}" }
     }
     if cmd.format != 100 && out.len() != expected {
         fail Failure { code: "EINVAL", msg: "Image data size post inflation does not match expected size" }
@@ -84,7 +102,7 @@ priv fn inflated(cmd: engine.image.command.Command, data: [u8], budget: u64) -> 
 priv fn png(data: [u8], budget: u64) -> Pixels fails { Failure } {
     let img = engine.image.png.decode(data, engine.image.MAX_SIDE, budget) catch {
         engine.image.png.PngError.TooLarge => fail Failure { code: "EINVAL", msg: "Image too large" },
-        e => fail Failure { code: "EBADPNG", msg: std.text.show(e) },
+        e => fail Failure { code: "EBADPNG", msg: png_name(e) },
     }
     let engine.image.png.Png { width, height, rgba } = move img
     Pixels { width, height, rgba, opaque: false }
