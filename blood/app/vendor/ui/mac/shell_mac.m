@@ -1188,10 +1188,20 @@ static NSCursor *system_image_cursor(NSString *name) {
     return cursor;
 }
 
-// Termy: no pointer: a clear image, as [NSCursor hide] is counted and outlives the window's hover.
+// Termy: no pointer: a clear image, as [NSCursor hide] is counted and outlives the window's hover. It
+// is winit's 16 by 16 GIF, as an NSImage without a picture in it may not make a cursor.
 static NSCursor *hidden_cursor(void) {
+    static const uint8_t gif[] = {
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x10, 0x00, 0x10, 0x00, 0xf0, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00,
+        0x00, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00, 0x02, 0x0e, 0x84, 0x8f, 0xa9, 0xcb, 0xed, 0x0f,
+        0xa3, 0x9c, 0xb4, 0xda, 0x8b, 0xb3, 0x3e, 0x05, 0x00, 0x3b,
+    };
     static NSCursor *cursor;
-    if (!cursor) cursor = [[NSCursor alloc] initWithImage:[[NSImage alloc] initWithSize:NSMakeSize(16.0, 16.0)] hotSpot:NSZeroPoint];
+    if (!cursor) {
+        NSImage *clear = [[NSImage alloc] initWithData:[NSData dataWithBytes:gif length:sizeof(gif)]];
+        cursor = clear ? [[NSCursor alloc] initWithImage:clear hotSpot:NSZeroPoint] : [NSCursor arrowCursor];
+    }
     return cursor;
 }
 
