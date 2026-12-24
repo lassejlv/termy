@@ -24,7 +24,7 @@ impl std.Default for Params { fn default() -> Self { Params {} } }
 
 impl engine.snapshot.Wire for Params {
     fn write(x: Self, mut w: engine.snapshot.Writer) {
-        for v in x.values { engine.snapshot.Wire.write(v, mut w) }
+        for i in 0..MAX_PARAMS { engine.snapshot.Wire.write(if i < x.count { x.values[i] } else { 0 }, mut w) }
         engine.snapshot.Wire.write(x.subparams, mut w)
         engine.snapshot.Wire.write(x.omitted, mut w)
         engine.snapshot.Wire.write(x.count, mut w)
@@ -49,9 +49,13 @@ pub fn Params.is_empty(p: Params) -> bool { p.count == 0 }
 /// First value of group `index`, if present.
 @inline(always)
 pub fn Params.get(p: Params, index: u64) -> Option<u16> {
-    if p.subparams == 0 {
-        return if index < p.count.to_u64() { .Some(p.values[index % MAX_PARAMS].to_u16()) } else { .None }
-    }
+    if p.subparams != 0 { return p.group_start(index) }
+    if index < p.count.to_u64() { .Some(p.values[index % MAX_PARAMS].to_u16()) } else { .None }
+}
+
+/// [`Params.get`] past sub-parameters.
+@cold
+priv fn Params.group_start(p: Params, index: u64) -> Option<u16> {
     let groups = p.iter()
     for _ in 0..index { if groups.next() is .None { return .None } }
     if groups.next() is .Some(group) { .Some(group[0].to_u16()) } else { .None }
@@ -61,36 +65,11 @@ pub fn Params.get(p: Params, index: u64) -> Option<u16> {
 /// (all at most 65535). `while groups.next() is .Some(group) { .. }`
 pub fn Params.iter(p: Params) -> ParamsIter { ParamsIter { params: p, pos: 0 } }
 
-/// The parameters as one nonzero integer (bits 0-47) when there are at most
-/// 5 values, all below 256.
-///
-/// One value after the other, without a loop: the parser has just written them one at a time, and
-/// a loop would become one wide load that has to wait for all of those stores.
-@inline(always)
-pub fn Params.packed(p: Params) -> Option<u64> {
-    let n = p.count
-    if n > 5 || p.omitted != 0 { return .None }
-    let key = n.to_u64() + 1 | (p.subparams & 0x1f).to_u64() << 3
-    if n == 0 { return .Some(key) }
-    let all = p.values[0]
-    key |= p.values[0].to_u64() << 8
-    if n > 1 {
-        all |= p.values[1]
-        key |= p.values[1].to_u64() << 16
-        if n > 2 {
-            all |= p.values[2]
-            key |= p.values[2].to_u64() << 24
-            if n > 3 {
-                all |= p.values[3]
-                key |= p.values[3].to_u64() << 32
-                if n > 4 {
-                    all |= p.values[4]
-                    key |= p.values[4].to_u64() << 40
-                }
-            }
-        }
-    }
-    if all < 256 { .Some(key) } else { .None }
+/// At most 5 values, all given and below 256: the sequences Rust's SGR cache holds.
+pub fn Params.cacheable(p: Params) -> bool {
+    if p.count > 5 || p.omitted != 0 { return false }
+    for i in 0..p.count.to_u64() { if p.values[i] > 255 { return false } }
+    true
 }
 
 @inline(always)
@@ -104,6 +83,28 @@ pub fn Params.clear(mut p: Params) {
 pub fn Params.omit(mut p: Params) { if p.count < 32 { p.omitted |= 1u32 << p.count } }
 
 pub fn Params.plain_reset(p: Params) -> bool { p.count == 0 || p.count == 1 && p.values[0] == 0 }
+
+/// Adds the parameters written in `text`: at most 16 digits, `;` and `:`, so they fit.
+@overflow(wrap)
+pub fn Params.fill(mut p: Params, text: [u8]) {
+    if text.is_empty() { return }
+    let value: u64 = 0
+    let digits = false
+    for b in text {
+        if b <= '9' {
+            value = value * 10 + (b - '0').to_u64()
+            digits = true
+            continue
+        }
+        if !digits { p.omit() }
+        let _ = p.push(std.num.min(value, 0xffff).to_u16(), false)
+        if b == ':' { p.next_is_sub() }
+        value = 0
+        digits = false
+    }
+    if !digits { p.omit() }
+    let _ = p.push(std.num.min(value, 0xffff).to_u16(), false)
+}
 
 /// Marks the value pushed next as a sub-parameter (it follows a `:`), so a
 /// caller can push it with `subparam` false.

@@ -57,6 +57,23 @@ pub trait Perform {
     /// `ignore` is set when parameters or intermediates overflowed.
     fn csi_dispatch(mut p: Self, params: Params, intermediates: [u8], ignore: bool, action: u8)
 
+    /// SGR from its parameter bytes, `bytes[at..at + n]`: digits, `;` and `:`, at most 16 of them.
+    /// `lo` and `hi` are those bytes as numbers, different for different bytes and never both 0
+    /// unless `n` is.
+    fn sgr_raw(mut p: Self, bytes: [u8], at: u64, n: u64, lo: u64, hi: u64) {
+        let params = Params {}
+        params.fill(bytes[at..at + n])
+        Perform.csi_dispatch(mut p, params, [], false, 'm')
+    }
+
+    /// A control sequence of at most two plain numbers and no intermediates; missing ones are 0 and
+    /// `count` says how many there are. False leaves it to `csi_dispatch`, which is also where a
+    /// sequence belongs that can make `paused` true.
+    fn csi_short(mut p: Self, action: u8, count: u64, a: u16, b: u16) -> bool { false }
+
+    /// `CSI ? mode h` and `l`; false as for `csi_short`.
+    fn private_mode(mut p: Self, mode: u16, on: bool) -> bool { false }
+
     /// An escape sequence.
     fn esc_dispatch(mut p: Self, intermediates: [u8], ignore: bool, byte: u8)
 
@@ -76,8 +93,7 @@ pub trait Perform {
     /// An application program command: the raw payload between `ESC _` and `ESC \`.
     fn apc_dispatch(mut p: Self, data: [u8]) {}
 
-    /// Asked after every escape sequence, BEL-terminated OSC and control sequence the state
-    /// machine dispatches (not the plain `CSI digits final` fast path): true stops
+    /// Asked after every escape sequence, BEL-terminated OSC and `csi_dispatch`: true stops
     /// [`Parser.advance`] right there.
     fn paused(mut p: Self) -> bool { false }
 }
@@ -167,19 +183,23 @@ impl std.Default for Parser { fn default() -> Self { Parser {} } }
 impl std.Show for Parser { fn show(x: Self, mut s: str) { s.push("Parser { state: ${x.state}, .. }") } }
 
 impl engine.snapshot.Wire for Parser {
+    /// Only what the state still uses: the rest is left over from earlier sequences.
     fn write(x: Self, mut w: engine.snapshot.Writer) {
+        let numbers = x.state is .CsiEntry | .CsiParam | .CsiIntermediate | .DcsEntry | .DcsParam | .DcsIntermediate
         engine.snapshot.Wire.write(x.state, mut w)
-        engine.snapshot.Wire.write(x.params, mut w)
-        engine.snapshot.Wire.write(x.param, mut w)
-        engine.snapshot.Wire.write(x.param_open, mut w)
-        engine.snapshot.Wire.write(x.param_digits, mut w)
-        engine.snapshot.Wire.write(x.param_sub, mut w)
-        for b in x.intermediates { w.tag(b) }
-        engine.snapshot.Wire.write(x.intermediate_len, mut w)
-        engine.snapshot.Wire.write(x.ignoring, mut w)
+        if numbers { engine.snapshot.Wire.write(x.params, mut w) } else { engine.snapshot.Wire.write(Params {}, mut w) }
+        engine.snapshot.Wire.write(if numbers { x.param } else { 0 }, mut w)
+        engine.snapshot.Wire.write(numbers && x.param_open, mut w)
+        engine.snapshot.Wire.write(numbers && x.param_digits, mut w)
+        engine.snapshot.Wire.write(numbers && x.param_sub, mut w)
+        let marks = numbers || x.state is .Escape | .EscapeIntermediate
+        let len: u8 = if marks { x.intermediate_len } else { 0 }
+        for i in 0..MAX_INTERMEDIATES { w.tag(if i < len { x.intermediates[i] } else { 0 }) }
+        engine.snapshot.Wire.write(len, mut w)
+        engine.snapshot.Wire.write(marks && x.ignoring, mut w)
         w.bytes(x.osc)
-        engine.snapshot.Wire.write(x.osc_overflow, mut w)
-        engine.snapshot.Wire.write(x.utf8, mut w)
+        engine.snapshot.Wire.write(x.osc_overflow && x.state is .OscString | .ApcString, mut w)
+        engine.snapshot.Wire.write(if x.utf8.needed == 0 { Utf8 {} } else { x.utf8 }, mut w)
         engine.snapshot.Wire.write(x.eight_bit, mut w)
         engine.snapshot.Wire.write(x.stop, mut w)
     }
@@ -291,11 +311,9 @@ priv fn Parser.ground<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u6
                 }
                 return i + 1
             }
-            if s.csi_complete(mut p, bytes, i + 2) is .Some(end) {
-                if Perform.paused(mut p) {
-                    s.stop = true
-                    return end
-                }
+            let end = s.csi_complete(mut p, bytes, i + 2)
+            if end != 0 {
+                if s.stop { return end }
                 i = end
                 // Colored output: text usually follows the sequence directly.
                 if i < bytes.len() && bytes[i] >= 0x20 && bytes[i] <= 0x7e {
@@ -368,41 +386,91 @@ priv fn Parser.utf8_continue<P: Perform>(mut s: Parser, mut p: P, b: u8) -> bool
     true
 }
 
-/// Parses and dispatches a CSI sequence that is complete in `bytes` from
-/// `from` and has only digits, `;` and `:` before its final byte, without the
-/// state machine. `.None` leaves the sequence to `csi_params`.
-/// Nothing here can wrap: `param` stays below 2^20 and `i` below the length.
-@inline
+/// Parses and dispatches a CSI sequence that is complete in `bytes` from `from` and has at most 16
+/// digits, `;` and `:` before its final byte, or is `CSI ? mode h` or `l`, without the state
+/// machine. Returns where the sequence ends; 0 leaves it to `csi_params`.
+/// Nothing here can wrap: numbers have at most 16 digits, and offsets stay below the length.
+@inline(always)
 @overflow(wrap)
-priv fn Parser.csi_complete<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u64) -> Option<u64> {
-    s.params.clear()
-    let i = from
-    let param: u32 = 0
-    let digits = false
-    while i < bytes.len() {
-        let b = bytes[i]
-        if b >= '0' && b <= '9' {
-            param = std.num.min(param * 10 + (b - '0').to_u32(), 0xffff)
-            digits = true
-        } else if b == ';' || b == ':' {
-            if !digits { s.params.omit() }
-            if !s.params.push(param.to_u16(), false) { return .None }
-            if b == ':' { s.params.next_is_sub() }
-            param = 0
-            digits = false
-        } else if b >= 0x40 && b <= 0x7e {
-            if digits || !s.params.is_empty() {
-                if !digits { s.params.omit() }
-                if !s.params.push(param.to_u16(), false) { return .None }
-            }
-            Perform.csi_dispatch(mut p, s.params, [], false, b)
-            return .Some(i + 1)
+priv fn Parser.csi_complete<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u64) -> u64 {
+    if bytes.len() - from <= 16 { return 0 }
+    let v = std.simd.u8x16.load(bytes, from)
+    let run = std.simd.boolx16.bitmask(std.simd.u8x16.in_range(v, '0', ';'))
+    let n = (~run).trailing_zeros().to_u64()
+    let action = bytes[from + n]
+    if action == 'm' {
+        // The bytes, moved up so that the ones behind them fall out.
+        let lo = std.bytes.load_u64_le(bytes, from)
+        let hi: u64 = 0
+        if n > 8 {
+            hi = std.bytes.load_u64_le(bytes, from + 8) << (128 - 8 * n).to_u8()
         } else {
-            return .None
+            lo = if n == 0 { 0 } else { lo << (64 - 8 * n).to_u8() }
         }
-        i += 1
+        Perform.sgr_raw(mut p, bytes, from, n, lo, hi)
+        return from + n + 1
     }
-    .None
+    s.csi_numbers(mut p, bytes, from, n, action)
+}
+
+/// The rest of [`Parser.csi_complete`]: `n` parameter bytes, then `action`.
+@overflow(wrap)
+priv fn Parser.csi_numbers<P: Perform>(mut s: Parser, mut p: P, bytes: [u8], from: u64, n: u64, action: u8) -> u64 {
+    if action < 0x40 || action > 0x7e {
+        return if n == 0 && action == '?' { private_mode(mut p, bytes, from + 1) } else { 0 }
+    }
+    let end = from + n
+    let first: u64 = 0
+    let value: u64 = 0
+    let count: u64 = if n == 0 { 0 } else { 1 }
+    let at = from
+    while at < end {
+        let b = bytes[at]
+        if b <= '9' {
+            value = value * 10 + (b - '0').to_u64()
+        } else {
+            if b == ':' || count == 2 { break }
+            first = value
+            value = 0
+            count = 2
+        }
+        at += 1
+    }
+    let second = value
+    if count < 2 {
+        first = value
+        second = 0
+    }
+    let short = at == end
+        && Perform.csi_short(mut p, action, count, std.num.min(first, 0xffff).to_u16(), std.num.min(second, 0xffff).to_u16())
+    if !short {
+        s.params.clear()
+        s.params.fill(bytes[from..end])
+        Perform.csi_dispatch(mut p, s.params, [], false, action)
+        s.stop = Perform.paused(mut p)
+    }
+    end + 1
+}
+
+/// `CSI ? mode h` or `l` with `mode` at `from`: where it ends, or 0 when it is something else or
+/// the performer leaves it to `csi_dispatch`.
+@overflow(wrap)
+priv fn private_mode<P: Perform>(mut p: P, bytes: [u8], from: u64) -> u64 {
+    let mode: u32 = 0
+    let at = from
+    // At most five digits, and a byte after them.
+    let limit = std.num.min(from + 6, bytes.len())
+    while at < limit {
+        let b = bytes[at]
+        if b >= '0' && b <= '9' {
+            mode = mode * 10 + (b - '0').to_u32()
+            at += 1
+            continue
+        }
+        let ends = (b == 'h' || b == 'l') && at > from && mode <= 0xffff
+        return if ends && Perform.private_mode(mut p, mode.to_u16(), b == 'h') { at + 1 } else { 0 }
+    }
+    0
 }
 
 /// Streaming fallback for incomplete and private CSI sequences.

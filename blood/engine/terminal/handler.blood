@@ -19,9 +19,27 @@ impl engine.parser.Perform for Terminal {
         p.execute(byte)
     }
 
+    // SGR changes the next pen without moving the base of an open grapheme.
+    @inline(always)
+    fn sgr_raw(mut p: Self, bytes: [u8], at: u64, n: u64, lo: u64, hi: u64) { p.sgr_raw(bytes, at, n, lo, hi) }
+
+    @inline(always)
+    fn csi_short(mut p: Self, action: u8, count: u64, a: u16, b: u16) -> bool {
+        p.finish_cluster()
+        p.csi_short(action, count, a, b)
+    }
+
+    @inline(always)
+    fn private_mode(mut p: Self, mode: u16, on: bool) -> bool {
+        // A held update has to stop the parser.
+        if mode == 2026 { return false }
+        p.finish_cluster()
+        p.set_dec_mode(mode, on)
+        true
+    }
+
     @inline(always)
     fn csi_dispatch(mut p: Self, params: engine.parser.Params, intermediates: [u8], ignore: bool, action: u8) {
-        // SGR changes the next pen without moving the base of an open grapheme.
         if action != 'm' || !intermediates.is_empty() || ignore { p.finish_cluster() }
         if !ignore { p.csi(params, intermediates, action) }
     }

@@ -1,64 +1,93 @@
 /// SGR: select graphic rendition, and its DECRQSS report.
 namespace engine.terminal
 
-/// Results of recent SGR sequences: (style id before, parameters) -> (style, id)
-/// after. Colored output repeats a handful of sequences, and a hit skips both
-/// applying the parameters and interning the style. Only ids below 2^16 are
-/// cached, so an id fits the key beside the parameters. Cleared when ids are
-/// collected.
+/// Results of recent SGR sequences: (style id before, parameter bytes) -> (style, id) after.
+/// Colored output repeats a handful of sequences, and a hit skips parsing them, applying them and
+/// interning the style. Cleared when ids are collected.
 @derive(Copy)
 pub struct SgrCache { slots: [SgrSlot; 64] = [SgrSlot {}; 64] }
 
 @derive(Copy)
-pub struct SgrSlot { key: u64 = 0, style: engine.style.Style = engine.style.Style {}, id: u16 = 0 }
-
-/// Cache key, when the parameters and the id fit; never 0, which empty slots hold.
-@inline(always)
-priv fn sgr_key(before: engine.style.StyleId, params: engine.parser.Params) -> Option<u64> {
-    if before.id > 0xffff { return .None }
-    let .Some(packed) = params.packed() else { return .None }
-    .Some(packed | before.id.to_u64() << 48)
+pub struct SgrSlot {
+    /// The parameter bytes, as [`engine.parser.Perform.sgr_raw`] gives them; both 0 in an empty slot.
+    lo: u64 = 0,
+    hi: u64 = 0,
+    /// The pen before and after, flags aside; `after` can be [`PenCell.NONE`].
+    before: u64 = 0,
+    after: u64 = 0,
+    style: engine.style.Style = engine.style.Style {},
 }
 
-/// Folds the bytes of the key (each parameter and the style id) without a
-/// multiply: each SGR waits on the previous one's id.
+/// The bits of a pen's cell that are its flags.
+const PEN_FLAGS: u64 = engine.cell.CellFlags.MASK.to_u64() << 48
+
+/// The slot of a sequence. The style id goes in last: each SGR waits on the previous one's.
 @inline(always)
-priv fn sgr_slot(key: u64) -> u64 {
-    let fold = key ^ key >> 32
-    let fold = fold ^ fold >> 16
-    (fold ^ fold >> 8) & 63
+@overflow(wrap)
+priv fn sgr_slot(before: u64, lo: u64, hi: u64) -> u64 {
+    let hash = (lo + hi * 3) * 0x9e37_79b9_7f4a_7c15
+    (hash >> 58 ^ before >> 32) & 63
 }
 
-priv fn SgrCache.put(mut c: SgrCache, key: u64, style: engine.style.Style, id: engine.style.StyleId) {
-    if id.id <= 0xffff { c.slots[sgr_slot(key)] = SgrSlot { key, style, id: id.id.to_u16() } }
+/// SGR from its parameter bytes, see [`engine.parser.Perform.sgr_raw`].
+@inline(always)
+pub fn Terminal.sgr_raw(mut t: Terminal, bytes: [u8], at: u64, n: u64, lo: u64, hi: u64) {
+    // A plain reset needs neither the cache nor the previous style.
+    if t.cursor.pen.link == 0 && (n == 0 || n == 1 && bytes[at] == '0') {
+        t.reset_pen()
+        return
+    }
+    let pen = t.pen_cell().bits()
+    let flags = pen & PEN_FLAGS
+    let before = pen ^ flags
+    let slot = sgr_slot(before, lo, hi)
+    let known = t.sgr_cache.slots[slot]
+    if known.lo == lo && known.hi == hi && known.before == before && n > 0 {
+        t.cursor.pen.style = known.style
+        t.cursor.pen.id = PenCell { bits: known.after | flags }
+        return
+    }
+    t.sgr_miss(bytes[at..at + n], lo, hi, slot)
+}
+
+@inline(always)
+priv fn Terminal.reset_pen(mut t: Terminal) {
+    t.cursor.pen.style = engine.style.Style {}
+    t.cursor.pen.id = PenCell.new(engine.style.StyleId.DEFAULT, t.cursor.pen.flags())
+}
+
+/// Applies a sequence the cache does not have, and puts it there.
+priv fn Terminal.sgr_miss(mut t: Terminal, text: [u8], lo: u64, hi: u64, slot: u64) {
+    let params = engine.parser.Params {}
+    params.fill(text)
+    let old = StyleKey { style: t.cursor.pen.style, link: t.cursor.pen.link }
+    let before = t.pen_cell()
+    t.sgr(params)
+    // Interning can collect ids: the one before may be another style's by now.
+    let kept = t.styles.try_get(before.style().id) is .Some(key) && key == old
+    if !kept { return }
+    let after = t.cursor.pen.id
+    t.sgr_cache.slots[slot] = SgrSlot {
+        lo,
+        hi,
+        before: before.bits() & ~PEN_FLAGS,
+        after: if after == PenCell.NONE { after.bits } else { after.bits & ~PEN_FLAGS },
+        style: t.cursor.pen.style,
+    }
 }
 
 pub fn Terminal.sgr(mut t: Terminal, params: engine.parser.Params) {
-    // A plain reset needs neither the cache nor the previous style.
     if t.cursor.pen.link == 0 && params.plain_reset() {
-        t.cursor.pen.style = engine.style.Style {}
-        t.cursor.pen.id = PenCell.new(engine.style.StyleId.DEFAULT, t.cursor.pen.flags())
+        t.reset_pen()
         return
     }
     let before = t.pen_style()
-    let key = sgr_key(before, params)
-    if key is .Some(key) {
-        let slot = sgr_slot(key)
-        if t.sgr_cache.slots[slot].key == key {
-            t.cursor.pen.style = t.sgr_cache.slots[slot].style
-            let id = engine.style.StyleId { id: t.sgr_cache.slots[slot].id.to_u32() }
-            t.cursor.pen.id = PenCell.new(id, t.cursor.pen.flags())
-            return
-        }
-    }
     let style = t.cursor.pen.style
     apply_sgr(mut t.cursor.pen.style, params)
     if t.cursor.pen.style != style { t.cursor.pen.id = PenCell.NONE }
-    if key is .Some(key) {
-        let id = t.pen_style()
-        let style = t.cursor.pen.style
-        t.sgr_cache.put(key, style, id)
-    }
+    // Rust interns the style here when its own cache can hold the sequence, else on first use: which
+    // one gets the lower id shows in checkpoints.
+    if before.id <= 0xffff && params.cacheable() { let _ = t.pen_style() }
 }
 
 /// Applies SGR parameters to `style`.

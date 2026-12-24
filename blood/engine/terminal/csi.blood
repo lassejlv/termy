@@ -19,9 +19,25 @@ pub fn Terminal.csi(mut t: Terminal, params: engine.parser.Params, intermediates
     }
 }
 
-/// Control sequences without intermediates but SGR: one jump on the final byte.
+/// Control sequences without intermediates but SGR.
 priv fn Terminal.csi_plain(mut t: Terminal, params: engine.parser.Params, action: u8) {
-    let raw = params.get(0) ?? 0
+    if t.csi_short(action, params.len(), params.get(0) ?? 0, params.get(1) ?? 0) { return }
+    match action {
+        'T' => if params.len() == 5 { t.start_highlight(params) },
+        'h' | 'l' => {
+            let modes = params.iter()
+            while modes.next() is .Some(p) { t.set_ansi_mode(p[0].to_u16(), action == 'h') }
+        }
+        't' => t.window_op(params),
+        _ => {}
+    }
+}
+
+/// One jump on the final byte of a control sequence without intermediates. `raw` and `second` are
+/// its first two parameters, 0 when missing, and `count` says how many it has. False when it needs
+/// the others.
+@overflow(wrap)
+pub fn Terminal.csi_short(mut t: Terminal, action: u8, count: u64, raw: u16, second: u16) -> bool {
     let n = if raw == 0 { 1 } else { raw }
     match action {
         '@' => t.insert_chars(n),
@@ -38,7 +54,7 @@ priv fn Terminal.csi_plain(mut t: Terminal, params: engine.parser.Params, action
             t.carriage_return()
         }
         'G' | '`' => t.goto_col(n - 1),
-        'H' | 'f' => t.goto(n - 1, csi_arg(params, 1, 1) - 1),
+        'H' | 'f' => t.goto(n - 1, if second == 0 { 0 } else { second - 1 }),
         'I' => t.tab_forward(n),
         'J' => t.erase_display(raw, false),
         'K' => t.erase_line(raw, false),
@@ -50,12 +66,9 @@ priv fn Terminal.csi_plain(mut t: Terminal, params: engine.parser.Params, action
             t.fit_cursor()
         }
         'T' => {
-            if params.len() <= 1 {
-                t.scroll_down(n)
-                t.fit_cursor()
-            } else if params.len() == 5 {
-                t.start_highlight(params)
-            }
+            if count > 1 { return false }
+            t.scroll_down(n)
+            t.fit_cursor()
         }
         'X' => t.erase_chars(n),
         'Z' => t.tab_back(n),
@@ -67,23 +80,23 @@ priv fn Terminal.csi_plain(mut t: Terminal, params: engine.parser.Params, action
             if raw == 3 { t.tabs.clear_all() }
         }
         'h' | 'l' => {
-            let modes = params.iter()
-            while modes.next() is .Some(p) { t.set_ansi_mode(p[0].to_u16(), action == 'h') }
+            if count != 1 { return false }
+            t.set_ansi_mode(raw, action == 'h')
         }
         'n' => t.device_status(raw),
-        'r' => t.set_top_bottom_margins(n, csi_arg(params, 1, t.rows())),
+        'r' => t.set_top_bottom_margins(n, if second == 0 { t.rows() } else { second }),
         's' => {
             if t.modes.left_right_margins {
-                t.set_left_right_margins(n, csi_arg(params, 1, t.cols()))
+                t.set_left_right_margins(n, if second == 0 { t.cols() } else { second })
             } else {
                 t.save_cursor()
             }
         }
-        't' => t.window_op(params),
         'u' => t.restore_cursor(),
         'x' => if raw <= 1 { t.reply("\u{1b}[${raw + 2};1;1;128;128;1;0x") },
-        _ => {}
+        _ => return false,
     }
+    true
 }
 
 /// Private and intermediate forms (`CSI ? ...`, `CSI > ...`, `CSI ... $ p`), rarer.
