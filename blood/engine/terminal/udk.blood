@@ -1,0 +1,140 @@
+/// User-defined keys, DECUDK (VT220): DCS Pc ; Pl | key/hex ; key/hex ... ST gives the
+/// strings Shift+F6 to Shift+F20 send. Pc 0 clears every key first, 1 only the keys it defines;
+/// Pl 0 locks the keys against later definitions until the embedder unlocks them (VT220
+/// Set-Up did), 1 leaves them unlocked. Programs may define keys only with
+/// SecurityPolicy.allow_udk: a definition is typed into the shell when the user presses the
+/// key, so a file shown with cat could plant a command there.
+namespace engine.terminal
+
+/// Longest string one key may send, and all keys together.
+const UDK_MAX_KEY: u64 = 1024
+const UDK_MAX_TOTAL: u64 = 4096
+/// DECUDK key selectors and the function key each names.
+const UDK_SELECTORS: [(u16, u8); 15] = [
+    (17, 6),
+    (18, 7),
+    (19, 8),
+    (20, 9),
+    (21, 10),
+    (23, 11),
+    (24, 12),
+    (25, 13),
+    (26, 14),
+    (28, 15),
+    (29, 16),
+    (31, 17),
+    (32, 18),
+    (33, 19),
+    (34, 20),
+]
+
+pub struct Udk {
+    /// The strings of F6 to F20, always 15.
+    keys: Vec<Option<Vec<u8>>>,
+    locked: bool,
+    loading: Option<Loading>,
+}
+
+impl std.Default for Udk {
+    fn default() -> Self { Udk { keys: no_keys(), locked: false, loading: .None } }
+}
+
+priv fn no_keys() -> Vec<Option<Vec<u8>>> {
+    let keys: Vec<Option<Vec<u8>>> = []
+    for _ in 0..UDK_SELECTORS.len() { keys.push(.None) }
+    keys
+}
+
+impl engine.snapshot.Wire for Udk {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        for key in x.keys { engine.snapshot.Wire.write(key, mut w) }
+        engine.snapshot.Wire.write(x.locked, mut w)
+        engine.snapshot.Wire.write(x.loading, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let keys: Vec<Option<Vec<u8>>> = []
+        for _ in 0..UDK_SELECTORS.len() { keys.push(engine.snapshot.Wire.read(mut r)?) }
+        Udk { keys, locked: engine.snapshot.Wire.read(mut r)?, loading: engine.snapshot.Wire.read(mut r)? }
+    }
+}
+
+pub struct Loading {
+    clear_all: bool = false,
+    lock: bool = false,
+    selector: u16 = 0,
+    /// After the slash: the string's bytes so far.
+    string: Option<Vec<u8>> = .None,
+    nibble: Option<u8> = .None,
+    invalid: bool = false,
+    defined: Vec<(u64, Vec<u8>)> = [],
+}
+
+impl engine.snapshot.Wire for Loading {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.clear_all, mut w)
+        engine.snapshot.Wire.write(x.lock, mut w)
+        engine.snapshot.Wire.write(x.selector, mut w)
+        engine.snapshot.Wire.write(x.string, mut w)
+        engine.snapshot.Wire.write(x.nibble, mut w)
+        engine.snapshot.Wire.write(x.invalid, mut w)
+        engine.snapshot.Wire.write(x.defined, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Loading {
+            clear_all: engine.snapshot.Wire.read(mut r)?,
+            lock: engine.snapshot.Wire.read(mut r)?,
+            selector: engine.snapshot.Wire.read(mut r)?,
+            string: engine.snapshot.Wire.read(mut r)?,
+            nibble: engine.snapshot.Wire.read(mut r)?,
+            invalid: engine.snapshot.Wire.read(mut r)?,
+            defined: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+pub fn Loading.byte(mut l: Loading, b: u8) {
+    if b == ';' { l.end_key(); return }
+    if l.string is .None {
+        if b >= '0' && b <= '9' {
+            l.selector = l.selector.saturating_mul(10).saturating_add((b - '0').to_u16())
+        } else if b == '/' {
+            l.string = .Some([])
+        } else {
+            l.invalid = true
+        }
+        return
+    }
+    let .Some(d) = hex_digit(b) else { l.invalid = true; return }
+    let .Some(high) = std.mem.take(mut l.nibble) else { l.nibble = .Some(d); return }
+    let .Some(string) = std.mem.take(mut l.string) else { return }
+    if string.len() < UDK_MAX_KEY { string.push(high << 4 | d) } else { l.invalid = true }
+    l.string = .Some(move string)
+}
+
+pub fn Loading.end_key(mut l: Loading) {
+    let string = std.mem.take(mut l.string)
+    let slot = udk_slot(l.selector)
+    if slot is .Some(slot) && !l.invalid && l.nibble is .None {
+        if move string is .Some(string) {
+            l.defined.retain { d => d.0 != slot }
+            l.defined.push((slot, move string))
+        }
+    }
+    l.selector = 0
+    l.invalid = false
+    l.nibble = .None
+}
+
+/// The place in Udk.keys of a DECUDK selector.
+priv fn udk_slot(selector: u16) -> Option<u64> {
+    for i in 0..UDK_SELECTORS.len() { if UDK_SELECTORS[i].0 == selector { return .Some(i) } }
+    .None
+}
+
+test "udk loading never keeps more than one definition per selector" {
+    let loading = Loading {}
+    for _ in 0..1000 {
+        for b in b"17/41;18/42;17/43;" { loading.byte(b) }
+    }
+    assert loading.defined == [(1, b"B"), (0, b"C")]
+}

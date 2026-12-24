@@ -1,0 +1,65 @@
+/// DEC locator input (VT330 and up, xterm's "DEC Locator mode"): DECELR turns reports on (or
+/// on for one report) in cells or pixels, DECSLE picks the button transitions reported, DECEFR
+/// sets a one-shot filter rectangle, and DECRQLP asks where the locator is. Every report is
+/// DECLRP CSI Pe ; Pb ; Pr ; Pc ; Pp & w. It is a mouse mode of its own: turning it on turns
+/// mouse tracking off, and turning tracking on turns it off.
+namespace engine.terminal
+
+/// The filter: inclusive, in report units. Four plain numbers on the wire.
+@derive(Copy, Eq, Show)
+pub struct LocatorFilter { top: u32, left: u32, bottom: u32, right: u32 }
+
+impl engine.snapshot.Wire for LocatorFilter {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write((x.top, x.left, x.bottom, x.right), mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        let f: (u32, u32, u32, u32) = engine.snapshot.Wire.read(mut r)?
+        LocatorFilter { top: f.0, left: f.1, bottom: f.2, right: f.3 }
+    }
+}
+
+@derive(Copy)
+pub struct Locator {
+    on: bool = false,
+    one_shot: bool = false,
+    pixels: bool = false,
+    report_down: bool = false,
+    report_up: bool = false,
+    filter: Option<LocatorFilter> = .None,
+    /// Row and column (1-based, in report units) of the last event inside the text area.
+    at: Option<(u32, u32)> = .None,
+    /// Buttons held: right 1, middle 2, left 4, M4 8.
+    buttons: u8 = 0,
+}
+
+impl engine.snapshot.Wire for Locator {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.on, mut w)
+        engine.snapshot.Wire.write(x.one_shot, mut w)
+        engine.snapshot.Wire.write(x.pixels, mut w)
+        engine.snapshot.Wire.write(x.report_down, mut w)
+        engine.snapshot.Wire.write(x.report_up, mut w)
+        engine.snapshot.Wire.write(x.filter, mut w)
+        engine.snapshot.Wire.write(x.at, mut w)
+        engine.snapshot.Wire.write(x.buttons, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Locator {
+            on: engine.snapshot.Wire.read(mut r)?,
+            one_shot: engine.snapshot.Wire.read(mut r)?,
+            pixels: engine.snapshot.Wire.read(mut r)?,
+            report_down: engine.snapshot.Wire.read(mut r)?,
+            report_up: engine.snapshot.Wire.read(mut r)?,
+            filter: engine.snapshot.Wire.read(mut r)?,
+            at: engine.snapshot.Wire.read(mut r)?,
+            buttons: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+pub fn Locator.off(mut l: Locator) {
+    l.on = false
+    l.filter = .None
+    l.buttons = 0
+}

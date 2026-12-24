@@ -1,0 +1,44 @@
+/// The rest of the VT510 and xterm controls a program may use: title modes (XTSMTITLE /
+/// XTRMTITLE), pointer mode (XTSMPOINTER), bell volumes (DECSWBV / DECSMBV), DECAC colors,
+/// lines per screen (DECSNLS), and the reports DECRQDE, DECRQUPSS, XTQFMTKEYS, XTTITLEPOS
+/// and XTQALLOWED / XTQDISALLOWED / XTQALLOWABLE.
+namespace engine.terminal
+
+/// When the mouse pointer hides while the user types (XTSMPOINTER).
+@derive(Copy, Eq, Show, Default)
+pub enum PointerMode {
+    /// 0: never.
+    Never,
+    /// 1 (xterm's default): unless the program tracks the mouse.
+    @std.Default(default) UnlessTracking,
+    /// 2: always, until the pointer leaves the window.
+    Always,
+    /// 3: always, also after the pointer leaves and re-enters the window.
+    Hidden,
+}
+
+impl engine.snapshot.Wire for PointerMode {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        w.tag(match x { .Never => 0, .UnlessTracking => 1, .Always => 2, .Hidden => 3 })
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        match r.tag()? {
+            0 => .Never,
+            1 => .UnlessTracking,
+            2 => .Always,
+            3 => .Hidden,
+            _ => fail .Invalid,
+        }
+    }
+}
+
+/// xterm's runtime feature categories (OSC 60-62) and their subcategories.
+const FEATURES: [(str, str); 7] = [
+    ("allowColorOps", "SetColor,GetColor,GetAnsiColor"),
+    ("allowFontOps", "SetFont,GetFont"),
+    ("allowMouseOps", "X10,Locator,VT200Click,VT200Hilite,AnyEvent,ButtonEvent,FocusEvent,Extended,SGR,URXVT,AlternateScroll"),
+    ("allowPasteControls", "C0,DEL,STTY"),
+    ("allowTcapOps", "SetTcap,GetTcap"),
+    ("allowTitleOps", ""),
+    ("allowWindowOps", "RestoreWin,MinimizeWin,SetWinPosition,SetWinSizePixels,RaiseWin,LowerWin,RefreshWin,SetWinSizeChars,MaximizeWin,FullscreenWin,GetWinState,GetWinPosition,GetWinSizePixels,GetScreenSizePixels,GetCharSizePixels,GetWinSizeChars,GetScreenSizeChars,GetIconTitle,GetWinTitle,PushTitle,PopTitle,SetWinLines,SetXprop,GetSelection,SetSelection"),
+]

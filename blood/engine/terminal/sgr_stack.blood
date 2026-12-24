@@ -1,0 +1,60 @@
+/// xterm's SGR stack: XTPUSHSGR (CSI # {, CSI # p) saves the pen's attributes, all or
+/// those listed; XTPOPSGR (CSI # }, CSI # q) restores them; XTREPORTSGR (CSI Pt;Pl;Pb;Pr
+/// # |) reports what all cells of a rectangle have in common.
+namespace engine.terminal
+
+/// Deepest stack; a push beyond it drops the oldest entry.
+const MAX_SGR_STACK: u64 = 10
+
+/// What a push saved: the style, and which parts of it pop restores.
+@derive(Copy)
+pub struct Saved {
+    style: engine.style.Style,
+    attrs: u16,
+    underline: bool,
+    fg: bool,
+    bg: bool,
+}
+
+impl engine.snapshot.Wire for Saved {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.style, mut w)
+        engine.snapshot.Wire.write(x.attrs, mut w)
+        engine.snapshot.Wire.write(x.underline, mut w)
+        engine.snapshot.Wire.write(x.fg, mut w)
+        engine.snapshot.Wire.write(x.bg, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Saved {
+            style: engine.snapshot.Wire.read(mut r)?,
+            attrs: engine.snapshot.Wire.read(mut r)?,
+            underline: engine.snapshot.Wire.read(mut r)?,
+            fg: engine.snapshot.Wire.read(mut r)?,
+            bg: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}
+
+const SGR_ATTRS: [(u16, engine.style.Attrs); 7] = [
+    (1, engine.style.Attrs.BOLD),
+    (2, engine.style.Attrs.FAINT),
+    (3, engine.style.Attrs.ITALIC),
+    (5, engine.style.Attrs.BLINK),
+    (7, engine.style.Attrs.INVERSE),
+    (8, engine.style.Attrs.INVISIBLE),
+    (9, engine.style.Attrs.STRIKE),
+]
+
+priv fn intersect(a: engine.style.Style, b: engine.style.Style) -> engine.style.Style {
+    let attrs = engine.style.Attrs { bits: 0 }
+    for (_, flag) in SGR_ATTRS { attrs.set(flag, a.attrs.contains(flag) && b.attrs.contains(flag)) }
+    let line = engine.style.Attrs.OVERLINE
+    attrs.set(line, a.attrs.contains(line) && b.attrs.contains(line))
+    attrs.set_underline(if a.attrs.underline() == b.attrs.underline() { a.attrs.underline() } else { .None })
+    engine.style.Style {
+        fg: if a.fg == b.fg { a.fg } else { .Default },
+        bg: if a.bg == b.bg { a.bg } else { .Default },
+        underline_color: if a.underline_color == b.underline_color { a.underline_color } else { .Default },
+        attrs,
+    }
+}

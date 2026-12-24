@@ -1,0 +1,30 @@
+/// Mouse highlight tracking (DEC mode 1001, xterm): a button press is reported as in mode
+/// 1000; the program answers with XTHIMOUSE, giving where the highlight starts and the rows it
+/// may cover; the terminal highlights from there to the mouse until the button is released,
+/// then reports the region. Without an answer, or with func 0, the release is reported as in
+/// mode 1000 (xterm waits instead, and hangs if the program never answers).
+namespace engine.terminal
+
+@derive(Copy, Eq, Show)
+pub struct Highlight {
+    /// Screen cells (x, y).
+    start: (u16, u16),
+    end: (u16, u16),
+    /// The rows the end may be on.
+    rows: (u16, u16),
+}
+
+impl engine.snapshot.Wire for Highlight {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.start, mut w)
+        engine.snapshot.Wire.write(x.end, mut w)
+        engine.snapshot.Wire.write(x.rows, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Highlight {
+            start: engine.snapshot.Wire.read(mut r)?,
+            end: engine.snapshot.Wire.read(mut r)?,
+            rows: engine.snapshot.Wire.read(mut r)?,
+        }
+    }
+}

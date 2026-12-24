@@ -1,0 +1,135 @@
+/// Device control strings: DECRQSS and XTGETTCAP replies, and sixel images.
+namespace engine.terminal
+
+/// Longest DCS payload collected; longer requests are dropped.
+const MAX_REQUEST: u64 = 1024
+
+/// XTGETTCAP answers: terminfo capability, and its string value (none for a boolean), with
+/// escapes as the bytes they stand for.
+const CAPABILITIES: [(str, Option<str>); 27] = [
+    ("TN", .Some("xterm-256color")),
+    ("name", .Some("xterm-256color")),
+    ("Co", .Some("256")),
+    ("colors", .Some("256")),
+    ("RGB", .Some("8/8/8")),
+    ("Tc", .None),
+    ("XT", .None),
+    ("fullkbd", .None),
+    ("Ms", .Some("\u{1b}]52;%p1%s;%p2%s\u{7}")),
+    ("Ss", .Some("\u{1b}[%p1%d q")),
+    ("Se", .Some("\u{1b}[2 q")),
+    ("Cs", .Some("\u{1b}]12;%p1%s\u{7}")),
+    ("Cr", .Some("\u{1b}]112\u{7}")),
+    ("Smulx", .Some("\u{1b}[4:%p1%dm")),
+    ("Setulc", .Some("\u{1b}[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m")),
+    ("Smol", .Some("\u{1b}[53m")),
+    ("Rmol", .Some("\u{1b}[55m")),
+    ("Sync", .Some("\u{1b}[?2026%?%p1%{1}%-%tl%eh%;")),
+    ("BE", .Some("\u{1b}[?2004h")),
+    ("BD", .Some("\u{1b}[?2004l")),
+    ("PS", .Some("\u{1b}[200~")),
+    ("PE", .Some("\u{1b}[201~")),
+    ("u6", .Some("\u{1b}[%i%d;%dR")),
+    ("u7", .Some("\u{1b}[6n")),
+    ("u8", .Some("\u{1b}[?%[;0123456789]c")),
+    ("u9", .Some("\u{1b}[c")),
+    ("kbs", .Some("\u{7f}")),
+]
+
+@derive(Copy, Eq, Show, Default)
+pub enum Request {
+    @std.Default(default) None,
+    /// DCS $ q Pt ST
+    Decrqss,
+    /// DCS + q Pt ST
+    Xtgettcap,
+    /// DCS + Q Pt ST (XTGETXRES)
+    Xtgetxres,
+    /// DCS P1 ; P2 ; P3 q sixel data ST
+    Sixel,
+    /// DCS Pc ; Pl | key/hex ; ... ST (DECUDK)
+    Udk,
+    /// DCS Pm p ReGIS ST
+    Regis,
+    /// DCS 1 $ t / DCS 2 $ t (DECRSPS): cursor information or tab stops.
+    Restore { tabs: bool },
+}
+
+impl engine.snapshot.Wire for Request {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        match x {
+            .None => w.tag(0),
+            .Decrqss => w.tag(1),
+            .Xtgettcap => w.tag(2),
+            .Xtgetxres => w.tag(3),
+            .Sixel => w.tag(4),
+            .Udk => w.tag(5),
+            .Regis => w.tag(6),
+            .Restore { tabs } => { w.tag(7); engine.snapshot.Wire.write(tabs, mut w) }
+        }
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        match r.tag()? {
+            0 => .None,
+            1 => .Decrqss,
+            2 => .Xtgettcap,
+            3 => .Xtgetxres,
+            4 => .Sixel,
+            5 => .Udk,
+            6 => .Regis,
+            7 => .Restore { tabs: engine.snapshot.Wire.read(mut r)? },
+            _ => fail .Invalid,
+        }
+    }
+}
+
+pub struct Dcs {
+    request: Request = .None,
+    data: Vec<u8> = [],
+}
+
+impl engine.snapshot.Wire for Dcs {
+    fn write(x: Self, mut w: engine.snapshot.Writer) {
+        engine.snapshot.Wire.write(x.request, mut w)
+        engine.snapshot.Wire.write(x.data, mut w)
+    }
+    fn read(mut r: engine.snapshot.Reader) -> Self fails { engine.snapshot.SnapshotError } {
+        Dcs { request: engine.snapshot.Wire.read(mut r)?, data: engine.snapshot.Wire.read(mut r)? }
+    }
+}
+
+pub fn Dcs.put(mut d: Dcs, byte: u8) {
+    if d.request is .None { return }
+    if d.data.len() < MAX_REQUEST { d.data.push(byte) } else { d.request = .None }
+}
+
+/// The value of a hex digit, char::to_digit(16) in Rust.
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+priv fn hex_decode(hex: [u8]) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 { return .None }
+    let out: Vec<u8> = []
+    for i in 0..hex.len() / 2 {
+        let .Some(high) = hex_digit(hex[2 * i]) else { return .None }
+        let .Some(low) = hex_digit(hex[2 * i + 1]) else { return .None }
+        out.push(high << 4 | low)
+    }
+    .Some(out)
+}
+
+priv fn hex_encode(bytes: [u8], mut out: Vec<u8>) {
+    for b in bytes { out.push_hex(b.to_u64(), 2, .Upper) }
+}
+
+test "dcs hex" {
+    assert hex_decode(b"4a6F") == .Some(b"Jo")
+    assert hex_decode(b"4") is .None && hex_decode(b"4g") is .None
+    let out: Vec<u8> = []
+    hex_encode(b"\x1bZ", mut out)
+    assert out == b"1B5A"
+}
