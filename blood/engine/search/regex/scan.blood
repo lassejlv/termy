@@ -177,11 +177,17 @@ pub fn Cursor.skip(mut c: Cursor, hay: engine.search.Haystack, program: Program)
 /// where one of the prefixes (if any) could start.
 priv fn Cursor.skip_by(c: Cursor, hay: engine.search.Haystack, program: Program) -> Option<(u64, bool)> {
     let cells = c.row.view.cells()
+    let ascii = program.first_ascii
     for x in c.at.x..c.row.n {
         let cell = if x < cells.len() { cells[x] } else { engine.cell.Cell.BLANK }
-        let flags = cell.flags()
-        let hit = flags.contains(engine.cell.CellFlags.GRAPHEME)
-            || !engine.search.is_spacer(cell) && program.may_start_content(cell.content())
+        let content = cell.content()
+        let hit = if cell.flags().contains(engine.cell.CellFlags.GRAPHEME) { true } else if content < 128 {
+            // `may_start_content` with the bits in a local.
+            let cp = if content == 0 { 32 } else { content }
+            ascii[(cp / 64).to_u64()] >> (cp % 64) & 1 != 0 && !engine.search.is_spacer(cell)
+        } else {
+            !engine.search.is_spacer(cell) && program.may_start_content(content)
+        }
         if hit && (program.prefixes.is_empty() || c.any_prefix(hay, program, x)) { return .Some((x, false)) }
     }
     .None

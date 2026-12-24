@@ -8,8 +8,17 @@ namespace engine.search.regex
 const STEPS: u64 = 1 << 28
 
 /// Where a thread started: its first cell, and how many code points the run had read.
+/// Threads are copied for every code point, so the cell is packed: the row above 16 bits of
+/// column, `NOWHERE` at the line's end.
 @derive(Copy)
-struct Start { at: Option<(u64, u16)>, pos: u64 }
+struct Start { at: u64, pos: u64 }
+
+const NOWHERE: u64 = std.u64.MAX
+
+@inline
+priv fn Start.new(at: (u64, u16), pos: u64) -> Start { Start { at: at.0 << 16 | at.1.to_u64(), pos } }
+
+priv fn Start.cell(s: Start) -> Option<(u64, u16)> { if s.at == NOWHERE { .None } else { .Some((s.at >> 16, s.at.to_u16())) } }
 
 /// What a run found: a match (possibly empty) and where the next run starts.
 @derive(Copy)
@@ -124,7 +133,7 @@ priv fn Vm.seed(mut vm: Vm, hay: engine.search.Haystack, mut cursor: Cursor, pos
         cursor.advance(hay, unit)
         return .Some((0, unit.at))
     }
-    let start = Start { at: .Some(unit.at), pos }
+    let start = Start.new(unit.at, pos)
     let len = vm.program.prefixes[0].len()
     let last = unit.at
     for _ in 0..len {
@@ -169,9 +178,9 @@ pub fn Vm.run(mut vm: Vm, hay: engine.search.Haystack, mut cursor: Cursor) -> Op
         vm.next.clear()
         if found is .None && boundary {
             if unit is .Some(u) {
-                if vm.program.may_start(u.c) { vm.add(0, Start { at: .Some(u.at), pos }, cx) }
+                if vm.program.may_start(u.c) { vm.add(0, Start.new(u.at, pos), cx) }
             } else {
-                vm.add(0, Start { at: .None, pos }, cx)
+                vm.add(0, Start { at: NOWHERE, pos }, cx)
             }
         }
         vm.budget = vm.budget.saturating_sub(vm.current.dense.len())
@@ -180,7 +189,7 @@ pub fn Vm.run(mut vm: Vm, hay: engine.search.Haystack, mut cursor: Cursor) -> Op
             let (pc, start) = vm.current.dense[i]
             if vm.program.insts[pc.to_u64()] is .Match {
                 if !boundary { continue }
-                found = .Some(Found { start: start.at, end: last, empty: start.pos == pos, resume: cursor.place() })
+                found = .Some(Found { start: start.cell(), end: last, empty: start.pos == pos, resume: cursor.place() })
                 // Lower-priority threads lose to this match.
                 break
             }
