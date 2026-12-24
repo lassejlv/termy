@@ -51,59 +51,52 @@ priv fn LastWritten.char(last: LastWritten, bytes: [u8]) -> NextChar {
 /// input, a character that does not fit, or a full row.
 /// Kept free of calls so its few live values stay in registers. Columns and offsets stay below the
 /// lengths they are checked against, so nothing wraps.
+@inline(always)
 @overflow(wrap)
 priv fn write_run(
-    mut cells: [engine.cell.Cell], limit: u64, bytes: [u8], mut x: u64, mut used: u64,
+    mut cells: [engine.cell.Cell], limit: u64, room: u64, bytes: [u8], mut x: u64, mut used: u64,
     mut last: LastWritten, pen: engine.cell.Cell,
 ) -> Option<NextChar> {
-    let col = x
-    let pos = used
-    let prev = last
+    let r = Run { x, at: used }
     let check: Option<NextChar> = .None
-    let next = next_char(bytes, pos)
-    while next is .Some(c) {
-        let w = c.props.width().to_u64()
-        if col + w > limit { break }
-        if w == 1 {
-            cells[col] = pen.with(c.cp, engine.cell.CellFlags.EMPTY)
-        } else {
-            cells[col] = pen.with(c.cp, engine.cell.CellFlags.WIDE)
-            cells[col + 1] = pen.with(0, engine.cell.CellFlags.WIDE_SPACER)
+    // The first character was already offered to the cluster before it.
+    let offered = true
+    let regional = false
+    loop {
+        let from = r.at
+        let next = write_text(mut cells, room, bytes, mut r, pen)
+        if r.at > from {
+            offered = false
+            regional = false
+            let single = bytes[r.at - 1] < 0x80
+            last = LastWritten { x: r.x - (if single { 1 } else { r.width }), pos: r.at - (if single { 1 } else { r.len }) }
         }
-        prev = LastWritten { x: col, pos }
-        col += w
-        pos += c.len
-        if col == limit { break }
-        next = next_char(bytes, pos)
+        if r.x >= limit { break }
+        if next is .None { next = next_char(bytes, r.at) }
+        let .Some(c) = next else { break }
         // A regional indicator joins only another one; anything else with
         // cluster bits may join or lead a cluster.
-        if next is .Some(n) && n.props.needs_cluster_check() && (!n.props.regional() || c.props.regional()) {
+        if !offered && c.props.needs_cluster_check() && (!c.props.regional() || regional) {
             check = next
             break
         }
+        let w = c.props.width().to_u64()
+        if r.x + w > limit { break }
+        if w == 1 {
+            cells[r.x] = pen.with(c.cp, engine.cell.CellFlags.EMPTY)
+        } else {
+            cells[r.x] = pen.with(c.cp, engine.cell.CellFlags.WIDE)
+            cells[r.x + 1] = pen.with(0, engine.cell.CellFlags.WIDE_SPACER)
+        }
+        last = LastWritten { x: r.x, pos: r.at }
+        r.x += w
+        r.at += c.len
+        offered = false
+        regional = c.props.regional()
     }
-    x = col
-    used = pos
-    last = prev
+    x = r.x
+    used = r.at
     check
-}
-
-/// Writes a memoized cluster into its base cell at `last`, widening it into
-/// the cell at `x` when it grew wide; false when that does not fit or the
-/// cluster would narrow (only `print` handles either).
-priv fn place(
-    mut cells: [engine.cell.Cell], limit: u64, mut x: u64, last: LastWritten, pen: engine.cell.Cell, placed: Placed,
-) -> bool {
-    let base_wide = cells[last.x].flags().contains(engine.cell.CellFlags.WIDE)
-    if base_wide != placed.wide {
-        if base_wide || x >= limit { return false }
-        cells[x] = pen.with(0, engine.cell.CellFlags.WIDE_SPACER)
-        x += 1
-    }
-    let flags = engine.cell.CellFlags.GRAPHEME
-    if placed.wide { flags = flags.union(engine.cell.CellFlags.WIDE) }
-    cells[last.x] = pen.with(placed.id, flags)
-    true
 }
 
 /// The cluster of a batched run is built and describes the last written character.
@@ -259,7 +252,9 @@ priv fn Terminal.print_segment(mut t: Terminal, bytes: [u8], first: u32) -> u64 
     let limit = right + 1 - x0
     let row = t.grid.row_mut(y)
     row.split_wide(x0)
+    let blank = row.len() <= x0
     let cells = row.tail_from(x0)
+    let room = if blank { limit } else { 0 }
     let x: u64 = 0
     let used: u64 = 0
     let last = LastWritten {}
@@ -268,19 +263,30 @@ priv fn Terminal.print_segment(mut t: Terminal, bytes: [u8], first: u32) -> u64 
     // A cluster placed from the memo, and the input offset of its base; none at `~0`.
     let settled = Cluster {}
     let settled_at = std.u64.MAX
+    let cluster = pen.with(0, engine.cell.CellFlags.GRAPHEME)
+    let wide_cluster = cluster.with(0, engine.cell.CellFlags.WIDE)
     loop {
         let candidate: Option<NextChar> = .None
         if state == 0 {
-            candidate = write_run(mut cells, limit, bytes, mut x, mut used, mut last, pen)
+            candidate = write_run(mut cells, limit, room, bytes, mut x, mut used, mut last, pen)
             let .Some(c) = candidate else { break }
-            let memo = t.cluster_memo.find(bytes, last.pos, used + c.len, c.props.arms())
-            if memo is .Some(placed) && place(mut cells, limit, mut x, last, pen, placed) {
-                // The character after it never joins it (that is where
-                // its first run ended it), so the next run starts there.
-                used = last.pos + placed.len.to_u64()
-                settled = placed.cluster.stored_at((x0 + last.x).to_u16(), y)
-                settled_at = last.pos
-                continue
+            if t.cluster_memo.find(bytes, last.pos, used + c.len, c.props.arms()) is .Some(slot) {
+                let wide = t.cluster_memo.slots[slot].placed.wide
+                let widens = wide && last.x + 1 == x
+                // Only `print` handles a wide cluster that does not fit and one that narrows.
+                if (wide || last.x + 1 == x) && (!widens || x < limit) {
+                    cells[last.x] = (if wide { wide_cluster } else { cluster }).with(t.cluster_memo.slots[slot].placed.id, engine.cell.CellFlags.EMPTY)
+                    if widens {
+                        cells[x] = pen.with(0, engine.cell.CellFlags.WIDE_SPACER)
+                        x += 1
+                    }
+                    // The character after it never joins it (that is where
+                    // its first run ended it), so the next run starts there.
+                    used = last.pos + t.cluster_memo.slots[slot].placed.len.to_u64()
+                    settled = t.cluster_memo.slots[slot].placed.cluster
+                    settled_at = last.pos
+                    continue
+                }
             }
         } else {
             // A cluster is open: the next character joins it or ends it.
@@ -338,7 +344,7 @@ priv fn Terminal.print_segment(mut t: Terminal, bytes: [u8], first: u32) -> u64 
     if state & RUN_OPEN != 0 {
         t.cluster = open
     } else if settled_at == last.pos {
-        t.cluster = settled
+        t.cluster = settled.stored_at((x0 + last.x).to_u16(), y)
     } else {
         let base = last.char(bytes)
         t.cluster = Cluster.start((x0 + last.x).to_u16(), y, base.cp, base.props)

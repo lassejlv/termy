@@ -200,6 +200,47 @@ test "split feeds match whole feed" {
     }
 }
 
+/// Runs of every length and script, in every order and offset, against `print` alone.
+test "text in bulk is placed as one character at a time" {
+    let pieces = [
+        "a", "word", "a longer run of plain text", "é", "ÆØÅæøå", "Ελληνικά", "русский", "\u{5d0}\u{5d1}\u{ad}", "中", "日本語のテキスト、",
+        "한국어", "ｆｕｌｌ", "──────", "│", "→ ✓ ✗ …", "😀", "😀😀🚀", "\u{20000}\u{2f800}", "e\u{301}", "\u{301}", "👨\u{200d}👩\u{200d}👧",
+        "🇩🇰", "🇩", "❤\u{fe0f}", "1\u{fe0f}\u{20e3}", "\u{e33}", "\u{200b}", "\u{ffff}",
+    ]
+    let state: u64 = 7
+    for round in 0..120u64 {
+        let text = ""
+        for _ in 0..24u64 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            text.push(pieces[(state >> 33) % pieces.len()])
+            if state >> 60 < 9 { text.push(" ") }
+        }
+        let cols = 40 + (round % 50).to_u16()
+        let whole = engine.tests.common.run(cols, 9, text)
+        let single = engine.tests.common.term(cols, 9)
+        for c in text.chars() { single.print(c) }
+        single.flush_cluster()
+        assert (round, engine.tests.common.grid(whole)) == (round, engine.tests.common.grid(single))
+        assert engine.tests.common.pos(whole) == engine.tests.common.pos(single)
+        // Over text that is there already.
+        whole.feed(b"\x1b[H")
+        whole.feed(text)
+        single.feed(b"\x1b[H")
+        for c in text.chars() { single.print(c) }
+        single.flush_cluster()
+        assert (round, engine.tests.common.grid(whole)) == (round, engine.tests.common.grid(single))
+    }
+}
+
+test "a mark after a known cluster keeps all of its text" {
+    let t = engine.tests.common.term(60, 3)
+    let cluster = "1\u{fe0f}\u{20e3}"
+    for _ in 0..2u64 { t.feed("é$cluster and some text behind it to see its end\r\n") }
+    t.feed("é$cluster\x1b[1m\u{ad}, and enough input behind it for the memo")
+    let row = t.viewport_row(2)
+    assert t.grapheme(row.cell(1)) is .Some(text) && text == "$cluster\u{ad}"
+}
+
 /// Once the scrollback is full and the styles and clusters are known, output allocates nothing.
 test "printing scrolling and styling allocate nothing" {
     let t = engine.tests.common.term(80, 24)

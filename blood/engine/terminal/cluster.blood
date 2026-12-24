@@ -281,11 +281,24 @@ pub fn Terminal.extend_cluster(mut t: Terminal, c: u32, props: engine.width.Prop
         t.cluster.skip(c, props)
         return
     }
+    if !t.cluster.extended() { t.reopen_cluster() }
     t.cluster.append(c, props, mut t.cluster_text)
     if effect == .Wide && !t.cluster.wide() {
         let x = t.cluster.x.to_u64()
         t.widen_cluster(x)
     }
+}
+
+/// A cluster that was placed from the memo gets its text back, so that what joins it now is added
+/// to all of it and not to its base alone.
+@cold
+priv fn Terminal.reopen_cluster(mut t: Terminal) {
+    let cell = t.grid.row(t.cluster.y).cell(t.cluster.x)
+    let .Some(stored) = t.grapheme(cell) else { return }
+    let text = ClusterText {}
+    for c in stored.chars() { text.push(c) }
+    t.cluster_text = text
+    t.cluster.state |= CLUSTER_EXTENDED
 }
 
 /// Stores the cluster printed last into its cell. It stays open, so input

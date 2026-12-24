@@ -119,6 +119,10 @@ pub fn props(cp: u32) -> Props {
     trie(cp)
 }
 
+/// `props` of a code point known to be below U+10000.
+@inline(always)
+pub fn bmp_props(cp: u32) -> Props { Props { bits: BMP[(cp & 0xffff).to_u64()] } }
+
 /// Properties of every BMP code point, expanded from the trie at compile time
 /// so the common case is a single load instead of three dependent ones.
 const BMP: [u8; 0x1_0000] = expand_bmp()

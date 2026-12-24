@@ -1,0 +1,153 @@
+/// The bulk of UTF-8 printing: characters that only take cells of their own, straight from the
+/// input into cells. Text keeps to one script for a while, so each length has a path of its own,
+/// and one that takes several at a time where the next character has the same length. What needs a
+/// closer look (combining marks, emoji sequences, controls, malformed input, the ends of the input
+/// and the row) is left to `write_run`.
+namespace engine.terminal
+
+/// Most cells written at once, and most bytes read ahead.
+const CELLS_AHEAD: u64 = 16
+const BYTES_AHEAD: u64 = 24
+
+/// Where a run is: the next cell and the next byte, and how many of both the last character took
+/// that was not ASCII.
+@derive(Copy)
+struct Run { x: u64, at: u64, width: u64 = 1, len: u64 = 1 }
+
+/// Goes on past `count` characters of `width` cells and `len` bytes, and a space behind them. The
+/// cell behind them may be overwritten.
+@inline(always)
+@overflow(wrap)
+priv fn Run.pass(mut r: Run, mut cells: [engine.cell.Cell], bytes: [u8], pen: engine.cell.Cell, count: u64, width: u64, len: u64) {
+    let x = r.x + count * width
+    let at = r.at + count * len
+    cells[x] = engine.cell.Cell { bits: pen.bits | 0x20 }
+    let space: u64 = if bytes[at] == 0x20 { 1 } else { 0 }
+    r = Run { x: x + space, at: at + space, width, len }
+}
+
+/// Writes characters into cells that hold nothing yet, up to `room`: so what is behind the last
+/// character may be overwritten. Returns the character it stopped at if that was decoded: one that
+/// needs a cluster check.
+@inline(always)
+@overflow(wrap)
+priv fn write_text(mut cells: [engine.cell.Cell], room: u64, bytes: [u8], mut run: Run, pen: engine.cell.Cell) -> Option<NextChar> {
+    if bytes.len() < BYTES_AHEAD || room < CELLS_AHEAD { return .None }
+    let last_at = bytes.len() - BYTES_AHEAD
+    let last_x = room - CELLS_AHEAD
+    let r = run
+    let wide = engine.cell.Cell { bits: pen.bits | 1 << 48 }
+    let spacer = engine.cell.Cell { bits: pen.bits | 2 << 48 }
+    let stop: Option<NextChar> = .None
+    while r.at <= last_at && r.x <= last_x {
+        let four = std.bytes.load_u32_le(bytes, r.at)
+        if four & 0x80 == 0 {
+            let k = write_ascii(mut cells, r.x, bytes, r.at, pen)
+            r.x += k
+            r.at += k
+            if k == 0 { break }
+            continue
+        }
+        let cp: u32 = 0
+        let len: u64 = 3
+        let props = engine.width.Props.ASCII
+        if four & 0xc0e0 == 0x80c0 {
+            if four & 0xe0_0000 == 0xc0_0000 {
+                let k = write_twos(mut cells, r.x, bytes, r.at, pen)
+                if k > 0 {
+                    r.pass(mut cells, bytes, pen, k, 1, 2)
+                    continue
+                }
+            }
+            cp = (four & 0x1f) << 6 | four >> 8 & 0x3f
+            if cp < 0x80 { break }
+            len = 2
+            props = engine.width.bmp_props(cp)
+        } else if four & 0xc0_c0f0 == 0x80_80e0 {
+            if four >> 28 == 0xe {
+                let k = write_threes(mut cells, r.x, bytes, r.at, wide, spacer)
+                if k > 0 {
+                    r.pass(mut cells, bytes, pen, k, 2, 3)
+                    continue
+                }
+            }
+            cp = (four & 0x0f) << 12 | four >> 2 & 0xfc0 | four >> 16 & 0x3f
+            if cp < 0x800 || cp >> 11 == 0x1b { break }
+            props = engine.width.bmp_props(cp)
+        } else if four & 0xc0c0_c0f8 == 0x8080_80f0 {
+            cp = (four & 0x07) << 18 | (four & 0x3f00) << 4 | four >> 10 & 0xfc0 | four >> 24 & 0x3f
+            if cp < 0x1_0000 || cp >= 0x11_0000 { break }
+            len = 4
+            props = engine.width.props(cp)
+        } else { break }
+        if props.needs_cluster_check() {
+            stop = .Some(NextChar { cp, len, props })
+            break
+        }
+        let width = props.width().to_u64()
+        cells[r.x] = engine.cell.Cell { bits: pen.bits | cp.to_u64() | (width & 2) << 47 }
+        cells[r.x + 1] = spacer
+        r.pass(mut cells, bytes, pen, 1, width, len)
+    }
+    run = r
+    stop
+}
+
+/// The printable ASCII among the next 16 bytes, up to the first other one; its length.
+@inline(always)
+@overflow(wrap)
+priv fn write_ascii(mut cells: [engine.cell.Cell], x: u64, bytes: [u8], at: u64, pen: engine.cell.Cell) -> u64 {
+    let v = std.simd.u8x16.load(bytes, at)
+    let text = std.simd.boolx16.bitmask((v >= std.simd.u8x16.splat(0x20)) & (v <= std.simd.u8x16.splat(0x7e)))
+    let from = v.to_array()
+    assert x < cells.len() && cells.len() - x >= CELLS_AHEAD
+    for i in 0..16u64 { cells[x + i] = engine.cell.Cell { bits: pen.bits | from[i].to_u64() } }
+    (~text).trailing_zeros().to_u64()
+}
+
+/// The two-byte characters from `at` on, eight at most, that are one cell wide and join nothing:
+/// Latin, Greek, Cyrillic, Hebrew and Arabic letters.
+@inline(always)
+@overflow(wrap)
+priv fn write_twos(mut cells: [engine.cell.Cell], x: u64, bytes: [u8], at: u64, pen: engine.cell.Cell) -> u64 {
+    let v = std.simd.i16x8.load(bytes, at)
+    let cp = (v & std.simd.i16x8.splat(0x1f)) << std.simd.i16x8.splat(6) | v >> std.simd.i16x8.splat(8) & std.simd.i16x8.splat(0x3f)
+    let plain = (cp >= std.simd.i16x8.splat(0xae)) & (cp <= std.simd.i16x8.splat(0x2ff))
+        | (cp >= std.simd.i16x8.splat(0x370)) & (cp <= std.simd.i16x8.splat(0x482))
+        | (cp >= std.simd.i16x8.splat(0x48a)) & (cp <= std.simd.i16x8.splat(0x590))
+        | (cp >= std.simd.i16x8.splat(0x5c8)) & (cp <= std.simd.i16x8.splat(0x5ff))
+        | (cp >= std.simd.i16x8.splat(0x61d)) & (cp <= std.simd.i16x8.splat(0x64a))
+    let good = plain & (v & std.simd.i16x8.splat(-0x3f20) == std.simd.i16x8.splat(-0x7f40))
+    let from = cp.to_array()
+    assert x < cells.len() && cells.len() - x >= CELLS_AHEAD
+    for i in 0..8u64 { cells[x + i] = engine.cell.Cell { bits: pen.bits | from[i].to_u64() } }
+    (~std.simd.boolx8.bitmask(good) | 0x100).trailing_zeros().to_u64()
+}
+
+/// The three-byte characters from `at` on, four at most, that are two cells wide and join nothing.
+/// A surrogate and a sequence longer than it has to be are not wide.
+@inline(always)
+@overflow(wrap)
+priv fn write_threes(
+    mut cells: [engine.cell.Cell], x: u64, bytes: [u8], at: u64, wide: engine.cell.Cell, spacer: engine.cell.Cell,
+) -> u64 {
+    assert at < bytes.len() && bytes.len() - at >= BYTES_AHEAD
+    let v = std.simd.u32x4.from_array([
+        std.bytes.load_u32_le(bytes, at), std.bytes.load_u32_le(bytes, at + 3),
+        std.bytes.load_u32_le(bytes, at + 6), std.bytes.load_u32_le(bytes, at + 9),
+    ])
+    let cp = (v & std.simd.u32x4.splat(0x0f)) << std.simd.u32x4.splat(12) | v >> std.simd.u32x4.splat(2) & std.simd.u32x4.splat(0xfc0)
+        | v >> std.simd.u32x4.splat(16) & std.simd.u32x4.splat(0x3f)
+    let well = std.simd.boolx4.bitmask(v & std.simd.u32x4.splat(0xc0_c0f0) == std.simd.u32x4.splat(0x80_80e0))
+    let from = cp.to_array()
+    let odd: u32 = 0
+    assert x < cells.len() && cells.len() - x >= CELLS_AHEAD
+    for i in 0..4u64 {
+        let c = from[i]
+        odd |= (engine.width.bmp_props(c).bits.to_u32() ^ 2) << (8 * i.to_u32())
+        cells[x + 2 * i] = engine.cell.Cell { bits: wide.bits | c.to_u64() }
+        cells[x + 2 * i + 1] = spacer
+    }
+    let k = (odd.to_u64() & 0xc3c3_c3c3 | 1 << 32).trailing_zeros() / 8
+    std.num.min(k, (~well).trailing_zeros().to_u64())
+}

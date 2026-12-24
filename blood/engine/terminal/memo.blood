@@ -7,18 +7,15 @@
 /// *armed*: follows a ZWJ, then only characters with join bits. A character
 /// outside the extent cannot join (only a ZWJ lets one without join bits in),
 /// so the join rules end the cluster inside it, and the result is a function
-/// of the extent's bytes alone. Grapheme ids are cleared with the memo when
-/// ids are collected.
+/// of the extent's bytes alone. Input with the bytes of a known extent has the
+/// same extent if the character behind them needs no cluster check: no extent
+/// ends armed. Grapheme ids are cleared with the memo when ids are collected.
 namespace engine.terminal
 
 /// Longest extent memoized, in bytes.
 const MEMO_KEY_BYTES: u64 = 32
-
-/// `==` in one test: the derived one is a call that compares word by word.
-@inline(always)
-priv fn ClusterKey.same(k: ClusterKey, other: ClusterKey) -> bool {
-    k.a ^ other.a | k.b ^ other.b | k.c ^ other.c | k.d ^ other.d == 0
-}
+/// Bytes that must follow the start of a cluster: the longest extent and a character.
+const MEMO_READ: u64 = 36
 
 /// How a memoized cluster is placed.
 @derive(Copy)
@@ -33,83 +30,78 @@ pub struct Placed {
     cluster: Cluster = Cluster {},
 }
 
+/// The first `extent` bytes of `key` count. An empty slot has a zero byte there, which no cluster
+/// starts with.
 @derive(Copy)
-pub struct MemoSlot { key: ClusterKey = ClusterKey {}, placed: Placed = Placed {} }
+pub struct MemoSlot { key: [u8; 32] = [0; 32], extent: u8 = 1, placed: Placed = Placed {} }
 
-/// 32 sets of two entries, most recently used first.
+/// 32 sets of two entries, the newest first.
 @derive(Copy)
 pub struct ClusterMemo { slots: [MemoSlot; 64] = [MemoSlot {}; 64] }
 
-/// Where the cluster whose base character starts at `start` is memoized, if it is. The
-/// caller has already decoded the extent up to `from`; `armed` when the
-/// character there is armed.
-@inline
-pub fn ClusterMemo.find(mut m: ClusterMemo, bytes: [u8], start: u64, from: u64, armed: bool) -> Option<Placed> {
-    let .Some(key) = memo_key(bytes, start, from, armed) else { return .None }
-    let at = key.set() * 2
-    if m.slots[at].key.same(key) { return .Some(m.slots[at].placed) }
-    if m.slots[at + 1].key.same(key) {
-        let hit = m.slots[at + 1]
-        m.slots[at + 1] = m.slots[at]
-        m.slots[at] = hit
-        return .Some(hit.placed)
+/// The first slot of the set for the cluster at `start`, by the bytes up to `known`: its base and
+/// the character after it. A ZWJ there (`armed`) says little, so an emoji behind it counts too.
+@inline(always)
+@overflow(wrap)
+priv fn memo_set(bytes: [u8], start: u64, known: u64, armed: bool) -> u64 {
+    let word = std.bytes.load_u64_le(bytes, start) << (64 - 8 * (known - start))
+    if armed && bytes[known] >= 0xf0 { word ^= std.bytes.load_u32_le(bytes, known).to_u64() }
+    (word * 0x9e37_79b9_7f4a_7c15 >> 59) * 2
+}
+
+/// Where the cluster whose base character starts at `start` is memoized; `.None` if it is not. The
+/// caller has decoded the character after the base, which ends at `known`; `armed` when that is a
+/// ZWJ.
+@inline(always)
+@overflow(wrap)
+pub fn ClusterMemo.find(m: ClusterMemo, bytes: [u8], start: u64, known: u64, armed: bool) -> Option<u64> {
+    if bytes.len() < MEMO_READ || start > bytes.len() - MEMO_READ { return .None }
+    let input = std.simd.u8x32.load(bytes, start)
+    let at = memo_set(bytes, start, known, armed)
+    if !m.slots[at].starts(input) {
+        at += 1
+        if !m.slots[at].starts(input) { return .None }
     }
-    .None
+    let end = start + m.slots[at].extent.to_u64()
+    if bytes[end] >= 0x80 {
+        let .Some(next) = next_char(bytes, end) else { return .None }
+        if next.props.needs_cluster_check() { return .None }
+    }
+    .Some(at)
+}
+
+@inline(always)
+priv fn MemoSlot.starts(s: MemoSlot, input: simd<u8, 32>) -> bool {
+    let same = std.simd.boolx32.bitmask(std.simd.u8x32.load(s.key, 0) == input).to_u64()
+    ~same & (1u64 << s.extent) - 1 == 0
 }
 
 /// Records the cluster whose base character starts at `start`.
 pub fn ClusterMemo.put(mut m: ClusterMemo, bytes: [u8], start: u64, placed: Placed) {
+    if bytes.len() < MEMO_READ || start > bytes.len() - MEMO_READ { return }
     let .Some(first) = next_char(bytes, start) else { return }
-    let .Some(key) = memo_key(bytes, start, start + first.len, first.props.arms()) else { return }
-    let at = key.set() * 2
+    let .Some(second) = next_char(bytes, start + first.len) else { return }
+    let .Some(end) = extent_end(bytes, start) else { return }
+    let slot = MemoSlot { extent: (end - start).to_u8(), placed }
+    for i in 0..end - start { slot.key[i] = bytes[start + i] }
+    let at = memo_set(bytes, start, start + first.len + second.len, second.props.arms())
     m.slots[at + 1] = m.slots[at]
-    m.slots[at] = MemoSlot { key, placed }
+    m.slots[at] = slot
 }
 
-/// The extent starting at `start` as a key: its bytes, zero padded. It is
-/// known up to `from` (`armed` when the character there is armed). `.None`
-/// when it is longer than `MEMO_KEY_BYTES` or runs to the end of
-/// `bytes` (later input could still join it).
-@inline(always)
-priv fn memo_key(bytes: [u8], start: u64, from: u64, armed: bool) -> Option<ClusterKey> {
-    let armed = armed
-    let end = from
+/// The end of the extent starting at `start`. `.None` when it is longer than `MEMO_KEY_BYTES` or
+/// runs to the end of `bytes` (later input could still join it).
+priv fn extent_end(bytes: [u8], start: u64) -> Option<u64> {
+    let armed = false
+    let end = start
     loop {
         if end - start > MEMO_KEY_BYTES { return .None }
         let .Some(next) = next_char(bytes, end) else {
             // A control ends the cluster; a cut-off sequence may still complete.
-            if end < bytes.len() && bytes[end] < 0x80 { break }
-            return .None
+            return if end < bytes.len() && bytes[end] < 0x80 { .Some(end) } else { .None }
         }
-        if !(next.props.needs_cluster_check() || armed) { break }
+        if end > start && !(next.props.needs_cluster_check() || armed) { return .Some(end) }
         armed = next.props.arms() || armed && next.props.joins()
         end += next.len
     }
-    let n = end - start
-    if start + MEMO_KEY_BYTES <= bytes.len() {
-        return .Some(ClusterKey {
-            a: masked_word(std.bytes.load_u64_le(bytes, start), n, 0),
-            b: masked_word(std.bytes.load_u64_le(bytes, start + 8), n, 8),
-            c: masked_word(std.bytes.load_u64_le(bytes, start + 16), n, 16),
-            d: masked_word(std.bytes.load_u64_le(bytes, start + 24), n, 24),
-        })
-    }
-    .Some(ClusterKey {
-        a: tail_word(bytes, start, end),
-        b: tail_word(bytes, start + 8, end),
-        c: tail_word(bytes, start + 16, end),
-        d: tail_word(bytes, start + 24, end),
-    })
-}
-
-/// A word straight from the input, masked past the extent of `n` bytes.
-@inline(always)
-priv fn masked_word(word: u64, n: u64, at: u64) -> u64 {
-    if n <= at { 0 } else if n - at < 8 { word & ((1u64 << (8 * (n - at))) - 1) } else { word }
-}
-
-priv fn tail_word(bytes: [u8], from: u64, end: u64) -> u64 {
-    let word: u64 = 0
-    for i in 0..8u64 { if from + i < end { word |= bytes[from + i].to_u64() << (8 * i) } }
-    word
 }
