@@ -16,41 +16,74 @@ pub enum InflateError {
     Checksum,
 }
 
+/// Bytes past the output that a copy may write to, in every buffer decoded into.
+const SLACK: u64 = 32
+
 /// Decompresses a zlib stream into at most `limit` bytes.
-pub fn zlib(data: [u8], limit: u64) -> Vec<u8> fails { InflateError } {
+pub fn zlib(data: [u8], limit: u64) -> Vec<u8> fails { InflateError } { zlib_after(data, 0, limit)? }
+
+/// Decompresses like [`zlib`] behind `lead` zero bytes, for a caller that works in the same buffer
+/// afterwards.
+pub fn zlib_after(data: [u8], lead: u64, limit: u64) -> Vec<u8> fails { InflateError } {
     if data.len() < 2 { fail .Truncated }
     let cmf = data[0]
     let flg = data[1]
     let header = std.bytes.load_u16_be(data, 0)
     if cmf & 0x0f != 8 || cmf >> 4 > 7 || header % 31 != 0 || flg & 0x20 != 0 { fail .Invalid }
     let bits = BitReader { data: data[2..] }
-    let room = std.num.min(std.num.min(limit, data.len().saturating_mul(4)), 1 << 24)
-    let out: Vec<u8> = Vec.with_capacity(room)
-    run(mut bits, mut out, limit)?
+    // No stream expands more than 1032 times. Untouched pages of a large buffer cost nothing, but
+    // one far larger than the data suggests waits until there is output for it.
+    let most = std.num.min(limit, data.len().saturating_mul(1032))
+    if most > 64 << 20 { most = std.num.min(most, std.num.max(data.len().saturating_mul(4), 64 << 20)) }
+    let out = Output { bytes: Vec.filled(lead + most + SLACK, 0), at: lead, from: lead, end: lead + most, limit: lead.saturating_add(limit) }
+    run(mut bits, mut out)?
     let end = 2 + bits.byte_pos()
     if end + 4 > data.len() { fail .Truncated }
-    if adler32(out) != std.bytes.load_u32_be(data, end) { fail .Checksum }
-    out
+    let Output { bytes, at, .. } = move out
+    bytes.truncate(at)
+    if std.compress.deflate.adler32(bytes.view_of()[lead..]) != std.bytes.load_u32_be(data, end) { fail .Checksum }
+    bytes
 }
 
-priv fn adler32(data: [u8]) -> u32 {
-    let a: u32 = 1
-    let b: u32 = 0
-    let at: u64 = 0
-    while at < data.len() {
-        let end = std.num.min(at + 5552, data.len())
-        for byte in data[at..end] {
-            a += byte.to_u32()
-            b += a
-        }
-        a %= 65521
-        b %= 65521
-        at = end
+/// What is decoded so far: `bytes[from..at]`, with room up to `end` and leave to grow to `limit`.
+struct Output { bytes: Vec<u8>, at: u64, from: u64, end: u64, limit: u64 }
+
+/// Makes room for `n` more bytes.
+@inline
+priv fn Output.reserve(mut o: Output, n: u64) fails { InflateError } {
+    if o.at + n > o.limit { fail .TooLarge }
+    if o.at + n > o.end { o.grow(n) }
+}
+
+@cold
+priv fn Output.grow(mut o: Output, n: u64) {
+    let end = std.num.min(o.limit, std.num.max((o.end - o.from).saturating_mul(2).saturating_add(o.from), o.at + n))
+    let bytes: Vec<u8> = Vec.filled(end + SLACK, 0)
+    bytes.copy_from_slice(0, o.bytes, 0, o.at)
+    o.bytes = move bytes
+    o.end = end
+}
+
+/// Copies `len` bytes from `distance` back to `at`, 16 at a time: up to 15 bytes past them are
+/// written too.
+@inline(always)
+@overflow(wrap)
+priv fn copy_back(mut out: [u8], at: u64, distance: u64, len: u64) {
+    let from = at - distance
+    let k: u64 = 0
+    if distance < 16 {
+        // The pattern by bytes until it is 16 long, then from a whole number of patterns back.
+        while k < 16 { out[at + k] = out[from + k]; k += 1 }
+        from = at - (15 / distance + 1) * distance
     }
-    b << 16 | a
+    while k < len {
+        std.simd.u8x16.store(std.simd.u8x16.load(out, from + k), mut out, at + k)
+        k += 16
+    }
 }
 
 /// Least-significant-bit-first reader; past the end it reads zeros and remembers the overrun.
+/// Above `count` the buffer may hold more bits of the input already.
 struct BitReader { data: [u8], pos: u64 = 0, buf: u64 = 0, count: u32 = 0 }
 
 priv fn BitReader.refill(mut r: BitReader) {
@@ -96,27 +129,74 @@ priv fn BitReader.align(mut r: BitReader) {
     r.count = 0
 }
 
-const FAST_BITS: u32 = 10
-const MAX_SYMBOLS: u64 = 288
+const LITERAL_BITS: u32 = 11
+const DISTANCE_BITS: u32 = 9
+const CODE_LENGTH_BITS: u32 = 7
 
-/// A canonical Huffman code (stb_image's layout): a direct table for codes up to `FAST_BITS`
-/// long, and first-code/max-code tables for the rest.
-struct Huffman {
-    /// `length << 9 | symbol` for every bit-reversed prefix of a short code; 0 for none.
-    fast: [u16; 1024],
-    first_code: [u16; 16],
-    /// One past the last code of each length, shifted to 16 bits; 0x10000 sentinel at 16.
-    max_code: [u32; 17],
-    first_symbol: [u16; 16],
-    size: [u8; 288],
-    value: [u16; 288],
+// What a code stands for, as a table holds it: the bits it takes with its extra bits in bits 0-4,
+// without them in bits 8-11, and the literal, the base of the length or of the distance from bit 16
+// on.
+/// A literal byte.
+const LITERAL: u32 = 0x40
+/// Not a value: the end of the block, a longer code than the table takes, or no code at all.
+const SPECIAL: u32 = 0x80
+const END: u32 = 0x1000
+const LONG: u32 = 0x2000
+
+/// The entries of the literal and length symbols, before the length of their code is added.
+const LITERALS: [u32; 288] = literals()
+const DISTANCES: [u32; 32] = distances()
+
+priv fn literals() -> [u32; 288] {
+    let t: [u32; 288] = [SPECIAL; 288]
+    for i in 0..256u64 { t[i] = i.to_u32() << 16 | LITERAL }
+    t[256] = SPECIAL | END
+    for i in 0..LENGTH_BASE.len() { t[257 + i] = LENGTH_BASE[i].to_u32() << 16 | LENGTH_EXTRA[i].to_u32() }
+    t
 }
 
-priv fn Huffman.new(lengths: [u8]) -> Huffman fails { InflateError } {
-    let h = Huffman {
-        fast: [0; 1024], first_code: [0; 16], max_code: [0; 17], first_symbol: [0; 16],
-        size: [0; 288], value: [0; 288],
-    }
+priv fn distances() -> [u32; 32] {
+    let t: [u32; 32] = [SPECIAL; 32]
+    for i in 0..DIST_BASE.len() { t[i] = DIST_BASE[i].to_u32() << 16 | DIST_EXTRA[i].to_u32() }
+    t
+}
+
+/// A canonical Huffman code (stb_image's layout): the first code and one past the last code of each
+/// length, for the codes longer than a table takes.
+struct Lengths {
+    first_code: [u16; 16] = [0; 16],
+    /// Shifted to 16 bits; 0x10000 sentinel at 16.
+    max_code: [u32; 17] = [0; 17],
+    first_symbol: [u16; 16] = [0; 16],
+    size: [u8; 288] = [0; 288],
+    /// The entry of each code, in order.
+    entry: [u32; 288] = [0; 288],
+}
+
+/// The codes of a block: a table over the next bits for each, and the longer ones.
+struct Codes {
+    literal: [u32; 2048] = [0; 2048],
+    distance: [u32; 512] = [0; 512],
+    literals: Lengths = Lengths {},
+    distances: Lengths = Lengths {},
+}
+
+/// The codes of a block that brings none.
+const FIXED: Codes = fixed()
+
+priv fn fixed() -> Codes {
+    let c = Codes {}
+    let lengths: [u8; 288] = [8; 288]
+    for i in 144..256u64 { lengths[i] = 9 }
+    for i in 256..280u64 { lengths[i] = 7 }
+    let _ = c.literals.fill(lengths, LITERALS, mut c.literal, LITERAL_BITS)
+    let _ = c.distances.fill([5u8; 32], DISTANCES, mut c.distance, DISTANCE_BITS)
+    c
+}
+
+/// Takes the code with these `lengths` for symbols that `entries` describes, and fills `table`,
+/// which covers `bits` bits. False when more codes are asked for than there are.
+priv fn Lengths.fill(mut h: Lengths, lengths: [u8], entries: [u32], mut table: [u32], bits: u32) -> bool {
     let counts: [u32; 17] = [0; 17]
     for len in lengths { counts[len.to_u64()] += 1 }
     counts[0] = 0
@@ -125,57 +205,64 @@ priv fn Huffman.new(lengths: [u8]) -> Huffman fails { InflateError } {
     let k: u32 = 0
     for len in 1..16u32 {
         let i = len.to_u64()
-        if counts[i] > 1u32 << len { fail .Invalid }
+        if counts[i] > 1u32 << len { return false }
         next_code[i] = code
         h.first_code[i] = code.to_u16()
         h.first_symbol[i] = k.to_u16()
         code += counts[i]
-        if counts[i] != 0 && code > 1u32 << len { fail .Invalid }
+        if counts[i] != 0 && code > 1u32 << len { return false }
         h.max_code[i] = code << (16 - len)
         code <<= 1
         k += counts[i]
     }
     h.max_code[16] = 0x10000
+    for i in 0..h.size.len() { h.size[i] = 0 }
+    for i in 0..table.len() { table[i] = SPECIAL | LONG }
     for symbol in 0..lengths.len() {
-        let bits = lengths[symbol].to_u32()
-        if bits == 0 { continue }
-        let len = bits.to_u64()
-        let c = (next_code[len] - h.first_code[len].to_u32() + h.first_symbol[len].to_u32()).to_u64()
-        h.size[c] = bits.to_u8()
-        h.value[c] = symbol.to_u16()
-        if bits <= FAST_BITS {
-            let j = reverse(next_code[len], bits).to_u64()
-            while j < 1u64 << FAST_BITS {
-                h.fast[j] = (len << 9 | symbol).to_u16()
-                j += 1u64 << bits
+        let len = lengths[symbol].to_u32()
+        if len == 0 { continue }
+        let i = len.to_u64()
+        let c = (next_code[i] - h.first_code[i].to_u32() + h.first_symbol[i].to_u32()).to_u64()
+        let entry = entries[symbol] + (len | len << 8)
+        h.size[c] = len.to_u8()
+        h.entry[c] = entry
+        if len <= bits {
+            let j = reverse(next_code[i], len).to_u64()
+            while j < table.len() {
+                table[j] = entry
+                j += 1u64 << len
             }
         }
-        next_code[len] += 1
+        next_code[i] += 1
     }
-    h
+    true
 }
 
-@inline
-priv fn Huffman.decode(h: Huffman, mut bits: BitReader) -> u16 fails { InflateError } {
-    let peek = bits.peek(16)
-    let fast = h.fast[(peek & 1023).to_u64()]
-    if fast != 0 {
-        bits.consume((fast >> 9).to_u32())
-        return fast & 511
-    }
-    h.decode_long(mut bits, peek)?
-}
-
-priv fn Huffman.decode_long(h: Huffman, mut bits: BitReader, peek: u32) -> u16 fails { InflateError } {
-    let k = reverse(peek, 16)
-    let len: u32 = FAST_BITS + 1
+/// The entry of a code longer than `bits`, given the next 16 bits, or `SPECIAL` for no code.
+priv fn Lengths.long(h: Lengths, next: u32, bits: u32) -> u32 {
+    let k = reverse(next, 16)
+    let len = bits + 1
     while k >= h.max_code[len.to_u64()] { len += 1 }
-    if len >= 16 { fail .Invalid }
+    if len >= 16 { return SPECIAL }
     let i = len.to_u64()
     let index = ((k >> (16 - len)).to_u64() + h.first_symbol[i].to_u64()).wrapping_sub(h.first_code[i].to_u64())
-    if index >= MAX_SYMBOLS || h.size[index].to_u32() != len { fail .Invalid }
-    bits.consume(len)
-    h.value[index]
+    if index >= h.size.len() || h.size[index].to_u32() != len { return SPECIAL }
+    h.entry[index]
+}
+
+/// The entry of the next code; its bits are not consumed.
+@inline
+priv fn Lengths.next(h: Lengths, mut r: BitReader, table: [u32], bits: u32) -> u32 {
+    let next = r.peek(16)
+    let entry = table[(next & ((1u32 << bits) - 1)).to_u64()]
+    if entry & LONG != 0 { h.long(next, bits) } else { entry }
+}
+
+/// The length or distance `entry` stands for, with its extra bits.
+@inline
+priv fn BitReader.value(mut r: BitReader, entry: u32) -> u64 {
+    r.consume(entry >> 8 & 15)
+    (entry >> 16).to_u64() + r.bits((entry & 31) - (entry >> 8 & 15)).to_u64()
 }
 
 priv fn reverse(v: u32, n: u32) -> u32 { v.reverse_bits() >> (32 - n) }
@@ -200,23 +287,16 @@ const CODE_LENGTH_ORDER: [u64; 19] = [
 ]
 
 /// `Inflater` in Rust: its three fields are the arguments of the functions below.
-priv fn run(mut bits: BitReader, mut out: Vec<u8>, limit: u64) fails { InflateError } {
+priv fn run(mut bits: BitReader, mut out: Output) fails { InflateError } {
+    let codes = Codes {}
     loop {
         let last = bits.bits(1) == 1
         match bits.bits(2) {
-            0 => stored(mut bits, mut out, limit)?,
-            1 => {
-                let lengths: [u8; 320] = [0; 320]
-                for i in 0..320u64 {
-                    lengths[i] = if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else if i < 288 { 8 } else { 5 }
-                }
-                let lit = Huffman.new(lengths[..288])?
-                let dist = Huffman.new(lengths[288..])?
-                block(mut bits, mut out, limit, lit, dist)?
-            }
+            0 => stored(mut bits, mut out)?,
+            1 => block(mut bits, mut out, FIXED)?,
             2 => {
-                let codes = dynamic_codes(mut bits)?
-                block(mut bits, mut out, limit, codes.0, codes.1)?
+                dynamic_codes(mut bits, mut codes)?
+                block(mut bits, mut out, codes)?
             }
             _ => fail .Invalid,
         }
@@ -225,7 +305,7 @@ priv fn run(mut bits: BitReader, mut out: Vec<u8>, limit: u64) fails { InflateEr
     }
 }
 
-priv fn stored(mut bits: BitReader, mut out: Vec<u8>, limit: u64) fails { InflateError } {
+priv fn stored(mut bits: BitReader, mut out: Output) fails { InflateError } {
     bits.align()
     let pos = bits.pos
     if pos + 4 > bits.data.len() { fail .Truncated }
@@ -233,24 +313,31 @@ priv fn stored(mut bits: BitReader, mut out: Vec<u8>, limit: u64) fails { Inflat
     if len != ~std.bytes.load_u16_le(bits.data, pos + 2) { fail .Invalid }
     let end = pos + 4 + len.to_u64()
     if end > bits.data.len() { fail .Truncated }
-    reserve(out, limit, len.to_u64())?
-    out.push_bytes(bits.data[pos + 4..end])
+    out.reserve(len.to_u64())?
+    out.bytes.copy_from_slice(out.at, bits.data, pos + 4, len.to_u64())
+    out.at += len.to_u64()
     bits.pos = end
 }
 
-priv fn dynamic_codes(mut bits: BitReader) -> (Huffman, Huffman) fails { InflateError } {
+priv fn dynamic_codes(mut bits: BitReader, mut codes: Codes) fails { InflateError } {
     let hlit = bits.bits(5).to_u64() + 257
     let hdist = bits.bits(5).to_u64() + 1
     let hclen = bits.bits(4).to_u64() + 4
     if hlit > 286 || hdist > 30 { fail .Invalid }
     let code_lengths: [u8; 19] = [0; 19]
     for i in CODE_LENGTH_ORDER[..hclen] { code_lengths[i] = bits.bits(3).to_u8() }
-    let code = Huffman.new(code_lengths)?
+    let symbols: [u32; 19] = [0; 19]
+    for i in 0..19u64 { symbols[i] = i.to_u32() << 16 }
+    let table: [u32; 128] = [0; 128]
+    let code = Lengths {}
+    if !code.fill(code_lengths, symbols, mut table, CODE_LENGTH_BITS) { fail .Invalid }
     let lengths: [u8; 316] = [0; 316]
     let total = hlit + hdist
     let n: u64 = 0
     while n < total {
-        let symbol = code.decode(mut bits)?
+        let entry = code.next(mut bits, table, CODE_LENGTH_BITS)
+        if entry & SPECIAL != 0 { fail .Invalid }
+        let symbol = bits.value(entry)
         let value: u8 = 0
         let repeat: u64 = 1
         if symbol <= 15 {
@@ -261,10 +348,8 @@ priv fn dynamic_codes(mut bits: BitReader) -> (Huffman, Huffman) fails { Inflate
             repeat = 3 + bits.bits(2).to_u64()
         } else if symbol == 17 {
             repeat = 3 + bits.bits(3).to_u64()
-        } else if symbol == 18 {
-            repeat = 11 + bits.bits(7).to_u64()
         } else {
-            fail .Invalid
+            repeat = 11 + bits.bits(7).to_u64()
         }
         if n + repeat > total { fail .Invalid }
         for i in n..n + repeat { lengths[i] = value }
@@ -272,38 +357,112 @@ priv fn dynamic_codes(mut bits: BitReader) -> (Huffman, Huffman) fails { Inflate
         if bits.overran() { fail .Truncated }
     }
     if lengths[256] == 0 { fail .Invalid }
-    (Huffman.new(lengths[..hlit])?, Huffman.new(lengths[hlit..total])?)
+    if !codes.literals.fill(lengths[..hlit], LITERALS, mut codes.literal, LITERAL_BITS) { fail .Invalid }
+    if !codes.distances.fill(lengths[hlit..total], DISTANCES, mut codes.distance, DISTANCE_BITS) { fail .Invalid }
 }
 
-priv fn block(mut bits: BitReader, mut out: Vec<u8>, limit: u64, lit: Huffman, dist: Huffman) fails { InflateError } {
+/// Decodes a block. Symbols that end it, that are not right, or that lie close to the end of the
+/// input or the output are taken one by one here, with every check in order; `rush` takes the rest.
+priv fn block(mut bits: BitReader, mut out: Output, codes: Codes) fails { InflateError } {
     loop {
+        rush(mut bits, mut out, codes)
         if bits.overran() { fail .Truncated }
-        let symbol = lit.decode(mut bits)?.to_u64()
-        if symbol < 256 {
-            if out.len() >= limit { fail .TooLarge }
-            out.push(symbol.to_u8())
+        let entry = codes.literals.next(mut bits, codes.literal, LITERAL_BITS)
+        if entry & LITERAL != 0 {
+            bits.consume(entry & 31)
+            out.reserve(1)?
+            out.bytes[out.at] = (entry >> 16).to_u8()
+            out.at += 1
             continue
         }
-        if symbol == 256 { return }
-        let i = symbol - 257
-        if i >= LENGTH_BASE.len() { fail .Invalid }
-        let len = LENGTH_BASE[i].to_u64() + bits.bits(LENGTH_EXTRA[i].to_u32()).to_u64()
-        let d = dist.decode(mut bits)?.to_u64()
-        if d >= DIST_BASE.len() { fail .Invalid }
-        let distance = DIST_BASE[d].to_u64() + bits.bits(DIST_EXTRA[d].to_u32()).to_u64()
-        if distance > out.len() { fail .Invalid }
-        reserve(out, limit, len)?
-        let at = out.len()
-        let start = at - distance
-        out.resize_u8(at + len, 0)
-        if distance >= len {
-            out.copy_within(at, start, len)
-        } else {
-            for k in 0..len { out[at + k] = out[start + k] }
+        if entry & END != 0 {
+            bits.consume(entry & 31)
+            return
         }
+        if entry & SPECIAL != 0 { fail .Invalid }
+        let len = bits.value(entry)
+        let far = codes.distances.next(mut bits, codes.distance, DISTANCE_BITS)
+        if far & SPECIAL != 0 { fail .Invalid }
+        let distance = bits.value(far)
+        if distance > out.at - out.from { fail .Invalid }
+        out.reserve(len)?
+        copy_back(mut out.bytes, out.at, distance, len)
+        out.at += len
     }
 }
 
-priv fn reserve(out: Vec<u8>, limit: u64, n: u64) fails { InflateError } {
-    if out.len() + n > limit { fail .TooLarge }
+/// Decodes symbols while a whole word of input and room for the longest match are left, and stops
+/// before anything else than a literal or a match that is right.
+@overflow(wrap)
+priv fn rush(mut bits: BitReader, mut out: Output, codes: Codes) {
+    let data = bits.data
+    if data.len() < 8 || out.end < out.at + 258 { return }
+    let last = data.len() - 8
+    let room = out.end - 258
+    let bytes = out.bytes.view_of_mut()
+    let from = out.from
+    let at = out.at
+    let pos = bits.pos
+    let buf = bits.buf
+    let count = bits.count
+    while pos <= last && at <= room {
+        // At least 56 bits: four literals the table holds, or a length and a distance.
+        buf |= std.bytes.load_u64_le(data, pos) << count
+        pos += (63 - count >> 3).to_u64()
+        count |= 56
+        let entry = codes.literal[buf & 2047]
+        if entry & LITERAL != 0 {
+            bytes[at] = (entry >> 16).to_u8()
+            at += 1
+            buf >>= entry & 31
+            count -= entry & 31
+            entry = codes.literal[buf & 2047]
+            if entry & LITERAL != 0 {
+                bytes[at] = (entry >> 16).to_u8()
+                at += 1
+                buf >>= entry & 31
+                count -= entry & 31
+                entry = codes.literal[buf & 2047]
+                if entry & LITERAL != 0 {
+                    bytes[at] = (entry >> 16).to_u8()
+                    at += 1
+                    buf >>= entry & 31
+                    count -= entry & 31
+                    continue
+                }
+            }
+            if pos > last { break }
+            buf |= std.bytes.load_u64_le(data, pos) << count
+            pos += (63 - count >> 3).to_u64()
+            count |= 56
+        }
+        if entry & SPECIAL != 0 {
+            if entry & LONG != 0 { entry = codes.literals.long(buf.to_u32() & 0xffff, LITERAL_BITS) }
+            if entry & SPECIAL != 0 { break }
+            if entry & LITERAL != 0 {
+                bytes[at] = (entry >> 16).to_u8()
+                at += 1
+                buf >>= entry & 31
+                count -= entry & 31
+                continue
+            }
+        }
+        let rest = buf >> (entry & 31)
+        let len = (entry >> 16).to_u64() + ((buf & ((1u64 << (entry & 31)) - 1)) >> (entry >> 8 & 15))
+        let far = codes.distance[rest & 511]
+        if far & SPECIAL != 0 {
+            if far & LONG != 0 { far = codes.distances.long(rest.to_u32() & 0xffff, DISTANCE_BITS) }
+            if far & SPECIAL != 0 { break }
+        }
+        let distance = (far >> 16).to_u64() + ((rest & ((1u64 << (far & 31)) - 1)) >> (far >> 8 & 15))
+        if distance > at - from { break }
+        buf = rest >> (far & 31)
+        count -= (entry & 31) + (far & 31)
+        copy_back(mut bytes, at, distance, len)
+        at += len
+    }
+    out.at = at
+    bits.pos = pos
+    bits.buf = buf
+    bits.count = count
 }

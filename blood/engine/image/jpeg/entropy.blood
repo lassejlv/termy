@@ -15,6 +15,9 @@ const FAST_BITS: u32 = 9
 pub struct Huffman {
     /// For each 9-bit prefix: symbol | length << 8, or 0 when the code is longer.
     fast: [u16; 512],
+    /// For each 9-bit prefix that holds a code and the value behind it, for coefficients of
+    /// sequential scans: value << 8 | zeros before it << 4 | bits of both; 0 for the others.
+    whole: [i16; 512],
     /// Per code length: the largest code (-1: none), and where its symbols start.
     max_code: [i32; 17],
     offset: [i32; 17],
@@ -26,7 +29,7 @@ pub fn Huffman.new(counts: [u8], symbols: [u8]) -> Huffman fails { engine.image.
     let total: u64 = 0
     for c in counts { total += c.to_u64() }
     if total > 256 || symbols.len() < total { fail engine.image.jpeg.JpegError { why: "bad Huffman table" } }
-    let table = Huffman { fast: [0; 512], max_code: [-1; 17], offset: [0; 17], symbols: symbols[..total].to_vec() }
+    let table = Huffman { fast: [0; 512], whole: [0; 512], max_code: [-1; 17], offset: [0; 17], symbols: symbols[..total].to_vec() }
     let code: i32 = 0
     let index: u64 = 0
     for len in 1..17u32 {
@@ -47,13 +50,37 @@ pub fn Huffman.new(counts: [u8], symbols: [u8]) -> Huffman fails { engine.image.
         if code.to_u32() > 1u32 << len { fail engine.image.jpeg.JpegError { why: "bad Huffman table" } }
         code <<= 1
     }
+    for i in 0..512u32 {
+        let entry = table.fast[i.to_u64()].to_u32()
+        let len = entry >> 8
+        let bits = entry & 15
+        if bits == 0 || len + bits > FAST_BITS { continue }
+        let v = extended((i << len & 511) >> (FAST_BITS - bits), bits)
+        if v >= -128 && v <= 127 { table.whole[i.to_u64()] = (v * 256 + (entry & 0xf0).to_i32() + (len + bits).to_i32()).to_i16() }
+    }
     table
 }
+
+/// The value that `n` bits stand for (JPEG's EXTEND).
+@inline
+priv fn extended(v: u32, n: u32) -> i32 { if v < 1u32 << (n - 1) { v.to_i32() - (1u32 << n).to_i32() + 1 } else { v.to_i32() } }
 
 /// Entropy-coded bits, most significant first; a marker or the end yields zero bits.
 pub struct Bits { data: [u8], at: u64, acc: u64 = 0, count: u32 = 0, exhausted: bool = false }
 
 priv fn Bits.fill(mut b: Bits) {
+    if b.at + 8 <= b.data.len() && b.count < 56 {
+        let word = std.bytes.load_u64_be(b.data, b.at)
+        // Without a byte 0xff there is nothing to look for: as many bytes as fit at once.
+        if (~word).wrapping_sub(0x0101_0101_0101_0101) & word & 0x8080_8080_8080_8080 == 0 {
+            let n = (63 - b.count >> 3).to_u64()
+            let count = b.count + 8 * n.to_u32()
+            b.acc = (b.acc | word >> b.count) >> (64 - count) << (64 - count)
+            b.at += n
+            b.count = count
+            return
+        }
+    }
     while b.count <= 56 {
         if b.at >= b.data.len() { return }
         let byte = b.data[b.at]
@@ -67,13 +94,13 @@ priv fn Bits.fill(mut b: Bits) {
     }
 }
 
-@inline
+@inline(always)
 priv fn Bits.peek(mut b: Bits, n: u32) -> u32 {
     if b.count < n { b.fill() }
     (b.acc >> (64 - n)).to_u32()
 }
 
-@inline
+@inline(always)
 priv fn Bits.skip(mut b: Bits, n: u32) {
     b.acc <<= n
     // Huffman lookahead may peek through padding, but consuming it ends the scan.
@@ -119,9 +146,7 @@ priv fn Bits.decode_long(mut b: Bits, h: Huffman) -> u8 fails { engine.image.jpe
 @inline
 pub fn Bits.signed(mut b: Bits, n: u32) -> i32 {
     if n == 0 || n > 16 { return 0 }
-    let v = b.bits(n).to_i32()
-    let half = 1u32 << (n - 1)
-    if v < half.to_i32() { v - (2 * half).to_i32() + 1 } else { v }
+    extended(b.bits(n), n)
 }
 
 /// Drops buffered bits and steps over the restart marker the data is at, if any.
@@ -156,6 +181,15 @@ pub fn sequential(mut bits: Bits, mut block: [i16; 64], dc: Huffman, ac: Huffman
     put(mut block, 0, pred)
     let k: u64 = 1
     while k < 64 {
+        let whole = ac.whole[bits.peek(FAST_BITS).to_u64()].to_i32()
+        let zeros = (whole >> 4 & 15).to_u64()
+        if whole != 0 && k + zeros < 64 {
+            bits.skip((whole & 15).to_u32())
+            k += zeros
+            block[ZIGZAG[k] & 63] = (whole >> 8).to_i16()
+            k += 1
+            continue
+        }
         let rs = bits.decode(ac)?
         let r = (rs >> 4).to_u64()
         let s = (rs & 15).to_u32()

@@ -113,20 +113,40 @@ pub fn decode(data: [u8], max_side: u32, max_bytes: u64) -> Png fails { PngError
     } else {
         expected = h.height.to_u64() * (1 + h.row_bytes(h.width))
     }
-    let raw = inflated(rest, idat, expected) catch { e => fail .Data(e) }
-    if raw.len() < expected { fail .Data(.Truncated) }
     let width = h.width.to_u64()
-    let out: Vec<u8> = Vec.filled(width * h.height.to_u64() * 4, 0)
+    let height = h.height.to_u64()
+    let size = width * height * 4
     let convert = Convert.new(h, palette, trns, if srgb { .None } else { gamma })
     let bpp = (h.bits_per_pixel() + 7) / 8
+    if h.depth == 8 && h.color is 2 | 6 && !h.interlaced && convert.gamma is .None && convert.key is .None {
+        // The rows are decoded to the end of the pixels' own buffer. A row takes at most a byte more
+        // than its pixels, so turning them into pixels from the first one on never writes over
+        // what is still to be read.
+        let lead = if expected > size { 0 } else { size - expected }
+        let out = inflated(rest, idat, lead, expected) catch { e => fail .Data(e) }
+        if out.len() < lead + expected { fail .Data(.Truncated) }
+        let stride = h.row_bytes(h.width) + 1
+        let px = out.view_of_mut()
+        for y in 0..height {
+            // A row is a row's pixels only once the one below has been unfiltered with it.
+            unfilter(mut px, lead + y * stride, y > 0, stride - 1, bpp)?
+            if y > 0 { spread(mut px, (y - 1) * width * 4, lead + (y - 1) * stride + 1, width, bpp) }
+        }
+        spread(mut px, size - width * 4, lead + (height - 1) * stride + 1, width, bpp)
+        out.truncate(size)
+        return Png { width: h.width, height: h.height, rgba: out }
+    }
+    let raw = inflated(rest, idat, 0, expected) catch { e => fail .Data(e) }
+    if raw.len() < expected { fail .Data(.Truncated) }
+    let out: Vec<u8> = Vec.filled(size, 0)
     if h.interlaced {
         let offset: u64 = 0
         for pass in PASSES {
             let (w, rows) = pass_size(h, pass)
             if w == 0 { continue }
             let row_bytes = h.row_bytes(w)
-            unfilter(mut raw, offset, rows.to_u64(), row_bytes, bpp)?
             for r in 0..rows {
+                unfilter(mut raw, offset, r > 0, row_bytes, bpp)?
                 let y = (pass.1 + r * pass.3).to_u64()
                 let row = raw[offset + 1..offset + 1 + row_bytes]
                 for i in 0..w {
@@ -138,22 +158,50 @@ pub fn decode(data: [u8], max_side: u32, max_bytes: u64) -> Png fails { PngError
         }
     } else {
         let row_bytes = h.row_bytes(h.width)
-        unfilter(mut raw, 0, h.height.to_u64(), row_bytes, bpp)?
-        for y in 0..h.height.to_u64() {
-            let from = y * (1 + row_bytes) + 1
+        for y in 0..height {
+            let from = y * (1 + row_bytes)
+            unfilter(mut raw, from, y > 0, row_bytes, bpp)?
             let dst = out.slice_mut(y * width * 4, (y + 1) * width * 4)
-            convert.row(raw[from..from + row_bytes], mut dst)
+            convert.row(raw[from + 1..from + 1 + row_bytes], mut dst)
         }
     }
     Png { width: h.width, height: h.height, rgba: out }
 }
 
-/// Inflates the IDAT bodies as one stream.
-priv fn inflated(rest: [u8], idat: Vec<(u64, u64)>, expected: u64) -> Vec<u8> fails { engine.image.inflate.InflateError } {
-    if idat.len() == 1 { return engine.image.inflate.zlib(rest[idat[0].0..idat[0].1], expected)? }
-    let compressed: Vec<u8> = []
+/// Inflates the IDAT bodies as one stream, behind `lead` zero bytes.
+priv fn inflated(rest: [u8], idat: Vec<(u64, u64)>, lead: u64, expected: u64) -> Vec<u8> fails { engine.image.inflate.InflateError } {
+    if idat.len() == 1 { return engine.image.inflate.zlib_after(rest[idat[0].0..idat[0].1], lead, expected)? }
+    let total: u64 = 0
+    for part in idat { total += part.1 - part.0 }
+    let compressed: Vec<u8> = Vec.with_capacity(total)
     for part in idat { compressed.push_bytes(rest[part.0..part.1]) }
-    engine.image.inflate.zlib(compressed, expected)?
+    engine.image.inflate.zlib_after(compressed, lead, expected)?
+}
+
+/// Writes the `width` pixels of `bpp` bytes, 3 or 4, that start at `from` as RGBA to `to`, which is
+/// not behind them.
+@overflow(wrap)
+priv fn spread(mut px: [u8], to: u64, from: u64, width: u64, bpp: u64) {
+    if bpp == 4 {
+        // Every part is read before it is written to, and what it writes over was read already.
+        let n = width * 4
+        let i: u64 = 0
+        while i + 32 <= n {
+            std.simd.u8x32.store(std.simd.u8x32.load(px, from + i), mut px, to + i)
+            i += 32
+        }
+        while i < n {
+            px[to + i] = px[from + i]
+            i += 1
+        }
+        return
+    }
+    // Four bytes are read for three: past the last pixel there is the checksum's room, or a row.
+    for x in 0..width - 1 {
+        std.bytes.store_u32_le_slice(mut px, to + x * 4, std.bytes.load_u32_le(px, from + x * 3) | 0xff00_0000)
+    }
+    let x = width - 1
+    put(mut px, to + x * 4, [px[from + x * 3], px[from + x * 3 + 1], px[from + x * 3 + 2], 255])
 }
 
 priv fn parse_header(body: [u8], max_side: u32, max_bytes: u64) -> Header fails { PngError } {
@@ -178,45 +226,134 @@ priv fn parse_header(body: [u8], max_side: u32, max_bytes: u64) -> Header fails 
     h
 }
 
-/// Reverses the per-row filters in place; `data` holds, from `from`, `rows` rows of a filter byte
-/// and `row_bytes`.
-priv fn unfilter(mut data: [u8], from: u64, rows: u64, row_bytes: u64, bpp: u64) fails { PngError } {
-    let stride = row_bytes + 1
-    for r in 0..rows {
-        let row = from + r * stride + 1
-        let end = row + row_bytes
-        match data[row - 1] {
-            0 => {}
-            1 => { for i in row + bpp..end { data[i] = data[i].wrapping_add(data[i - bpp]) } }
-            2 => { if r > 0 { for i in row..end { data[i] = data[i].wrapping_add(data[i - stride]) } } }
-            3 => {
-                for i in row..end {
-                    let left: u16 = if i >= row + bpp { data[i - bpp].to_u16() } else { 0 }
-                    let above: u16 = if r > 0 { data[i - stride].to_u16() } else { 0 }
-                    data[i] = data[i].wrapping_add(((left + above) / 2).to_u8())
-                }
-            }
-            4 => {
-                for i in row..end {
-                    let inner = i >= row + bpp
-                    let left: u8 = if inner { data[i - bpp] } else { 0 }
-                    let above: u8 = if r > 0 { data[i - stride] } else { 0 }
-                    let corner: u8 = if inner && r > 0 { data[i - stride - bpp] } else { 0 }
-                    data[i] = data[i].wrapping_add(paeth(left, above, corner))
-                }
-            }
-            _ => fail .Filter,
-        }
+/// Reverses the filter of one row in place: `data` holds its filter byte at `at`, then `row_bytes`
+/// of it, and the row before, already unfiltered, ends there when `above`.
+priv fn unfilter(mut data: [u8], at: u64, above: bool, row_bytes: u64, bpp: u64) fails { PngError } {
+    let filter = data[at]
+    if filter > 4 { fail .Filter }
+    if filter == 0 || filter == 2 && !above { return }
+    if filter == 2 { up(mut data, at + 1, row_bytes) }
+    else if !above { first(mut data, at + 1, row_bytes, bpp, filter == 3) }
+    else if bpp == 3 { pixels3(mut data, at + 1, row_bytes, filter) }
+    else if bpp == 4 { pixels4(mut data, at + 1, row_bytes, filter) }
+    else { bytes(mut data, at + 1, row_bytes, bpp, filter) }
+}
+
+/// Filter 2: every byte adds the one above.
+@overflow(wrap)
+priv fn up(mut data: [u8], row: u64, n: u64) {
+    let above = row - n - 1
+    let i: u64 = 0
+    while i + 32 <= n {
+        let sum = std.simd.u8x32.wrapping_add(std.simd.u8x32.load(data, row + i), std.simd.u8x32.load(data, above + i))
+        std.simd.u8x32.store(sum, mut data, row + i)
+        i += 32
+    }
+    while i < n {
+        data[row + i] += data[above + i]
+        i += 1
     }
 }
 
-@inline
-priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
-    let p = a.to_i16() + b.to_i16() - c.to_i16()
-    let pa = (p - a.to_i16()).abs()
-    let pb = (p - b.to_i16()).abs()
-    let pc = (p - c.to_i16()).abs()
-    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+/// The first row, which has zeros above: every byte adds the pixel to its left, or half of it.
+@overflow(wrap)
+priv fn first(mut data: [u8], row: u64, n: u64, bpp: u64, half: bool) {
+    for i in row + bpp..row + n { data[i] += if half { data[i - bpp] / 2 } else { data[i - bpp] } }
+}
+
+/// The predictor of the filter `kind` (1, 3 or 4) for a byte with `a` to its left, `b` above and `c`
+/// above that one.
+@inline(always)
+@overflow(wrap)
+priv fn predict(kind: u8, a: i32, b: i32, c: i32) -> i32 {
+    if kind == 1 { return a }
+    if kind == 3 { return a + b >> 1 }
+    let pa = b - c
+    let pb = a - c
+    let pc = (pa + pb).abs()
+    pa = pa.abs()
+    pb = pb.abs()
+    // Masks, not branches: which one is nearest cannot be foretold in a photograph.
+    let above = pb - pa >> 31
+    let near = a ^ (a ^ b) & above
+    let corner = pc - (pa + (pb - pa & above)) >> 31
+    near ^ (near ^ c) & corner
+}
+
+/// The filters 1, 3 and 4 for any pixel size.
+priv fn bytes(mut data: [u8], row: u64, n: u64, bpp: u64, kind: u8) {
+    for i in 0..n {
+        let b = data[row + i - n - 1].to_i32()
+        let a: i32 = if i >= bpp { data[row + i - bpp].to_i32() } else { 0 }
+        let c: i32 = if i >= bpp { data[row + i - n - 1 - bpp].to_i32() } else { 0 }
+        data[row + i] = data[row + i].wrapping_add(predict(kind, a, b, c).to_u8())
+    }
+}
+
+priv fn pixels3(mut data: [u8], row: u64, n: u64, kind: u8) {
+    match kind {
+        1 => row3(mut data, row, n, 1),
+        3 => row3(mut data, row, n, 3),
+        _ => row3(mut data, row, n, 4),
+    }
+}
+
+priv fn pixels4(mut data: [u8], row: u64, n: u64, kind: u8) {
+    match kind {
+        1 => row4(mut data, row, n, 1),
+        3 => row4(mut data, row, n, 3),
+        _ => row4(mut data, row, n, 4),
+    }
+}
+
+/// A row of 3-byte pixels: the three samples side by side, with their neighbours in registers.
+@inline(always)
+@overflow(wrap)
+priv fn row3(mut data: [u8], row: u64, n: u64, kind: u8) {
+    let up = row - n - 1
+    let (a0, a1, a2): (i32, i32, i32) = (0, 0, 0)
+    let (c0, c1, c2): (i32, i32, i32) = (0, 0, 0)
+    let i: u64 = 0
+    while i < n {
+        let x = data[row + i..row + i + 3]
+        let y = data[up + i..up + i + 3]
+        let (b0, b1, b2) = (y[0].to_i32(), y[1].to_i32(), y[2].to_i32())
+        a0 = x[0].to_i32() + predict(kind, a0, b0, c0) & 255
+        a1 = x[1].to_i32() + predict(kind, a1, b1, c1) & 255
+        a2 = x[2].to_i32() + predict(kind, a2, b2, c2) & 255
+        data[row + i] = a0.to_u8()
+        data[row + i + 1] = a1.to_u8()
+        data[row + i + 2] = a2.to_u8()
+        c0 = b0
+        c1 = b1
+        c2 = b2
+        i += 3
+    }
+}
+
+/// A row of 4-byte pixels, like [`row3`].
+@inline(always)
+@overflow(wrap)
+priv fn row4(mut data: [u8], row: u64, n: u64, kind: u8) {
+    let up = row - n - 1
+    let (a0, a1, a2, a3): (i32, i32, i32, i32) = (0, 0, 0, 0)
+    let (c0, c1, c2, c3): (i32, i32, i32, i32) = (0, 0, 0, 0)
+    let i: u64 = 0
+    while i < n {
+        let x = std.bytes.load_u32_le(data, row + i).to_i32()
+        let y = std.bytes.load_u32_le(data, up + i).to_i32()
+        let (b0, b1, b2, b3) = (y & 255, y >> 8 & 255, y >> 16 & 255, y >> 24 & 255)
+        a0 = (x & 255) + predict(kind, a0, b0, c0) & 255
+        a1 = (x >> 8 & 255) + predict(kind, a1, b1, c1) & 255
+        a2 = (x >> 16 & 255) + predict(kind, a2, b2, c2) & 255
+        a3 = (x >> 24 & 255) + predict(kind, a3, b3, c3) & 255
+        std.bytes.store_u32_le_slice(mut data, row + i, (a0 | a1 << 8 | a2 << 16).to_u32() | a3.to_u32() << 24)
+        c0 = b0
+        c1 = b1
+        c2 = b2
+        c3 = b3
+        i += 4
+    }
 }
 
 /// Turns unfiltered scanline samples into RGBA.
@@ -227,6 +364,8 @@ struct Convert {
     /// The transparent gray or RGB sample (tRNS), at full sample precision.
     key: Option<(u16, u16, u16)>,
     gamma: Option<[u8; 256]>,
+    /// The pixel of each sample, little-endian, when a pixel is one sample of up to 8 bits.
+    single: [u32; 256] = [0; 256],
 }
 
 priv fn Convert.new(h: Header, palette: [u8], trns: [u8], gamma: Option<u32>) -> Convert {
@@ -250,7 +389,14 @@ priv fn Convert.new(h: Header, palette: [u8], trns: [u8], gamma: Option<u32>) ->
         }
         _ => {}
     }
-    Convert { depth: h.depth, color: h.color, palette: table, key, gamma: gamma_table(gamma) }
+    let c = Convert { depth: h.depth, color: h.color, palette: table, key, gamma: gamma_table(gamma) }
+    if h.color is 0 | 3 && h.depth <= 8 {
+        for i in 0..1u64 << h.depth.to_u32() {
+            let px = c.pixel_of(i.to_u16())
+            c.single[i] = px[0].to_u32() | px[1].to_u32() << 8 | px[2].to_u32() << 16 | px[3].to_u32() << 24
+        }
+    }
+    c
 }
 
 /// The table that brings samples of a gAMA image to sRGB's gamma, or `.None` when they have it.
@@ -266,13 +412,11 @@ priv fn gamma_table(gamma: Option<u32>) -> Option<[u8; 256]> {
 }
 
 priv fn Convert.row(c: Convert, row: [u8], mut dst: [u8]) {
-    let plain = c.gamma is .None
-    if c.color == 6 && c.depth == 8 && plain {
-        let _ = std.slice.copy_bytes(mut dst, row)
-    } else if c.color == 2 && c.depth == 8 && plain && c.key is .None {
-        for x in 0..dst.len() / 4 { put(mut dst, 4 * x, [row[3 * x], row[3 * x + 1], row[3 * x + 2], 255]) }
+    let n = dst.len() / 4
+    if c.color is 0 | 3 && c.depth <= 8 {
+        for x in 0..n { std.bytes.store_u32_le_slice(mut dst, 4 * x, c.single[c.raw(row, x).to_u64() & 255]) }
     } else {
-        for x in 0..dst.len() / 4 { put(mut dst, 4 * x, c.pixel(row, x)) }
+        for x in 0..n { put(mut dst, 4 * x, c.pixel(row, x)) }
     }
 }
 
@@ -303,16 +447,19 @@ priv fn Convert.scale(c: Convert, v: u16) -> u8 {
     (v.to_u32() * 255 / ((1u32 << c.depth.to_u32()) - 1)).to_u8()
 }
 
+/// The RGBA value of a pixel that is the one sample `v`: a palette index or a gray.
+priv fn Convert.pixel_of(c: Convert, v: u16) -> [u8; 4] {
+    if c.color == 3 { return c.palette[v.to_u64()] }
+    let g = c.scale(v)
+    if c.gamma is .Some(lut) { g = lut[g.to_u64()] }
+    [g, g, g, if c.key is .Some(k) && k.0 == v { 0 } else { 255 }]
+}
+
 /// The RGBA value of pixel `x` of an unfiltered scanline.
 priv fn Convert.pixel(c: Convert, row: [u8], x: u64) -> [u8; 4] {
     let px: [u8; 4] = [0, 0, 0, 255]
     match c.color {
-        3 => return c.palette[c.raw(row, x).to_u64()],
-        0 => {
-            let g = c.raw(row, x)
-            let v = c.scale(g)
-            px = [v, v, v, if c.key is .Some(k) && k.0 == g { 0 } else { 255 }]
-        }
+        0 | 3 => return c.pixel_of(c.raw(row, x)),
         4 => {
             let v = c.scale(c.raw(row, 2 * x))
             px = [v, v, v, c.scale(c.raw(row, 2 * x + 1))]
@@ -331,21 +478,49 @@ priv fn Convert.pixel(c: Convert, row: [u8], x: u64) -> [u8; 4] {
     px
 }
 
-const CRC: [u32; 256] = crc_table()
+/// The CRC of each byte with 0 to 15 zero bytes behind it.
+const CRC: [[u32; 256]; 16] = crc_tables()
 
-priv fn crc_table() -> [u32; 256] {
-    let table: [u32; 256] = [0; 256]
+priv fn crc_tables() -> [[u32; 256]; 16] {
+    let t: [[u32; 256]; 16] = [[0; 256]; 16]
     for i in 0..256u64 {
         let c = i.to_u32()
         for _ in 0..8u64 { c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 } }
-        table[i] = c
+        t[0][i] = c
     }
-    table
+    for k in 1..16u64 {
+        for i in 0..256u64 { t[k][i] = t[0][(t[k - 1][i] & 0xff).to_u64()] ^ (t[k - 1][i] >> 8) }
+    }
+    t
 }
 
-/// CRC-32 (IEEE) as PNG chunks use it.
+/// The CRC of the four bytes of `v` with `behind` more bytes behind them.
+@inline(always)
+priv fn crc_word(v: u32, behind: u64) -> u32 {
+    CRC[behind + 3][(v & 0xff).to_u64()] ^ CRC[behind + 2][(v >> 8 & 0xff).to_u64()]
+        ^ CRC[behind + 1][(v >> 16 & 0xff).to_u64()] ^ CRC[behind][(v >> 24).to_u64()]
+}
+
+/// CRC-32 (IEEE) as PNG chunks use it, 16 bytes at a time.
 pub fn crc32(data: [u8]) -> u32 {
     let c: u32 = 0xffff_ffff
-    for b in data { c = CRC[((c ^ b.to_u32()) & 0xff).to_u64()] ^ (c >> 8) }
+    let at: u64 = 0
+    while data.len() - at >= 16 {
+        let w = data[at..at + 16]
+        c = crc_word(c ^ std.bytes.load_u32_le(w, 0), 12) ^ crc_word(std.bytes.load_u32_le(w, 4), 8)
+            ^ crc_word(std.bytes.load_u32_le(w, 8), 4) ^ crc_word(std.bytes.load_u32_le(w, 12), 0)
+        at += 16
+    }
+    for b in data[at..] { c = CRC[0][((c ^ b.to_u32()) & 0xff).to_u64()] ^ (c >> 8) }
     ~c
+}
+
+test "the wide CRC is the bytewise one at every length" {
+    let data: Vec<u8> = [(i * 167 + 13).to_u8() for i: u64 in 0..100]
+    assert crc32(b"123456789") == 0xcbf4_3926
+    let c: u32 = 0xffff_ffff
+    for n in 0..100u64 {
+        assert crc32(data.view_of()[..n]) == ~c
+        c = CRC[0][((c ^ data[n].to_u32()) & 0xff).to_u64()] ^ (c >> 8)
+    }
 }

@@ -333,19 +333,19 @@ priv fn decode_block(mut bits: engine.image.jpeg.entropy.Bits, mut block: [i16; 
 
 priv fn finish(st: State) -> Jpeg fails { JpegError } {
     let .Some(f) = st.frame else { fail JpegError { why: "no frame" } }
-    let planes: Vec<Vec<u8>> = []
+    let planes: Vec<engine.image.jpeg.pixels.Plane> = []
     for c in f.comps {
         let .Some(quant) = st.quant[c.quant] else { fail JpegError { why: "missing quantization table" } }
         let stride = c.bw * 8
         let samples: Vec<u8> = Vec.filled(stride * c.bh * 8, 0)
+        let into = samples.view_of_mut()
         for i in 0..c.coefs.len() {
-            let into = samples.view_of_mut()
             engine.image.jpeg.pixels.idct_block(c.coefs[i], quant, mut into, i / c.bw * 8 * stride + i % c.bw * 8, stride)
         }
-        let plane = engine.image.jpeg.pixels.Plane {
+        planes.push(engine.image.jpeg.pixels.Plane {
             samples, w: div_ceil(f.width * c.h, f.hmax), h: div_ceil(f.height * c.v, f.vmax), stride,
-        }
-        planes.push(engine.image.jpeg.pixels.upsample(plane, f.hmax / c.h, f.vmax / c.v, f.width, f.height))
+            sx: f.hmax / c.h, sy: f.vmax / c.v,
+        })
     }
     let named_rgb = f.comps.len() == 3 && f.comps[0].id == 'R' && f.comps[1].id == 'G' && f.comps[2].id == 'B'
     let color: engine.image.jpeg.pixels.Color = match (planes.len(), st.adobe) {
@@ -356,7 +356,22 @@ priv fn finish(st: State) -> Jpeg fails { JpegError } {
         (_, .Some(2)) => .Ycck,
         _ => .Cmyk,
     }
-    let rgba = engine.image.jpeg.pixels.to_rgba(planes, color, f.width * f.height)
+    // Row by row: all components of a row at full size, then its pixels.
+    let slack = engine.image.jpeg.pixels.ROW_SLACK
+    let size = f.width * f.height * 4
+    let rgba: Vec<u8> = Vec.filled(size + slack, 0)
+    let rows: Vec<Vec<u8>> = [Vec.filled(f.width + slack, 0u8) for _ in planes]
+    let sums: Vec<u16> = Vec.filled(f.width + slack, 0)
+    let room = sums.view_of_mut()
+    let out = rgba.view_of_mut()
+    for y in 0..f.height {
+        for i in 0..planes.len() {
+            let row = rows[i].view_of_mut()
+            planes[i].row(y, mut room, mut row)
+        }
+        engine.image.jpeg.pixels.to_rgba(rows, color, f.width, mut out, y * f.width * 4)
+    }
+    rgba.truncate(size)
     let (turned, w, h) = engine.image.jpeg.pixels.orient(move rgba, f.width, f.height, st.orientation)
     Jpeg { width: w.to_u32(), height: h.to_u32(), rgba: turned }
 }

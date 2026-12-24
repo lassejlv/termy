@@ -44,19 +44,99 @@ priv fn sample(x: i64) -> u8 { std.num.clamp(x >> 17, 0, 255).to_u8() }
 
 /// Dequantizes and inverse-transforms one block into 8x8 samples of `out` at `at` (row stride
 /// `stride`).
+@overflow(wrap)
 pub fn idct_block(coefs: [i16; 64], quant: [u16; 64], mut out: [u8], at: u64, stride: u64) {
+    let rest = std.simd.i16x16.load_slice(coefs, 0) & std.simd.i16x16.from_array([0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1])
+    rest = rest | std.simd.i16x16.load_slice(coefs, 16) | std.simd.i16x16.load_slice(coefs, 32) | std.simd.i16x16.load_slice(coefs, 48)
+    if std.simd.boolx16.bitmask(rest == 0) == 0xffff {
+        // Only the average: the same sample 64 times.
+        let level = sample((coefs[0].to_i64() * quant[0].to_i64() * 4) * 4096 + 65536 + (128 << 17))
+        let eight = level.to_u64() * 0x0101_0101_0101_0101
+        for r in 0..8u64 { std.bytes.store_u64_le_slice(mut out, at + r * stride, eight) }
+        return
+    }
+    if !idct_fast(coefs, quant, mut out, at, stride) { idct_wide(coefs, quant, mut out, at, stride) }
+}
+
+/// Eight lanes of the 1-D IDCT, as [`idct_1d`] does it in 32 bits: right as long as the results
+/// fit, whatever the steps in between do. Returns (x + bias + t) >> shift and its mirror for each.
+@inline(always)
+@overflow(wrap)
+priv fn idct_lanes(s: [simd<i32, 8>; 8], bias: i32, shift: i32) -> [simd<i32, 8>; 8] {
+    let e1 = (s[2] + s[6]) * F0_541.to_i32()
+    let e2 = e1 + s[6] * F1_847.to_i32()
+    let e3 = e1 + s[2] * F0_765.to_i32()
+    let a = (s[0] + s[4]) * 4096 + bias
+    let b = (s[0] - s[4]) * 4096 + bias
+    let p5 = (s[7] + s[3] + s[5] + s[1]) * F1_175.to_i32()
+    let p1 = p5 + (s[7] + s[1]) * F0_899.to_i32()
+    let p2 = p5 + (s[5] + s[3]) * F2_562.to_i32()
+    let p3 = (s[7] + s[3]) * F1_961.to_i32()
+    let p4 = (s[5] + s[1]) * F0_390.to_i32()
+    let t3 = s[1] * F1_501.to_i32() + p1 + p4
+    let t2 = s[3] * F3_072.to_i32() + p2 + p3
+    let t1 = s[5] * F2_053.to_i32() + p2 + p4
+    let t0 = s[7] * F0_298.to_i32() + p1 + p3
+    let (x0, x1, x2, x3) = (a + e3, b + e2, b - e2, a - e3)
+    [x0 + t3 >> shift, x1 + t2 >> shift, x2 + t1 >> shift, x3 + t0 >> shift,
+        x3 - t0 >> shift, x2 - t1 >> shift, x1 - t2 >> shift, x0 - t3 >> shift]
+}
+
+/// Largest values the two passes of `idct_fast` are right for: at most 38,600 times as large a
+/// sum of eight stays in 32 bits, with room for the bias of the second pass.
+const FIRST_LIMIT: i32 = 32_767
+const SECOND_LIMIT: i32 = 54_000
+
+/// The inverse DCT in 32 bits. False, and nothing written, when a value is too large for that, as
+/// only damaged files have it.
+@overflow(wrap)
+priv fn idct_fast(coefs: [i16; 64], quant: [u16; 64], mut out: [u8], at: u64, stride: u64) -> bool {
+    let c: [simd<i32, 8>; 8] = [std.simd.i32x8.splat(0); 8]
+    let low = c[0]
+    let high = c[0]
+    for r in 0..8u64 {
+        let q: [i32; 8] = [0; 8]
+        for i in 0..8u64 { q[i] = quant[r * 8 + i].to_i32() }
+        c[r] = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(coefs, r * 8)) * std.simd.i32x8.from_array(q)
+        low = std.simd.i32x8.min(low, c[r])
+        high = std.simd.i32x8.max(high, c[r])
+    }
+    if beyond(low, high, FIRST_LIMIT) { return false }
+    let v = idct_lanes(c, 512, 10)
+    let rows: [[i32; 8]; 8] = [[0; 8]; 8]
+    low = v[0]
+    high = v[0]
+    for r in 0..8u64 {
+        low = std.simd.i32x8.min(low, v[r])
+        high = std.simd.i32x8.max(high, v[r])
+        rows[r] = std.simd.i32x8.to_array(v[r])
+    }
+    if beyond(low, high, SECOND_LIMIT) { return false }
+    for i in 0..8u64 {
+        c[i] = std.simd.i32x8.from_array([rows[0][i], rows[1][i], rows[2][i], rows[3][i], rows[4][i], rows[5][i], rows[6][i], rows[7][i]])
+    }
+    let x = idct_lanes(c, 65536 + (128 << 17), 17)
+    for i in 0..8u64 { x[i] = std.simd.i32x8.clamp(x[i], 0, 255) }
+    let left = std.simd.i32x8.to_array(x[0] | x[1] << 8 | x[2] << 16 | x[3] << 24)
+    let right = std.simd.i32x8.to_array(x[4] | x[5] << 8 | x[6] << 16 | x[7] << 24)
+    for r in 0..8u64 {
+        std.bytes.store_u64_le_slice(mut out, at + r * stride, left[r].to_u32().to_u64() | right[r].to_u32().to_u64() << 32)
+    }
+    true
+}
+
+@inline(always)
+priv fn beyond(low: simd<i32, 8>, high: simd<i32, 8>, limit: i32) -> bool {
+    std.simd.boolx8.any(low < -limit) || std.simd.boolx8.any(high > limit)
+}
+
+/// The inverse DCT for any coefficients.
+@cold
+priv fn idct_wide(coefs: [i16; 64], quant: [u16; 64], mut out: [u8], at: u64, stride: u64) {
     let v: [i64; 64] = [0; 64]
     for i in 0..8u64 {
         let c: [i64; 8] = [0; 8]
-        let rest: i64 = 0
-        for r in 0..8u64 {
-            c[r] = coefs[r * 8 + i].to_i64() * quant[r * 8 + i].to_i64()
-            if r > 0 { rest |= coefs[r * 8 + i].to_i64() }
-        }
-        if rest == 0 {
-            for r in 0..8u64 { v[r * 8 + i] = c[0] * 4 }
-            continue
-        }
+        for r in 0..8u64 { c[r] = coefs[r * 8 + i].to_i64() * quant[r * 8 + i].to_i64() }
         let x = idct_1d(c)
         for r in 0..4u64 {
             v[r * 8 + i] = (x[r] + 512 + x[7 - r]) >> 10
@@ -76,69 +156,72 @@ pub fn idct_block(coefs: [i16; 64], quant: [u16; 64], mut out: [u8], at: u64, st
     }
 }
 
-/// A component plane: `w` x `h` samples, row stride `stride`.
-pub struct Plane { samples: Vec<u8>, w: u64, h: u64, stride: u64 }
+/// A component plane: `w` x `h` samples, row stride `stride`, to be upsampled by `sx` x `sy`.
+pub struct Plane { samples: Vec<u8>, w: u64, h: u64, stride: u64, sx: u64, sy: u64 }
 
-/// The sample at `x`, `y`, or the nearest one inside.
-@inline
-priv fn Plane.at(p: Plane, x: u64, y: u64) -> u32 {
-    p.samples[std.num.min(y, p.h - 1) * p.stride + std.num.min(x, p.w - 1)].to_u32()
-}
+/// Bytes past a row of samples that writing it may touch.
+pub const ROW_SLACK: u64 = 32
 
-/// A plane brought to `width` x `height`, upsampled by `sx` x `sy`: libjpeg's triangle filter
-/// for 2x, replication else.
-pub fn upsample(p: Plane, sx: u64, sy: u64, width: u64, height: u64) -> Vec<u8> {
-    let out: Vec<u8> = Vec.filled(width * height, 0)
-    let triangle = sx <= 2 && sy <= 2 && sx * sy > 1
-    for y in 0..height {
-        let row = out.slice_mut(y * width, (y + 1) * width)
-        if triangle && sx == 1 {
-            tall_row(p, y, mut row)
-        } else if triangle {
-            wide_row(p, y, sy == 2, mut row)
+/// Row `y` of the image from a plane, into `row`: libjpeg's triangle filter for 2x, replication
+/// else. `sums` is room for a row to work in; both are the image's width and `ROW_SLACK` long.
+pub fn Plane.row(p: Plane, y: u64, mut sums: [u16], mut row: [u8]) {
+    let width = row.len() - ROW_SLACK
+    let triangle = p.sx <= 2 && p.sy <= 2 && p.sx * p.sy > 1
+    if !triangle {
+        let near = p.line(y / p.sy)
+        if p.sx == 1 {
+            let n = std.num.min(width, p.w)
+            let _ = std.slice.copy_bytes(mut row, near[..n])
+            for x in n..width { row[x] = near[p.w - 1] }
         } else {
-            for x in 0..row.len() { row[x] = p.at(x / sx, y / sy).to_u8() }
+            for x in 0..width { row[x] = near[std.num.min(x / p.sx, p.w - 1)] }
         }
+        return
     }
-    out
-}
-
-/// libjpeg's triangle filter, with its alternating rounding biases: 3/4 the nearest sample, 1/4
-/// the next one away, first down the rows, then across. This is the row next to `y / 2`, on the
-/// side `y` is on.
-priv fn far_row(p: Plane, y: u64) -> u64 {
-    if y % 2 == 0 { (y / 2).saturating_sub(1) } else { std.num.min(y / 2 + 1, p.h - 1) }
-}
-
-/// Row `y` of a plane at half height.
-priv fn tall_row(p: Plane, y: u64, mut row: [u8]) {
-    let far = far_row(p, y)
-    let bias: u32 = if y % 2 == 1 { 2 } else { 1 }
-    for x in 0..row.len() { row[x] = ((3 * p.at(x, y / 2) + p.at(x, far) + bias) >> 2).to_u8() }
-}
-
-/// Row `y` of a plane at half width: across rows of samples (h2v1) or of column sums (h2v2).
-priv fn wide_row(p: Plane, y: u64, half_height: bool, mut row: [u8]) {
-    let near = if half_height { y / 2 } else { y }
-    let far = if half_height { far_row(p, y) } else { y }
-    let shift: u32 = if half_height { 4 } else { 2 }
-    let even_bias: u32 = if half_height { 8 } else { 1 }
-    let odd_bias: u32 = if half_height { 7 } else { 2 }
-    let before: u32 = 0
-    let here = column(p, 0, near, far, half_height)
-    for cx in 0..(row.len() + 1) / 2 {
-        let after = if cx + 1 >= p.w { here } else { column(p, cx + 1, near, far, half_height) }
-        let left = if cx == 0 { here } else { before }
-        row[2 * cx] = ((3 * here + left + even_bias) >> shift).to_u8()
-        if 2 * cx + 1 < row.len() { row[2 * cx + 1] = ((3 * here + after + odd_bias) >> shift).to_u8() }
-        before = here
-        here = after
+    // The filter with its alternating rounding biases: 3/4 the nearest sample, 1/4 the next one
+    // away, first down the rows, then across. Down goes to the row next to `y / 2`, on the side
+    // `y` is on.
+    let near = p.line(y / p.sy)
+    let far = p.line(if p.sy == 1 { y } else if y % 2 == 0 { (y / 2).saturating_sub(1) } else { y / 2 + 1 })
+    if p.sx == 1 {
+        let bias: u16 = if y % 2 == 1 { 2 } else { 1 }
+        for x in 0..std.num.min(width, p.w) { row[x] = ((near[x].to_u16() * 3 + far[x].to_u16() + bias) >> 2).to_u8() }
+        for x in std.num.min(width, p.w)..width { row[x] = row[p.w - 1] }
+        return
     }
+    if p.sy == 2 { across(near, far, 1, 4, 8, 7, mut sums, mut row) } else { across(near, near, 0, 2, 1, 2, mut sums, mut row) }
 }
 
+/// Row `y` of the samples, or the last one.
 @inline
-priv fn column(p: Plane, x: u64, near: u64, far: u64, half_height: bool) -> u32 {
-    if half_height { 3 * p.at(x, near) + p.at(x, far) } else { p.at(x, near) }
+priv fn Plane.line(p: Plane, y: u64) -> [u8] {
+    let at = std.num.min(y, p.h - 1) * p.stride
+    p.samples.view_of()[at..at + p.w]
+}
+
+/// Doubles a row across: of samples, or, with `down`, of three times `near` and once `far`.
+@overflow(wrap)
+priv fn across(near: [u8], far: [u8], down: u16, shift: u16, even_bias: u16, odd_bias: u16, mut sums: [u16], mut row: [u8]) {
+    let n = near.len()
+    if far.len() != n || sums.len() < n + 2 || row.len() < 2 * n + 2 { return }
+    // One more on either side, a copy of the sample at the edge.
+    for x in 0..n { sums[x + 1] = if down == 1 { near[x].to_u16() * 3 + far[x].to_u16() } else { near[x].to_u16() } }
+    sums[0] = sums[1]
+    sums[n + 1] = sums[n]
+    let x: u64 = 0
+    while x + 16 <= n && x + 18 <= sums.len() {
+        let here = std.simd.u16x16.load_slice(sums, x + 1) * 3
+        let even = here + std.simd.u16x16.load_slice(sums, x) + even_bias >> shift
+        let odd = here + std.simd.u16x16.load_slice(sums, x + 2) + odd_bias >> shift
+        std.simd.u16x16.store(even | odd << 8, mut row, 2 * x)
+        x += 16
+    }
+    while x < n {
+        let here = sums[x + 1] * 3
+        row[2 * x] = (here + sums[x] + even_bias >> shift).to_u8()
+        row[2 * x + 1] = (here + sums[x + 2] + odd_bias >> shift).to_u8()
+        x += 1
+    }
 }
 
 /// How the planes' samples become RGB.
@@ -171,25 +254,42 @@ priv fn ycc(y: i32, blue: i32, red: i32) -> (u8, u8, u8) {
 @inline
 priv fn times(v: i32, k: i32) -> u8 { (v * k / 255).to_u8() }
 
-/// Interleaves full-size planes into RGBA.
-pub fn to_rgba(planes: Vec<Vec<u8>>, color: Color, len: u64) -> Vec<u8> {
-    let out: Vec<u8> = Vec.filled(len * 4, 255)
+/// Eight bytes of `d` from `at` on, a lane each.
+@inline(always)
+priv fn lanes(d: [u8], at: u64) -> simd<i32, 8> {
+    let b = d[at..at + 8]
+    std.simd.i32x8.from_array([b[0].to_i32(), b[1].to_i32(), b[2].to_i32(), b[3].to_i32(), b[4].to_i32(), b[5].to_i32(), b[6].to_i32(), b[7].to_i32()])
+}
+
+/// A row of samples of each component as RGBA pixels, `n` of them from `to` on. The rows are
+/// `ROW_SLACK` longer than that, and so is what may be written behind `to`.
+@overflow(wrap)
+pub fn to_rgba(planes: Vec<Vec<u8>>, color: Color, n: u64, mut out: [u8], to: u64) {
     let a: [u8] = planes[0]
     if color == .Gray {
-        for i in 0..len {
-            out[4 * i] = a[i]
-            out[4 * i + 1] = a[i]
-            out[4 * i + 2] = a[i]
-        }
-        return out
+        for i in 0..n { std.bytes.store_u32_le_slice(mut out, to + 4 * i, a[i].to_u32() * 0x01_0101 | 0xff00_0000) }
+        return
     }
     let b: [u8] = planes[1]
     let c: [u8] = planes[2]
-    for i in 0..len {
+    if color == .YCbCr {
+        let i: u64 = 0
+        while i < n {
+            // `ycc`, eight pixels at a time.
+            let y = lanes(a, i)
+            let cb = lanes(b, i) - 128
+            let cr = lanes(c, i) - 128
+            let red = std.simd.i32x8.clamp(y + (cr * 91_881 + 32_768 >> 16), 0, 255)
+            let green = std.simd.i32x8.clamp(y + (cb * -22_554 - cr * 46_802 + 32_768 >> 16), 0, 255)
+            let blue = std.simd.i32x8.clamp(y + (cb * 116_130 + 32_768 >> 16), 0, 255)
+            std.simd.i32x8.store(red | green << 8 | blue << 16 | std.simd.i32x8.splat(-0x100_0000), mut out, to + 4 * i)
+            i += 8
+        }
+        return
+    }
+    for i in 0..n {
         let px = (a[i], b[i], c[i])
-        if color == .YCbCr {
-            px = ycc(a[i].to_i32(), b[i].to_i32(), c[i].to_i32())
-        } else if color != .Rgb {
+        if color != .Rgb {
             let k = planes[3][i].to_i32()
             if color == .Ycck {
                 let rgb = ycc(a[i].to_i32(), b[i].to_i32(), c[i].to_i32())
@@ -198,11 +298,8 @@ pub fn to_rgba(planes: Vec<Vec<u8>>, color: Color, len: u64) -> Vec<u8> {
                 px = (times(a[i].to_i32(), k), times(b[i].to_i32(), k), times(c[i].to_i32(), k))
             }
         }
-        out[4 * i] = px.0
-        out[4 * i + 1] = px.1
-        out[4 * i + 2] = px.2
+        std.bytes.store_u32_le_slice(mut out, to + 4 * i, px.0.to_u32() | px.1.to_u32() << 8 | px.2.to_u32() << 16 | 0xff00_0000)
     }
-    out
 }
 
 /// Applies EXIF orientation `o` (1-8) to `w` x `h` RGBA; returns the new size.

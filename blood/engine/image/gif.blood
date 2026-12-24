@@ -76,67 +76,73 @@ priv fn lzw(data: [u8], min_size: u8, mut out: [u8]) -> u64 fails { GifError } {
     if min_size < 1 || min_size > 11 { fail GifError { why: "bad LZW code size" } }
     let clear = 1u64 << min_size.to_u32()
     let end = clear + 1
-    let prefix: [u16; 4096] = [0; 4096]
-    let suffix: [u8; 4096] = [0; 4096]
-    let first: [u8; 4096] = [0; 4096]
-    for i in 0..clear {
-        suffix[i] = i.to_u8()
-        first[i] = i.to_u8()
-    }
-    let stack: Vec<u8> = Vec.with_capacity(4096)
+    // What a code past the single colors stands for was written before: where, and how long it is.
+    let place: [u32; 4096] = [0; 4096]
+    let length: [u16; 4096] = [0; 4096]
     let size = min_size.to_u32() + 1
     let next = end + 1
-    let prev: Option<u64> = .None
-    let acc: u32 = 0
+    // The code before this one: where it was written, and its length; 0 for none.
+    let prev: u64 = 0
+    let prev_len: u64 = 0
+    let acc: u64 = 0
     let bits: u32 = 0
     let at: u64 = 0
     let written: u64 = 0
     while written < out.len() {
-        while bits < size {
-            if at >= data.len() { return written }
-            acc |= data[at].to_u32() << bits
-            bits += 8
-            at += 1
+        if bits < size {
+            if data.len() - at >= 8 {
+                acc |= std.bytes.load_u64_le(data, at) << bits
+                at += (63 - bits >> 3).to_u64()
+                bits |= 56
+            } else {
+                while bits < size {
+                    if at >= data.len() { return written }
+                    acc |= data[at].to_u64() << bits
+                    bits += 8
+                    at += 1
+                }
+            }
         }
-        let code = (acc & ((1u32 << size) - 1)).to_u64()
+        let code = acc & ((1u64 << size) - 1)
         acc >>= size
         bits -= size
         if code == clear {
             size = min_size.to_u32() + 1
             next = end + 1
-            prev = .None
+            prev_len = 0
             continue
         }
         if code == end { break }
-        let .Some(p) = prev else {
-            if code >= clear { fail GifError { why: "bad first LZW code" } }
-            out[written] = code.to_u8()
-            written += 1
-            prev = .Some(code)
-            continue
-        }
-        let known = code < next
-        if !known && code != next { fail GifError { why: "bad LZW code" } }
-        let head = if known { code } else { p }
-        stack.clear()
-        if !known { stack.push(first[p]) }
-        let c = head
-        while c >= clear {
-            stack.push(suffix[c])
-            c = prefix[c].to_u64()
-        }
-        stack.push(c.to_u8())
-        if next < 4096 {
-            prefix[next] = p.to_u16()
-            suffix[next] = first[head]
-            first[next] = first[p]
+        if prev_len == 0 && code > clear { fail GifError { why: "bad first LZW code" } }
+        if code > next || code == next && next == 4096 { fail GifError { why: "bad LZW code" } }
+        if prev_len != 0 && next < 4096 {
+            // The one before and the first color of this one, which follows it there.
+            place[next] = prev.to_u32()
+            length[next] = (prev_len + 1).to_u16()
             next += 1
             if next == 1u64 << size && size < 12 { size += 1 }
         }
-        let count = std.num.min(stack.len(), out.len() - written)
-        for i in 0..count { out[written + i] = stack[stack.len() - 1 - i] }
+        prev = written
+        if code < clear {
+            out[written] = code.to_u8()
+            written += 1
+            prev_len = 1
+            continue
+        }
+        let from = place[code].to_u64()
+        prev_len = length[code].to_u64()
+        let count = std.num.min(prev_len, out.len() - written)
+        if out.len() - written >= prev_len + 16 && written - from >= 16 {
+            let i: u64 = 0
+            while i < count {
+                std.simd.u8x16.store(std.simd.u8x16.load(out, from + i), mut out, written + i)
+                i += 16
+            }
+        } else {
+            // A code that was not there yet starts with the one before, and ends as it begins.
+            for i in 0..count { out[written + i] = out[from + i] }
+        }
         written += count
-        prev = .Some(code)
     }
     written
 }
@@ -258,10 +264,14 @@ priv fn paint(mut canvas: Vec<u8>, width: u64, indices: Vec<u8>, area: Area, tab
         let y = pass.0
         while y < area.h {
             let at = 4 * ((area.top + y) * width + area.left)
-            for x in 0..area.w {
-                let index = indices[from + x]
-                if transparent is .Some(t) && t == index { continue }
-                canvas.put_u32_le(at + 4 * x, colors[index.to_u64()])
+            let row = indices[from..from + area.w]
+            let pixels = canvas.slice_mut(at, at + 4 * area.w)
+            if transparent is .Some(t) {
+                for x in 0..row.len() {
+                    if row[x] != t { std.bytes.store_u32_le_slice(mut pixels, 4 * x, colors[row[x].to_u64()]) }
+                }
+            } else {
+                for x in 0..row.len() { std.bytes.store_u32_le_slice(mut pixels, 4 * x, colors[row[x].to_u64()]) }
             }
             from += area.w
             y += pass.1
